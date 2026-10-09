@@ -10,7 +10,7 @@ from typing import Optional, Tuple
 
 import httpx
 
-log = logging.getLogger("llamalens.notify")
+log = logging.getLogger("llmlens.notify")
 
 CHANNELS = ("wecom", "dingtalk", "feishu", "bark", "generic")
 DEFAULT_CHANNEL = "wecom"

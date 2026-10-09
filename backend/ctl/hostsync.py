@@ -15,7 +15,7 @@ from ..engine.spec import DEFAULT_ENGINE_TYPE, get_spec
 from . import database as db
 from .security import decrypt_secret, encrypt_secret
 
-log = logging.getLogger("llamalens.hostsync")
+log = logging.getLogger("llmlens.hostsync")
 
 MONITOR_FIELDS = (
     "monitor_enabled", "llama_host", "llama_port", "llama_interval",

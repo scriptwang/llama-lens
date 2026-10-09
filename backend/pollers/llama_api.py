@@ -18,7 +18,7 @@ from ..config import HostConfig
 from ..engine.httpbase import auth_headers
 from ..events import EventDetector
 
-log = logging.getLogger("llamalens.llama")
+log = logging.getLogger("llmlens.llama")
 
 FAIL_OFFLINE = 3  # 连续失败次数 → 判定离线
 

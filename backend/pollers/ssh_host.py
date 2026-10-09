@@ -18,7 +18,7 @@ from ..events import EventDetector
 from ..store import RingBuffer
 from .ssh_conn import SshConnection
 
-log = logging.getLogger("llamalens.sshpoller")
+log = logging.getLogger("llmlens.sshpoller")
 
 # ---------------------------------------------------------------------------
 # 批量命令模板（占位符：{process_name} {systemd_unit} {df_mounts}）

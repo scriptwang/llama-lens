@@ -17,7 +17,7 @@ import logging
 import random
 from typing import Optional
 
-log = logging.getLogger("llamalens.gateway.routing")
+log = logging.getLogger("llmlens.gateway.routing")
 
 
 def _model_name(mon) -> str:

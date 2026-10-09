@@ -21,7 +21,7 @@ from ..events import EventDetector
 from ..store import RingBuffer
 from .ssh_conn import SSH_EXECUTOR
 
-log = logging.getLogger("llamalens.logpoller")
+log = logging.getLogger("llmlens.logpoller")
 
 # ---------------------------------------------------------------------------
 # 行前缀：2026-08-28T18:11:25+08:00 ai llama-server[55646]: 50.44.267.087 I slot release: ...

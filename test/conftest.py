@@ -8,7 +8,7 @@ import secrets
 import sys
 import tempfile
 
-_TMP = tempfile.mkdtemp(prefix="llamalens-test-")
+_TMP = tempfile.mkdtemp(prefix="llmlens-test-")
 os.environ["LLAMACTL_DATA_DIR"] = _TMP
 os.environ["LLAMACTL_DB_PATH"] = os.path.join(_TMP, "test_ctl.db")
 os.environ["LLAMACTL_JWT_SECRET"] = "unit-test-jwt-secret-0123456789abcdef"

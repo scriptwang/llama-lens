@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-log = logging.getLogger("llamalens.gateway.store")
+log = logging.getLogger("llmlens.gateway.store")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS api_keys (

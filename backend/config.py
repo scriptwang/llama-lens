@@ -14,7 +14,7 @@ import yaml
 
 from .engine.spec import DEFAULT_ENGINE_TYPE, get_spec, known_types
 
-log = logging.getLogger("llamalens.config")
+log = logging.getLogger("llmlens.config")
 
 # ---------------------------------------------------------------------------
 # .env 加载（不引入外部依赖，简单 KEY=VALUE 解析）

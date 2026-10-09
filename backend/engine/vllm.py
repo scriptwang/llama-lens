@@ -21,7 +21,7 @@ from .httpbase import EngineHttp, PollRunner
 from .prom import counter_delta, gauge, parse
 from .spec import get_spec
 
-log = logging.getLogger("llamalens.engine.vllm")
+log = logging.getLogger("llmlens.engine.vllm")
 
 # 字段 → 候选指标名（按版本新旧排序，命中即记住名字，避免每轮重新试探）
 CANDIDATES: Dict[str, Tuple[str, ...]] = {

@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-log = logging.getLogger("llamalens.history")
+log = logging.getLogger("llmlens.history")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ts_engine (

@@ -15,7 +15,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from .ctl.config import settings as ctl_settings
 from .ctl.security import decode_token
 
-log = logging.getLogger("llamalens.ws")
+log = logging.getLogger("llmlens.ws")
 
 router = APIRouter()
 

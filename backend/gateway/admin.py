@@ -25,7 +25,7 @@ from ..ctl.routers.auth import get_current_user
 from .routing import route as do_route, upstream_url
 
 router = APIRouter(prefix="/api/gateway", tags=["gateway-admin"])
-log = logging.getLogger("llamalens.gateway.admin")
+log = logging.getLogger("llmlens.gateway.admin")
 
 
 def _gw(request: Request):

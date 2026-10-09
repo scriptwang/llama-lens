@@ -1,6 +1,6 @@
-# LlamaLens（llama灵境）
+# LLMLens（llama灵境）
 
-推理引擎多主机**监控 + 管理**综合面板（英文名：LlamaLens）。支持 llama.cpp llama-server、SGLang、NInfer、vLLM，通过引擎规格表（EngineSpec）+ 能力声明 + 统一采集接口（EngineAdapter）屏蔽底层差异；新增引擎只需登记规格 + 写 adapter + 注册一行。
+推理引擎多主机**监控 + 管理**综合面板（英文名：LLMLens）。支持 llama.cpp llama-server、SGLang、NInfer、vLLM，通过引擎规格表（EngineSpec）+ 能力声明 + 统一采集接口（EngineAdapter）屏蔽底层差异；新增引擎只需登记规格 + 写 adapter + 注册一行。
 
 - **多引擎**：主机管理按主机声明推理引擎（llama_cpp / sglang / ninfer / vllm，下拉项来自后端规格表）；界面区块按引擎**能力**自动显隐（队列 / 上下文口径 / 投机解码形态 / slots / 任务日志），纯只读
 - **门户页**：所有主机状态一览（状态/模型/token 速度/GPU/CPU/内存）
@@ -95,7 +95,7 @@ docker compose up -d --build                      # http://<主机>:8000
 
 启动后：
 
-1. 用初始管理员账号登录（首次启动打印在日志：`[llamalens.ctl] 初始管理员账号: admin / <密码>`）
+1. 用初始管理员账号登录（首次启动打印在日志：`[llmlens.ctl] 初始管理员账号: admin / <密码>`）
 2. 在界面【主机管理】中添加主机（名称、llama-server 地址、SSH 凭证）
 3. 老用户：`config/config.yaml` 含 `hosts:` 段且数据库为空时首次启动自动导入主机
 
@@ -127,8 +127,8 @@ docker compose up -d --build                      # http://<主机>:8000
 - 首次启动自动创建管理员账号，密码只打印一次（日志）：
 
 ```
-[llamalens.ctl] 初始管理员账号: admin / <随机密码>
-[llamalens.ctl] （初始密码仅打印一次；如需重置可删除 data/llama_ctl.db 后重启）
+[llmlens.ctl] 初始管理员账号: admin / <随机密码>
+[llmlens.ctl] （初始密码仅打印一次；如需重置可删除 data/llama_ctl.db 后重启）
 ```
 
 - JWT 有效期 24h；前端登录后缓存 token，过期自动跳登录页

@@ -30,7 +30,7 @@ from .monitor import MonitorRegistry
 from .ws import router as ws_router
 from .gateway import data_router as gateway_data_router, admin_router as gateway_admin_router
 
-log = logging.getLogger("llamalens.main")
+log = logging.getLogger("llmlens.main")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

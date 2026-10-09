@@ -23,14 +23,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 def init_ctl() -> None:
     """初始化管理层（SQLite + 初始管理员 + 扫描规则）。
 
-    由 LlamaLens 主入口 lifespan 调用；独立运行本模块时同样走这里。
+    由 LLMLens 主入口 lifespan 调用；独立运行本模块时同样走这里。
     """
     db.init_db()
     if db.query_one("SELECT COUNT(*) AS c FROM users")["c"] == 0:
         pwd = settings.admin_password or secrets.token_urlsafe(8)
         db.execute("INSERT INTO users (username, password_hash) VALUES (?,?)", (settings.admin_user, hash_password(pwd)))
-        print(f"\n[llamalens.ctl] 初始管理员账号: {settings.admin_user} / {pwd}")
-        print("[llamalens.ctl] （初始密码仅打印一次；如需重置可删除 data/llama_ctl.db 后重启）\n")
+        print(f"\n[llmlens.ctl] 初始管理员账号: {settings.admin_user} / {pwd}")
+        print("[llmlens.ctl] （初始密码仅打印一次；如需重置可删除 data/llama_ctl.db 后重启）\n")
     if db.query_one("SELECT 1 FROM settings WHERE key = 'scan_rules'") is None:
         db.execute(
             "INSERT INTO settings (key, value) VALUES ('scan_rules', ?)",
@@ -42,7 +42,7 @@ def shutdown_ctl() -> None:
     pool.shutdown()
 
 
-# 供 LlamaLens 主入口挂载的路由（/api/health 由主入口提供，不重复挂载）
+# 供 LLMLens 主入口挂载的路由（/api/health 由主入口提供，不重复挂载）
 # models.svc_router 必须在 services.router 之前注册（静态 /switch-model 优先于通配 /{action}）
 ctl_routers = (auth.router, hosts.router, models.router, models.svc_router, services.router,
                config.router, params.router, rules.router, logs.router, metrics.router,

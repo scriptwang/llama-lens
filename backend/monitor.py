@@ -20,7 +20,7 @@ from .store import RingBuffer, downsample
 from .pollers.ssh_conn import SshConnection
 from .pollers.ssh_host import SshPoller
 
-log = logging.getLogger("llamalens.monitor")
+log = logging.getLogger("llmlens.monitor")
 
 HOST_SERIES = ("cpu", "mem_used", "mem_buff_cache", "swap_used",
                "net_rx", "net_tx", "proc_cpu", "load_1", "load_5", "load_15")

@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
-log = logging.getLogger("llamalens.engine.http")
+log = logging.getLogger("llmlens.engine.http")
 
 MAX_BACKOFF_S = 30.0
 

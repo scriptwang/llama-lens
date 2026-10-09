@@ -24,7 +24,7 @@ from . import keys as keys_mod
 from .normalize import normalize_responses
 from .routing import route as do_route, upstream_url
 
-log = logging.getLogger("llamalens.gateway")
+log = logging.getLogger("llmlens.gateway")
 
 router = APIRouter(tags=["gateway-data"])
 

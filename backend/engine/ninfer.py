@@ -20,7 +20,7 @@ from .httpbase import EngineHttp, PollRunner
 from .prom import counter_delta, gauge, parse
 from .spec import get_spec
 
-log = logging.getLogger("llamalens.engine.ninfer")
+log = logging.getLogger("llmlens.engine.ninfer")
 
 # /metrics 指标名（官方指标族，非推测）
 M_RUNNING = "ninfer_requests_running"

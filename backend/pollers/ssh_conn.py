@@ -17,7 +17,7 @@ import paramiko
 from ..config import SshCfg
 from ..events import EventDetector
 
-log = logging.getLogger("llamalens.ssh")
+log = logging.getLogger("llmlens.ssh")
 
 MAX_BACKOFF = 30.0
 

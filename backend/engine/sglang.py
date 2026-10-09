@@ -24,7 +24,7 @@ from ..config import HostConfig
 from ..events import EventDetector
 from .base import EngineAdapter
 
-log = logging.getLogger("llamalens.sglang")
+log = logging.getLogger("llmlens.sglang")
 
 FAIL_OFFLINE = 3  # 连续失败次数 → 判定离线
 PREFILL_WINDOW_S = 5.0  # 预填充速度统计窗口（秒）

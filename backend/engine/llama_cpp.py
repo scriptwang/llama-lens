@@ -13,7 +13,7 @@ from ..pollers.llama_api import LlamaPoller
 from ..pollers.log_poller import LogPoller
 from .base import EngineAdapter
 
-log = logging.getLogger("llamalens.engine.llama_cpp")
+log = logging.getLogger("llmlens.engine.llama_cpp")
 
 
 class LlamaCppEngine(EngineAdapter):
