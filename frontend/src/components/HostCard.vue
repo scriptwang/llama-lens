@@ -38,7 +38,7 @@
       <span>MEM <b :class="valClass(host.mem_pct)">{{ host.mem_pct === null ? '—' : Math.round(host.mem_pct) + '%' }}</b></span>
       <span v-if="tokensPerDay !== null" class="eff" title="近 24h Token 产出">⚡ {{ fmtTokens(tokensPerDay) }}/天</span>
       <span v-if="!host.ssh_ok" class="lv-warn">SSH 断开</span>
-      <span v-if="!host.online" class="lv-danger">{{ host.engine_type === 'sglang' ? 'SGLang 离线' : 'llama 离线' }}</span>
+      <span v-if="!host.online" class="lv-danger">{{ (host.engine_name || '引擎') + ' 离线' }}</span>
     </div>
   </router-link>
 </template>

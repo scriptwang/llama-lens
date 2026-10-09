@@ -71,12 +71,12 @@
         <el-divider content-position="left">推理引擎</el-divider>
         <div class="form-grid">
           <el-form-item label="引擎类型">
-            <el-select v-model="editForm.engine_type" style="width: 100%">
-              <el-option label="llama.cpp" value="llama_cpp" />
-              <el-option label="SGLang" value="sglang" />
+            <el-select v-model="editForm.engine_type" style="width: 100%" placeholder="请选择引擎">
+              <el-option v-for="e in engineOptions" :key="e.type"
+                         :label="e.display" :value="e.type" />
             </el-select>
           </el-form-item>
-          <el-form-item label="引擎端口（0 = 用 llama 端口）">
+          <el-form-item label="引擎端口（0 = 用该引擎默认端口）">
             <el-input-number v-model="editForm.engine_port" :min="0" :max="65535" style="width: 100%" />
           </el-form-item>
         </div>
@@ -92,9 +92,9 @@
           </el-form-item>
         </div>
         <el-form-item label="进程匹配串（SSH 找进程用，留空按类型默认）">
-          <el-input v-model="editForm.process_cmdline" placeholder="如 sglang serve；仅允许字母数字及 . _ : / + - 空格" />
+          <el-input v-model="editForm.process_cmdline" placeholder="按 cmdline 固定串匹配进程；仅允许字母数字及 . _ : / + - 空格" />
         </el-form-item>
-        <el-form-item label="API Key（SGLang 可选，留空 = 不修改；加密存储不回传）">
+        <el-form-item label="API Key（部分引擎需要，留空 = 不修改；加密存储不回传）">
           <el-input v-model="editForm.engine_api_key" type="password" show-password placeholder="留空保持原 Key" />
         </el-form-item>
         <el-divider content-position="left">告警推送</el-divider>
@@ -187,7 +187,17 @@ const hosts = ref([])
 const testingId = ref(0)
 const showEdit = ref(false)
 const savingEdit = ref(false)
-const editForm = reactive({ id: 0, host: '', port: 22, username: '', auth_type: 'password', password: '', key_data: '', key_passphrase: '', alias: '', browse_paths: '', notify_enabled: false, notify_type: 'wecom', notify_url: '', engine_type: 'llama_cpp', engine_host: '', engine_port: 0, engine_interval: 1.0, engine_slow_interval: 30.0, process_cmdline: '', engine_api_key: '' })
+const engineOptions = ref([])
+async function loadEngines() {
+  if (engineOptions.value.length) return
+  try {
+    const r = await http.get('/hosts/engines')
+    engineOptions.value = r.engines || []
+  } catch (e) {
+    engineOptions.value = []
+  }
+}
+const editForm = reactive({ id: 0, host: '', port: 22, username: '', auth_type: 'password', password: '', key_data: '', key_passphrase: '', alias: '', browse_paths: '', notify_enabled: false, notify_type: 'wecom', notify_url: '', engine_type: '', engine_host: '', engine_port: 0, engine_interval: 1.0, engine_slow_interval: 30.0, process_cmdline: '', engine_api_key: '' })
 const showCreate = ref(false)
 const savingCreate = ref(false)
 const createForm = reactive({
@@ -240,7 +250,8 @@ function openEdit(row) {
   editForm.notify_enabled = !!row.notify_enabled
   editForm.notify_type = row.notify_type || 'wecom'
   editForm.notify_url = row.notify_url || ''
-  editForm.engine_type = row.engine_type || 'llama_cpp'
+  loadEngines()
+  editForm.engine_type = row.engine_type || ''
   editForm.engine_host = row.engine_host || ''
   editForm.engine_port = row.engine_port || 0
   editForm.engine_interval = row.engine_interval || 1.0

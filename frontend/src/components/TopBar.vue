@@ -11,8 +11,8 @@
       <span class="stat" :class="genLevel" :title="genTip">
         <span class="k">速度</span><span class="v mono">{{ genText }}</span>
       </span>
-      <span class="stat" :class="mtpLevel" :title="mtpTip">
-        <span class="k">{{ isSglang ? 'Spec' : 'MTP' }}</span><span class="v mono">{{ mtpText }}</span>
+      <span v-if="hasSpec" class="stat" :class="mtpLevel" :title="mtpTip">
+        <span class="k">{{ specLabel }}</span><span class="v mono">{{ mtpText }}</span>
       </span>
       <span class="stat" :class="ctxLevel" :title="ctxTip">
         <span class="k">上下文</span><span class="v mono">{{ ctxText }}</span>
@@ -39,7 +39,7 @@
       </button>
       <ThemeSwitcher />
       <AccountMenu />
-      <span v-if="!llamaOnline" class="badge danger">{{ isSglang ? 'SGLang 离线' : 'llama 离线' }}</span>
+      <span v-if="!engineOnline" class="badge danger">{{ offlineText }}</span>
       <span v-else-if="!sshOk" class="badge warn">SSH 断开</span>
       <span v-else class="badge ok">在线</span>
       <LiveClock />
@@ -77,8 +77,9 @@ const props = defineProps({
   hostName: { type: String, default: '' },
   modelName: { type: String, default: '' },
   modelTitle: { type: String, default: '' },
-  llamaOnline: { type: Boolean, default: false },
-  engineType: { type: String, default: 'llama_cpp' },
+  engineOnline: { type: Boolean, default: false },
+  engineDisplay: { type: String, default: '' },
+  caps: { type: Array, default: () => [] },
   sshOk: { type: Boolean, default: false },
   stats: { type: Object, default: null },
   mode: { type: String, default: 'ws' },
@@ -90,7 +91,11 @@ const emit = defineEmits(['update:mode'])
 const diagVisible = ref(false)
 
 const st = computed(() => props.stats || {})
-const isSglang = computed(() => props.engineType === 'sglang')
+// 投机解码形态由快照给出（mtp 接受率 / accept_length 接受长度），不再 if 引擎名
+const hasSpec = computed(() => props.caps.indexOf('speculative') >= 0)
+const specKind = computed(() => st.value.specKind || '')
+const specLabel = computed(() => (specKind.value === 'accept_length' ? 'Spec' : 'MTP'))
+const offlineText = computed(() => `${props.engineDisplay || '引擎'} 离线`)
 const alerts = computed(() => st.value.alerts || [])
 const num = (v) => (v === null || v === undefined || Number.isNaN(v) ? null : v)
 
@@ -104,22 +109,24 @@ const genText = computed(() => {
 })
 const genTip = computed(() => {
   const s = st.value
-  if (!s.online) return isSglang.value ? 'SGLang 离线' : 'llama 离线'
+  if (!s.online) return offlineText.value
   return `gen ${num(s.gen) || 0} t/s · prompt ${num(s.prompt) || 0} t/s · 来源 ${s.speedSource || '—'}`
 })
 const genLevel = computed(() => (st.value.online ? 'normal' : 'off'))
 
 const mtpText = computed(() => {
-  if (isSglang.value) {
+  if (specKind.value === 'accept_length') {
     const v = num(st.value.spec)
     return v === null ? '—' : v.toFixed(2)
   }
   const v = num(st.value.mtp)
   return v === null ? '—' : `${v.toFixed(1)}%`
 })
-const mtpTip = computed(() => (isSglang.value ? '投机接受长度 (tok/step)' : (num(st.value.mtp) === null ? '等待任务结束' : 'MTP draft 接受率')))
+const mtpTip = computed(() => (specKind.value === 'accept_length'
+  ? '投机接受长度 (tok/step)'
+  : (num(st.value.mtp) === null ? '等待任务结束' : 'MTP draft 接受率')))
 const mtpLevel = computed(() => {
-  if (isSglang.value) {
+  if (specKind.value === 'accept_length') {
     return num(st.value.spec) === null ? 'off' : 'normal'
   }
   return (num(st.value.mtp) === null ? 'off' : alertLevel(alerts.value, 'mtp'))
@@ -170,7 +177,7 @@ const cpuText = computed(() => {
 const cpuLevel = computed(() => (num(st.value.cpu) === null ? 'off' : alertLevel(alerts.value, 'cpu')))
 
 const dotClass = computed(() => {
-  if (props.llamaOnline && props.sshOk) return 'online'
+  if (props.engineOnline && props.sshOk) return 'online'
   if (props.sshOk) return 'warn'
   return 'offline'
 })

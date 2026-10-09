@@ -249,6 +249,22 @@ def list_hosts(request: Request, user: str = Depends(get_current_user)):
     return out
 
 
+@router.get("/engines")
+def list_engine_types(request: Request, user: str = Depends(get_current_user)):
+    """引擎类型下拉选项：单一真相 = backend/engine/spec.py。
+    新增引擎只需在规格表登记 + 写适配器，前端下拉自动出现，无需改前端。"""
+    return ok({"engines": [
+        {
+            "type": s.type,
+            "display": s.display,
+            "default_port": s.default_port,
+            "capabilities": sorted(s.capabilities),
+            "model_switchable": s.model_switchable,
+        }
+        for s in SPECS.values()
+    ]})
+
+
 @router.get("/{host_id}/fs")
 def list_fs(host_id: int, path: str = "/", pattern: str = "", user: str = Depends(get_current_user)):
     """列出远端目录（SFTP），支持按文件名 pattern 过滤（如 *.gguf）"""

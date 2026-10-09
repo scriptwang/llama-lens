@@ -161,7 +161,7 @@ class SglangEngine(EngineAdapter):
             self.state["prompt_speed_tps"] = 0.0
             self._prefill_hist.clear()
             self._last_decode = None
-        self.events.set_llama_online(
+        self.events.set_engine_online(
             now, online,
             model_name=(self.state["model"] or {}).get("name", ""),
             engine_name=self.display_name,

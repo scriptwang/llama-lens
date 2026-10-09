@@ -169,7 +169,7 @@ async function toggleExcluded(val) {
   }
 }
 
-const modelName = computed(() => props.snap?.llama?.model?.name || gwHost.value?.model_name || '')
+const modelName = computed(() => props.snap?.engine?.model?.name || gwHost.value?.model_name || '')
 const stateText = computed(() => {
   if (!gwHost.value) return '—'
   if (gwHost.value.excluded) return '已排除'

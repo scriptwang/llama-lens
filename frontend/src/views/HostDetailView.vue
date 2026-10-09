@@ -5,8 +5,9 @@
       :host-name="hostName"
       :model-name="modelName"
       :model-title="modelTitle"
-      :llama-online="llamaOnline"
-      :engine-type="engineType"
+      :engine-online="engineOnline"
+      :engine-display="engineDisplay"
+      :caps="caps"
       :ssh-ok="sshOk"
       :stats="topStats"
       :mode="mode"
@@ -15,7 +16,7 @@
       @update:mode="setMode"
     />
 
-    <div v-if="!llamaOnline && !sshOk" class="banner-danger">主机不可达（{{ engineLabel }} 离线 + SSH 断开）</div>
+    <div v-if="!engineOnline && !sshOk" class="banner-danger">主机不可达（{{ engineDisplay }} 离线 + SSH 断开）</div>
 
     <!-- 平级 Tab：监控 / 服务（?tab=service 可深链） -->
     <nav ref="tabsRef" class="tabs">
@@ -51,7 +52,7 @@
           <div class="gauge-row">
             <BarCard
               title="Token 生成速度"
-              :value="llamaOnline ? snap.llama.gen_speed_tps : null"
+              :value="engineOnline ? eng.gen_speed_tps : null"
               unit="tok/s"
               :spark="sparkGen"
               :sub="speedSub"
@@ -67,7 +68,7 @@
               :foot="promptFoot"
             />
             <BarCard
-              :title="isSglang ? 'KV / 上下文占用' : '上下文占用'"
+              :title="ctxKind === 'kv' ? 'KV / 上下文占用' : '上下文占用'"
               :value="ctxUsedVal"
               :level="ctxLevel"
               :bar-max="ctxTotal"
@@ -78,7 +79,7 @@
               :fmt-compact="fmtTokens"
             />
             <GaugeCard
-              v-if="!isSglang"
+              v-if="specKind === 'mtp'"
               title="MTP 接受率"
               :value="mtpPct"
               unit="%"
@@ -89,7 +90,7 @@
               :zone-colors="mtpZoneColors"
             />
             <BarCard
-              v-else
+              v-else-if="specKind === 'accept_length'"
               title="投机接受长度"
               :value="specLen"
               unit="tok/step"
@@ -113,8 +114,9 @@
         <section id="sec-task">
           <div class="section-title">实时生成任务</div>
           <div class="task-row">
-            <LlamaStateCard v-if="!isSglang" :log="snap.llama.log" :online="llamaOnline" :slots="slots" :flags="flags" :now="snap.ts" />
-            <SglangStateCard v-else :engine="eng" :online="llamaOnline" />
+            <LlamaStateCard v-if="hasCap('task_log')" :log="eng.log" :online="engineOnline" :slots="slots" :flags="flags" :now="snap.ts" />
+            <SglangStateCard v-else-if="hasCap('queue')" :engine="eng" :online="engineOnline" />
+            <div v-else class="glass placeholder"><span class="icon">▣</span>该引擎未提供任务与队列数据</div>
             <EventFeed :events="events" fill />
           </div>
         </section>
@@ -137,10 +139,10 @@
 
         <!-- ============ 模型与 Slot 区 ============ -->
         <section id="sec-model">
-          <div class="section-title">{{ isSglang ? "模型" : "模型与 Slot" }}</div>
+          <div class="section-title">{{ hasCap('slots') ? "模型与 Slot" : "模型" }}</div>
           <div class="model-grid">
             <ModelInfoCard :model="model" />
-            <SlotTable v-if="!isSglang" :slots="slots" />
+            <SlotTable v-if="hasCap('slots')" :slots="slots" />
           </div>
         </section>
 
@@ -152,8 +154,8 @@
               <LlamaProcessCard
                 :process="process"
                 :service="service"
-                :title="isSglang ? 'sglang serve 进程' : 'llama-server 进程'"
-                :not-found-text="isSglang ? '未找到 sglang 进程（按 cmdline 固定串匹配）' : ''"
+                :title="(processMatch || '服务') + ' 进程'"
+                :not-found-text="processMatchKind === 'cmdline' ? `未找到 ${processMatch} 进程（按 cmdline 固定串匹配）` : ''"
               />
               <div class="proc-side">
                 <TopProcessTable :rows="topCpu" mode="cpu" />
@@ -189,12 +191,12 @@
             />
           </div>
           <div class="trend-grid">
-            <div class="trend-group">{{ isSglang ? 'SGLang' : 'llama' }}</div>
+            <div class="trend-group">{{ engineDisplay }}</div>
             <TrendChart title="Token 生成速度" unit="tok/s" :series="chartGen" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="预填充速度" unit="tok/s" :series="chartPrompt" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="上下文占用" unit="tokens" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
-            <TrendChart v-if="!isSglang" title="MTP 接受率" unit="%" :series="chartMtp" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" :y-min="0" />
-            <TrendChart v-else title="投机接受长度" unit="tok/step" :series="chartSpec" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
+            <TrendChart v-if="specKind === 'mtp'" title="MTP 接受率" unit="%" :series="chartMtp" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" :y-min="0" />
+            <TrendChart v-else-if="specKind === 'accept_length'" title="投机接受长度" unit="tok/step" :series="chartSpec" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <div class="trend-group">GPU</div>
             <TrendChart title="GPU 利用率" unit="%" :series="chartGpuUtil" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" />
             <TrendChart title="GPU 显存" unit="MB" :series="chartGpuMem" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
@@ -271,6 +273,7 @@ import { useHostStream } from '../stream'
 import { totalSpeed as globalSpeed } from '../speed'
 import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs } from '../utils'
 import { chartTheme } from '../theme'
+import { useEngineCaps } from '../composables/useEngineCaps'
 import TopBar from '../components/TopBar.vue'
 import BarCard from '../components/BarCard.vue'
 import GaugeCard from '../components/GaugeCard.vue'
@@ -387,35 +390,33 @@ function scrollToSec(id) {
 
 // ---------------- 基础字段 ----------------
 const hostName = computed(() => (snap.value ? snap.value.host.name : props.id))
-const llama = computed(() => (snap.value ? snap.value.llama : {}))
 const hm = computed(() => (snap.value ? snap.value.host_metrics : {}))
 const alerts = computed(() => (snap.value ? snap.value.alerts : []))
 const events = computed(() => (snap.value ? snap.value.events : []))
 
-const llamaOnline = computed(() => !!(snap.value && snap.value.llama.online))
+const engineOnline = computed(() => !!(snap.value && snap.value.engine && snap.value.engine.online))
 const sshOk = computed(() => !!(snap.value && snap.value.host_metrics.reachable))
 
-// 引擎类型（llama_cpp / sglang）：决定各区域展示形态
-const eng = computed(() => (snap.value ? snap.value.engine || {} : {}))
-const engineType = computed(() => eng.value.type || 'llama_cpp')
-const isSglang = computed(() => engineType.value === 'sglang')
-const engineLabel = computed(() => (isSglang.value ? 'SGLang' : 'llama'))
+// 引擎能力与语义（P3）：区块显隐与文案一律来自快照的 capabilities / display / kind，
+// 前端不再比较引擎名；能力缺失 → 区块隐藏，不硬造数据。
+const { eng, caps, hasCap, engineDisplay, ctxKind, specKind, processMatch, processMatchKind } =
+  useEngineCaps(snap)
 
 // 当前主机生成速度同步到全局：浏览器标签页标题（App.vue）与 Terminal 窗口标题栏
 // （TerminalFrame.vue）据此展示，使详情页也能看到速度（BrandBar 只覆盖门户页）。
 // snap 未就绪时为 null，不写入，避免切换视图瞬间标题闪回 0。
-const hostSpeed = computed(() => (snap.value ? (llama.value.gen_speed_tps || 0) : null))
+const hostSpeed = computed(() => (snap.value ? (eng.value.gen_speed_tps || 0) : null))
 watch(hostSpeed, (v) => { if (v !== null) globalSpeed.value = v }, { immediate: true })
-const model = computed(() => llama.value.model || {})
+const model = computed(() => eng.value.model || {})
 const modelName = computed(() => (model.value.name || model.value.path || '').split('/').pop())
 const modelTitle = computed(() => model.value.name || model.value.path || '')
 const offlineNote = computed(() =>
-  snap.value && !llamaOnline.value ? `数据截至 ${fmtClock(snap.value.ts)}` : ''
+  snap.value && !engineOnline.value ? `数据截至 ${fmtClock(snap.value.ts)}` : ''
 )
 
 // ---------------- AI 核心 ----------------
-const ctx = computed(() => eng.value.ctx || (llama.value.log && llama.value.log.context) || {})
-const mtp = computed(() => (llama.value.log && llama.value.log.mtp) || {})
+const ctx = computed(() => eng.value.ctx || (eng.value.log && eng.value.log.context) || {})
+const mtp = computed(() => (eng.value.log && eng.value.log.mtp) || {})
 const flags = computed(() => (hm.value.process && hm.value.process.flags) || {})
 
 const ctxUsedVal = computed(() => {
@@ -445,42 +446,43 @@ const mtpPct = computed(() => {
 })
 const mtpLevel = computed(() => alertLevel(alerts.value, 'mtp'))
 const speedSub = computed(() => {
-  const src = snap.value && snap.value.llama.speed_source ? `来源 ${snap.value.llama.speed_source}` : ''
+  const src = snap.value && eng.value.speed_source ? `来源 ${eng.value.speed_source}` : ''
   return [src, offlineNote.value].filter(Boolean).join(' · ')
 })
 const genFoot = computed(() => {
-  const st = llama.value.log && llama.value.log.state
+  const st = eng.value.log && eng.value.log.state
   if (st && st.tg_tps !== null && st.tg_tps !== undefined) return `任务均速 ${st.tg_tps.toFixed(1)}`
   return ''
 })
 // 预填充速度：预填充中显示实时速度，停止后归 0（最近一次预填充信息保留在 sub/foot）
 const lastPrefill = computed(() => {
-  const log = llama.value.log
+  const log = eng.value.log
   return (log && log.last_prefill) || null
 })
 const promptVal = computed(() => {
-  if (!llamaOnline.value) return null
-  if (isSglang.value) {
-    const v = snap.value && snap.value.llama ? snap.value.llama.prompt_speed_tps : null
+  if (!engineOnline.value) return null
+  // 无任务日志能力的引擎：直接取引擎上报的预填充速度
+  if (!hasCap('task_log')) {
+    const v = eng.value.prompt_speed_tps
     return v === null || v === undefined ? 0 : v
   }
-  const st = llama.value.log && llama.value.log.state
+  const st = eng.value.log && eng.value.log.state
   if (st && st.phase === 'prompt_processing') {
-    const v = snap.value && snap.value.llama ? snap.value.llama.prompt_speed_tps : null
+    const v = snap.value && eng.value ? eng.value.prompt_speed_tps : null
     return v === null || v === undefined ? null : v
   }
   return 0
 })
 const promptSub = computed(() => {
-  if (isSglang.value) return speedSub.value
-  const st = llama.value.log && llama.value.log.state
-  if (llamaOnline.value && st && st.phase === 'prompt_processing') return speedSub.value
+  if (!hasCap('task_log')) return speedSub.value
+  const st = eng.value.log && eng.value.log.state
+  if (engineOnline.value && st && st.phase === 'prompt_processing') return speedSub.value
   const lp = lastPrefill.value
   if (lp && lp.ts) return `上次 ${fmtClock(lp.ts)}`
   return speedSub.value
 })
 const prefillEta = computed(() => {
-  const st = llama.value.log && llama.value.log.state
+  const st = eng.value.log && eng.value.log.state
   if (!st || st.phase !== 'prompt_processing') return null
   const p = st.prompt_progress
   const total = st.prompt_total_tokens
@@ -489,14 +491,14 @@ const prefillEta = computed(() => {
   return Math.max(0, (1 - p) * total / speed)
 })
 const prefillProgress = computed(() => {
-  const st = llama.value.log && llama.value.log.state
+  const st = eng.value.log && eng.value.log.state
   if (!st || st.phase !== 'prompt_processing') return null
   const p = st.prompt_progress
   return p === null || p === undefined ? null : p
 })
 const promptFoot = computed(() => {
-  if (isSglang.value) return ''
-  const st = llama.value.log && llama.value.log.state
+  if (!hasCap('task_log')) return ''
+  const st = eng.value.log && eng.value.log.state
   if (st && st.phase === 'prompt_processing') {
     const parts = []
     if (st.prompt_progress !== null && st.prompt_progress !== undefined) {
@@ -525,26 +527,27 @@ const process = computed(() => hm.value.process || {})
 const service = computed(() => hm.value.service || {})
 const topCpu = computed(() => (hm.value.top && hm.value.top.cpu) || [])
 const topMem = computed(() => (hm.value.top && hm.value.top.mem) || [])
-const slots = computed(() => llama.value.slots || [])
+const slots = computed(() => eng.value.slots || [])
 
 const topStats = computed(() => {
   const s = snap.value
   if (!s) return null
-  const ll = s.llama || {}
-  const en = s.engine || ll || {}
+  const en = s.engine || {}
   const hm = s.host_metrics || {}
-  const log = ll.log || {}
+  const log = en.log || {}
   const ctx = en.ctx || log.context || {}
   const mtp = log.mtp || {}
   const mem = hm.mem || {}
   const cpu = hm.cpu || {}
   const spec = en.speculative || {}
   return {
-    online: !!ll.online,
-    gen: ll.gen_speed_tps,
-    prompt: ll.prompt_speed_tps,
-    speedSource: ll.speed_source || '',
-    engineType: en.type || 'llama_cpp',
+    online: !!en.online,
+    gen: en.gen_speed_tps,
+    prompt: en.prompt_speed_tps,
+    speedSource: en.speed_source || '',
+    display: en.display || '',
+    caps: en.capabilities || [],
+    specKind: (en.speculative || {}).kind || '',
     mtp: mtp.acceptance === null || mtp.acceptance === undefined ? null : mtp.acceptance * 100,
     spec: spec.accept_length === null || spec.accept_length === undefined ? null : spec.accept_length,
     ctxUsed: ctx.used,

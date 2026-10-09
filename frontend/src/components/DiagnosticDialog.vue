@@ -10,8 +10,8 @@
             <span class="dg-host-time">生成于 {{ data.host.generated_at }}</span>
           </div>
           <div class="dg-chips">
-            <el-tag :type="data.overall.llama_online ? 'success' : 'danger'" size="small" effect="dark" round>
-              llama {{ data.overall.llama_online ? '在线' : '离线' }}
+            <el-tag :type="data.overall.engine_online ? 'success' : 'danger'" size="small" effect="dark" round>
+              {{ data.overall.engine_display || '引擎' }} {{ data.overall.engine_online ? '在线' : '离线' }}
             </el-tag>
             <el-tag :type="data.overall.ssh_ok ? 'success' : 'danger'" size="small" effect="dark" round>
               SSH {{ data.overall.ssh_ok ? '已连接' : '断开' }}
@@ -31,7 +31,7 @@
           <div class="dg-card">
             <div class="dg-card-title"><el-icon><FirstAidKit /></el-icon>总体状态</div>
             <div class="dg-kv">
-              <span class="k">llama</span><b :class="data.overall.llama_online ? 'v-ok' : 'v-bad'">{{ data.overall.llama_online ? '在线' : '离线' }}</b>
+              <span class="k">{{ data.overall.engine_display || '引擎' }}</span><b :class="data.overall.engine_online ? 'v-ok' : 'v-bad'">{{ data.overall.engine_online ? '在线' : '离线' }}</b>
               <span class="k">SSH</span><b :class="data.overall.ssh_ok ? 'v-ok' : 'v-bad'">{{ data.overall.ssh_ok ? '已连接' : '断开' }}</b>
               <span class="k">告警</span><b>{{ data.overall.alerts_total }} 条</b>
               <span class="k">danger</span><b class="v-bad">{{ data.overall.alerts_danger }}</b>
@@ -49,9 +49,9 @@
           <div class="dg-card">
             <div class="dg-card-title"><el-icon><Lightning /></el-icon>引擎 API</div>
             <div class="dg-kv">
-              <span class="k">/health</span><b :class="data.llama_api.online ? 'v-ok' : 'v-bad'">{{ data.llama_api.online ? 'OK（在线）' : '失败（离线）' }}</b>
-              <span class="k">模型</span><b class="dg-model">{{ data.llama_api.model }}</b>
-              <span class="k">生成速度</span><b>{{ data.llama_api.gen_speed_tps.toFixed(1) }} tok/s</b>
+              <span class="k">/health</span><b :class="data.engine_api.online ? 'v-ok' : 'v-bad'">{{ data.engine_api.online ? 'OK（在线）' : '失败（离线）' }}</b>
+              <span class="k">模型</span><b class="dg-model">{{ data.engine_api.model }}</b>
+              <span class="k">生成速度</span><b>{{ data.engine_api.gen_speed_tps.toFixed(1) }} tok/s</b>
             </div>
           </div>
 

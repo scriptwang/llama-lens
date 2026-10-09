@@ -51,8 +51,8 @@ class EngineAdapter:
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,
                     prompt: float, source: str) -> Dict[str, Any]:
-        """快照中的引擎块。llama_cpp 引擎返回的 dict 与旧 snap["llama"] 完全同形；
-        其他引擎额外携带引擎专属字段，snap["llama"] 由 HostMonitor 生成兼容副本。"""
+        """快照中的引擎块（唯一出口 snap["engine"]）。
+        引擎专属字段保留原名，统一字段由 snapshot_block() 补齐（display/capabilities/…）。"""
         raise NotImplementedError
 
     def portal_extra(self, block: Dict[str, Any]) -> Dict[str, Any]:
@@ -100,4 +100,29 @@ class EngineAdapter:
                     block["speculative"] = spec_blk
                 spec_blk.setdefault("kind", "mtp")
                 spec_blk.setdefault("accept_rate", float(cur))
+
+        # 上下文语义：ctx 占用（llama 类）还是 kv 池占用（sglang/ninfer/vllm 类）。
+        # 前端标题与口径按 kind 判断，不再 if 引擎名。
+        ctx_blk = block.get("ctx")
+        if isinstance(ctx_blk, dict):
+            ctx_blk.setdefault("kind", sp.ctx_kind)
+
+        # 投机解码形态：accept_rate（百分比，前端用仪表 + mtp 阈值）优先；
+        # 只有 accept_length（tok/step）时用条形卡。两者都没有 → 按 mtp 口径占位。
+        spec_blk = block.get("speculative")
+        if isinstance(spec_blk, dict) and not spec_blk.get("kind"):
+            if spec_blk.get("accept_rate") is not None:
+                spec_blk["kind"] = "mtp"
+            elif spec_blk.get("accept_length") is not None:
+                spec_blk["kind"] = "accept_length"
+            else:
+                spec_blk["kind"] = "mtp"
+
+        # 进程卡片标题与匹配方式取自该主机配置（process_cmdline / process_name），而非引擎名
+        cfg = getattr(self, "cfg", None)
+        cmdline = getattr(cfg, "process_cmdline", "") or ""
+        comm = getattr(cfg, "process_name", "") or ""
+        if cmdline or comm:
+            block["process_match"] = cmdline or comm
+            block["process_match_kind"] = "cmdline" if cmdline else "comm"
         return block

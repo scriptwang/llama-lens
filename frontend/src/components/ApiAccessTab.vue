@@ -53,7 +53,7 @@ async function loadHost() {
 }
 
 // 监听地址来自日志启动行 "listening on http://0.0.0.0:8080"
-const listen = computed(() => (props.snap?.llama?.log?.boot || {}).listening || '')
+const listen = computed(() => (props.snap?.engine?.log?.boot || {}).listening || '')
 const port = computed(() => {
   const m = listen.value.match(/:(\d+)/)
   return m ? m[1] : ''
@@ -63,7 +63,7 @@ const baseUrl = computed(() => {
   return (ip && port.value) ? `http://${ip}:${port.value}/v1` : ''
 })
 const modelName = computed(() => {
-  const p = props.snap?.llama?.model?.path || ''
+  const p = props.snap?.engine?.model?.path || ''
   return p ? p.split('/').pop() : ''
 })
 const fullUrl = computed(() => `${baseUrl.value}/chat/completions`)
