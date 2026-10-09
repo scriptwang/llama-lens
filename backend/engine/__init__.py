@@ -15,6 +15,8 @@ from .spec import SPECS, get_spec, known_types
 _ADAPTERS: Dict[str, str] = {
     "llama_cpp": ".llama_cpp:LlamaCppEngine",
     "sglang": ".sglang:SglangEngine",
+    "ninfer": ".ninfer:NinferEngine",
+    "vllm": ".vllm:VllmEngine",
 }
 
 _loaded: Dict[str, Type[EngineAdapter]] = {}

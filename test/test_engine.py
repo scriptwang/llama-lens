@@ -33,7 +33,7 @@ class _Events:
     def __init__(self):
         self.calls = []
 
-    def set_llama_online(self, ts, online, model_name="", engine_name="llama"):
+    def set_engine_online(self, ts, online, model_name="", engine_name="llama"):
         self.calls.append((online, engine_name))
 
     def set_model(self, ts, model_name):
@@ -50,7 +50,13 @@ def test_create_engine_registry():
 
 def test_create_engine_unknown_type():
     with pytest.raises(ValueError):
-        create_engine(_cfg("vllm"), _Events(), None, None)
+        create_engine(_cfg("madeup"), _Events(), None, None)
+
+
+def test_create_engine_new_adapters_resolve():
+    # P4：ninfer / vllm 已注册（engine/__init__ 惰性导入）
+    assert create_engine(_cfg("ninfer"), _Events(), None, None).type_name == "ninfer"
+    assert create_engine(_cfg("vllm"), _Events(), None, None).type_name == "vllm"
 
 
 def test_engine_cfg_defaults():
@@ -414,12 +420,12 @@ def test_health_engine_fields(tmp_path):
 # ---------------------------------------------------------------- history
 def test_history_accept_length_write_query(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
-    store.write_llama([("h1", 1000, 40.0, 120.0, 500.0, 0.85, 3.5)])
-    rows = store.query_llama("h1", 0, 2000)
+    store.write_engine([("h1", 1000, 40.0, 120.0, 500.0, 0.85, 3.5)])
+    rows = store.query_engine("h1", 0, 2000)
     assert rows[0][5] == 3.5
-    cols = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_llama)")]
+    cols = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine)")]
     assert "accept_length" in cols
-    cols1m = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_llama_1m)")]
+    cols1m = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine_1m)")]
     assert "accept_avg" in cols1m
     store.close()
 
@@ -428,17 +434,17 @@ def test_history_migration_adds_accept_length(tmp_path):
     """旧库（无 accept_length 列）打开后自动 ALTER 追加。"""
     db = str(tmp_path / "old.db")
     conn = sqlite3.connect(db)
-    conn.execute("CREATE TABLE ts_llama (host_id TEXT NOT NULL, ts INTEGER NOT NULL, "
+    conn.execute("CREATE TABLE ts_engine (host_id TEXT NOT NULL, ts INTEGER NOT NULL, "
                  "gen_speed REAL, prompt_speed REAL, ctx_used REAL, "
                  "mtp_acceptance REAL, PRIMARY KEY (host_id, ts))")
-    conn.execute("CREATE TABLE ts_llama_1m (host_id TEXT NOT NULL, ts INTEGER NOT NULL, "
+    conn.execute("CREATE TABLE ts_engine_1m (host_id TEXT NOT NULL, ts INTEGER NOT NULL, "
                  "gen_avg REAL, gen_max REAL, prompt_avg REAL, ctx_max REAL, "
                  "mtp_avg REAL, PRIMARY KEY (host_id, ts))")
     conn.commit()
     conn.close()
     store = HistoryStore(db)
-    cols = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_llama)")]
+    cols = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine)")]
     assert "accept_length" in cols
-    cols1m = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_llama_1m)")]
+    cols1m = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine_1m)")]
     assert "accept_avg" in cols1m
     store.close()

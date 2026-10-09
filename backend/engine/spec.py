@@ -19,6 +19,7 @@ from typing import Dict, FrozenSet, Optional, Tuple
 from .caps import (
     CAP_CHAT_PROXY, CAP_CONTEXT, CAP_METRICS_SCRAPE, CAP_MODEL_INFO, CAP_MODEL_INVENTORY,
     CAP_ONLINE, CAP_QUEUE, CAP_SLOTS, CAP_SPEED, CAP_SPECULATIVE, CAP_TASK_LOG, validate_caps,
+    CTX_KIND_CTX, CTX_KIND_KV,
 )
 
 # 指标来源形态（决定适配器怎么写）
@@ -60,6 +61,7 @@ class EngineSpec:
     capabilities: FrozenSet[str]
     info: Optional[Probe] = None          # 连通性测试/版本探测（可与在线判据不同）
     use_llama_port: bool = False          # 端口缺省是否回退到 llama.port（仅 llama_cpp 历史行为）
+    ctx_kind: str = CTX_KIND_CTX          # 上下文语义：ctx 占用 / kv 池占用（前端标题与告警口径）
     model_globs: Tuple[str, ...] = ()   # 模型清单扫描 glob（空=不支持文件扫描）
     model_switchable: bool = False      # 清单是否支持一键切换（改启动参数）
     model_arg_flags: Tuple[str, ...] = ()   # 切换时改写的参数（llama: ("-m","--mmproj")）
@@ -96,6 +98,7 @@ SPECS: Dict[str, EngineSpec] = {
         default_port=30000,
         probe=Probe(path="/v1/loads", version_field="version"),
         info=Probe(path="/v1/loads", version_field="version"),
+        ctx_kind=CTX_KIND_KV,
         process=ProcessSpec(cmdline="sglang serve"),
         unit_hint="sglang.service",
         metrics_source=SRC_JSON,
@@ -110,6 +113,7 @@ SPECS: Dict[str, EngineSpec] = {
         default_port=8080,
         probe=Probe(path="/health", json_field="status", json_equals="ok", version_field="version"),
         info=Probe(path="/health", version_field="version"),
+        ctx_kind=CTX_KIND_KV,
         process=ProcessSpec(comm="ninfer-serve", cmdline="ninfer-serve"),
         unit_hint="ninfer.service",
         metrics_source=SRC_PROMETHEUS,
@@ -128,6 +132,7 @@ SPECS: Dict[str, EngineSpec] = {
         default_port=8000,
         probe=Probe(path="/v1/models"),
         info=Probe(path="/v1/models", version_field="version"),
+        ctx_kind=CTX_KIND_KV,
         process=ProcessSpec(cmdline="vllm serve"),
         unit_hint="vllm.service",
         metrics_source=SRC_PROMETHEUS,
