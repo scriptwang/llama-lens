@@ -19,7 +19,8 @@ server:
 global:
   push_interval: 1.0          # WS 推送间隔（秒）
   history:
-    llama_points: 3600        # llama 序列环形缓冲点数（@1s，3600 = 1h）
+    engine_points: 3600       # 引擎序列环形缓冲点数（@1s，3600 = 1h）
+                              # 旧键 llama_points 仍可用（向后兼容，无需改现有配置）
     host_points: 1800         # host 序列环形缓冲点数（@2s，1800 = 1h）
     enabled: true           # 历史持久化开关（默认 true）
     db_path: data/history.db  # 监控历史库路径，相对项目根目录（无 env 覆盖）

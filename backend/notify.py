@@ -16,7 +16,9 @@ CHANNELS = ("wecom", "dingtalk", "feishu", "bark", "generic")
 DEFAULT_CHANNEL = "wecom"
 
 # 需要推送的事件类型（其余如 task_start/task_end 太吵，不推）
-NOTIFY_EVENT_TYPES = frozenset({"alert", "llama_up", "llama_down", "ssh_up", "ssh_down"})
+# llama_up/down 为改名前的历史事件类型，保留以兼容旧行为
+NOTIFY_EVENT_TYPES = frozenset({"alert", "engine_up", "engine_down",
+                                "llama_up", "llama_down", "ssh_up", "ssh_down"})
 
 
 def _level_tag(level: str) -> str:

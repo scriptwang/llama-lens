@@ -3,14 +3,14 @@ import time
 from backend.events import EventDetector
 
 
-def test_llama_online_transitions():
+def test_engine_online_transitions():
     ev = EventDetector()
-    ev.set_llama_online(1.0, True, "qwen")
-    assert [e["type"] for e in ev.events] == ["llama_up"]
-    ev.set_llama_online(2.0, True)  # 无迁移
+    ev.set_engine_online(1.0, True, "qwen")
+    assert [e["type"] for e in ev.events] == ["engine_up"]
+    ev.set_engine_online(2.0, True)  # 无迁移
     assert len(ev.events) == 1
-    ev.set_llama_online(3.0, False)
-    assert [e["type"] for e in ev.events][-1] == "llama_down"
+    ev.set_engine_online(3.0, False)
+    assert [e["type"] for e in ev.events][-1] == "engine_down"
 
 
 def test_ssh_transitions_initial_silent():

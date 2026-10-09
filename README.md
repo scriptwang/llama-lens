@@ -1,8 +1,8 @@
 # LlamaLens（llama灵境）
 
-推理引擎多主机**监控 + 管理**综合面板（英文名：LlamaLens）。一期支持 llama.cpp llama-server 与 SGLang，通过引擎抽象层（EngineAdapter）屏蔽底层引擎差异，可平滑扩展 vLLM 等引擎。
+推理引擎多主机**监控 + 管理**综合面板（英文名：LlamaLens）。支持 llama.cpp llama-server、SGLang、NInfer、vLLM，通过引擎规格表（EngineSpec）+ 能力声明 + 统一采集接口（EngineAdapter）屏蔽底层差异；新增引擎只需登记规格 + 写 adapter + 注册一行。
 
-- **多引擎**：主机管理按主机声明推理引擎（llama_cpp / sglang）；SGLang 展示请求队列 / KV 占用 / 投机解码（DFLASH 等）/ 显存分区，纯只读
+- **多引擎**：主机管理按主机声明推理引擎（llama_cpp / sglang / ninfer / vllm，下拉项来自后端规格表）；界面区块按引擎**能力**自动显隐（队列 / 上下文口径 / 投机解码形态 / slots / 任务日志），纯只读
 - **门户页**：所有主机状态一览（状态/模型/token 速度/GPU/CPU/内存）
 - **单主机详情**：token 速度 / GPU 按卡聚合 / CPU（每核）/ 内存 / 磁盘 / 网络 / 进程 / 模型 / Slot / 事件流，80+ 数据项
 - **实时**：WebSocket 1s 推送（可配置 1s/2s/5s/暂停），断线自动降级轮询
@@ -22,6 +22,13 @@
 
 ![alt text](docs/image-2.png)
 ## 当前状态
+
+✅ **v2.1.0**（2026-10-09）—— 多引擎抽象层重构（彻底解耦）：EngineSpec 规格表 + 能力声明 + `snapshot_block()` 归一层；
+后端上层（alerts / events / history / api / gateway / playground / hosts）去引擎化，快照唯一出口 `snap["engine"]`；
+前端 `useEngineCaps()` 按能力渲染，引擎名下拉来自 `GET /api/hosts/engines`；
+新增 NInfer（`/health` + Prometheus `ninfer_*`）与 vLLM（`vllm:*`，候选名兼容 v0/v1）适配器；
+命名债清理：事件 `engine_up/engine_down`、历史表 `ts_engine`（自动 `ALTER TABLE RENAME` 迁移）、`engine_points`（旧键兼容）；
+后端 pytest 302 用例（+71），`backend/`（`engine/` 外）与 `frontend/src` 引擎名分支 0 处。
 
 ✅ **v2.0.1**（2026-09-07）—— 安全与性能加固：主机配置字段白名单校验 + 命令参数 shlex 转义（防注入）；
 界面添加的密钥认证主机监控侧 SSH 修复（私钥内容直连）；GPU 历史序列降采样 + 长窗口 SQL 步长下推（24h 查询 8.6 万行 → 600 行）；

@@ -1,7 +1,7 @@
 """P1-2 效率统计：token 产出 + GPU 累计耗电 + tokens/瓦。
 
 - GET /api/efficiency?host_id={mid}&range=24h|7d|30d  或  ?start={unix}&end={unix}（自定义，与历史趋势共用时间选择）
-- 范围 ≤1 天用原始表（ts_llama @1s / ts_host @2s），>1 天用 1 分钟聚合表（更轻）。
+- 范围 ≤1 天用原始表（ts_engine @1s / ts_host @2s），>1 天用 1 分钟聚合表（更轻）。
 - token 产出 = Σ gen_speed × Δt；耗电 = Σ power × Δt（各卡分别累计）。
 """
 import json
@@ -64,8 +64,8 @@ def efficiency(host_id: str, request: Request, range: str = Query(default="7d"),
     dt = 60 if use_1m else 1          # llama 采样间隔（1m 表为 60s，原始表 1s）
     dt_host = 60 if use_1m else 2     # host 采样间隔（1m 表为 60s，原始表 2s）
 
-    ll = (store.query_llama_1m(host_id, t0, t1) if use_1m
-          else store.query_llama(host_id, t0, t1))
+    ll = (store.query_engine_1m(host_id, t0, t1) if use_1m
+          else store.query_engine(host_id, t0, t1))
     hh = (store.query_host_1m(host_id, t0, t1) if use_1m
           else store.query_host(host_id, t0, t1))
 

@@ -16,12 +16,12 @@ VALID_WINDOWS = (300, 900, 3600, 14400, 86400, 604800, 2592000, 7776000)
 MEMORY_MAX_WINDOW = 3600
 RAW_MAX_WINDOW = 604800
 
-_LLAMA_COLS = {"gen_speed": 1, "prompt_speed": 2, "ctx_used": 3, "mtp_acceptance": 4,
+_ENGINE_COLS = {"gen_speed": 1, "prompt_speed": 2, "ctx_used": 3, "mtp_acceptance": 4,
                "accept_length": 5}
 _HOST_COLS = {"cpu": 1, "mem_used": 2, "mem_buff_cache": 3, "swap_used": 4,
               "net_rx": 5, "net_tx": 6, "proc_cpu": 7,
               "load_1": 8, "load_5": 9, "load_15": 10}
-_LLAMA_1M_COLS = {"gen_speed": 1, "prompt_speed": 3, "ctx_used": 4, "mtp_acceptance": 5,
+_ENGINE_1M_COLS = {"gen_speed": 1, "prompt_speed": 3, "ctx_used": 4, "mtp_acceptance": 5,
                   "accept_length": 6}
 _HOST_1M_COLS = {"cpu": 1, "mem_used": 2, "swap_used": 3,
                  "net_rx": 4, "net_tx": 5, "proc_cpu": 6}
@@ -76,14 +76,14 @@ def _history_from_store(store, host_id: str, window: int,
         tier = "raw"
         # 步长下推到 SQL：任意窗口都只取 ~600 行（24h 窗口从 8.6 万行降到 600 行）
         stride = max(1, window // 600)
-        series.update(_series_from_rows(store.query_llama(host_id, t0, t1, stride), _LLAMA_COLS))
+        series.update(_series_from_rows(store.query_engine(host_id, t0, t1, stride), _ENGINE_COLS))
         hrows = store.query_host(host_id, t0, t1, stride)
         series.update(_series_from_rows(hrows, _HOST_COLS))
         series.update(_gpu_series(hrows, 11, _GPU_KEYS))
     else:
         tier = "1m"
         stride = max(1, window // 600)
-        series.update(_series_from_rows(store.query_llama_1m(host_id, t0, t1, stride), _LLAMA_1M_COLS))
+        series.update(_series_from_rows(store.query_engine_1m(host_id, t0, t1, stride), _ENGINE_1M_COLS))
         hrows = store.query_host_1m(host_id, t0, t1, stride)
         series.update(_series_from_rows(hrows, _HOST_1M_COLS))
         series.update(_gpu_series(hrows, 7, _GPU_1M_KEYS))
@@ -109,8 +109,8 @@ async def panel_health(request: Request):
     for mid, m in reg.monitors.items():
         snap = m.snapshot()
         hosts[mid] = {
-            "llama_online": snap["llama"]["online"],
             "engine": snap["engine"]["type"],
+            "engine_display": snap["engine"].get("display", ""),
             "engine_online": snap["engine"]["online"],
             "ssh_ok": snap["host_metrics"].get("reachable", False),
         }

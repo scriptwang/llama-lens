@@ -31,7 +31,7 @@ class FakeStore:
         self.calls.append((name, stride))
         self.ranges.append((t0, t1))
 
-    def query_llama(self, host_id, t0, t1, stride=1):
+    def query_engine(self, host_id, t0, t1, stride=1):
         self._rec("llama", t0, t1, stride)
         return []
 
@@ -39,7 +39,7 @@ class FakeStore:
         self._rec("host", t0, t1, stride)
         return []
 
-    def query_llama_1m(self, host_id, t0, t1, stride=1):
+    def query_engine_1m(self, host_id, t0, t1, stride=1):
         self._rec("llama_1m", t0, t1, stride)
         return []
 

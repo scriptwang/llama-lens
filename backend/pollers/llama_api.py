@@ -2,7 +2,7 @@
 
 - /health + /slots 每 interval（默认 1s）轮询；/props + /v1/models 每 slow_interval（默认 30s）。
 - 每 slot 速度差分（n_decoded / n_prompt_tokens_processed），任务开始/结束事件。
-- 连续 3 次请求失败 → online=False + llama_down 事件；恢复 → llama_up。
+- 连续 3 次请求失败 → online=False + engine_down 事件；恢复 → engine_up。
 - 模型路径变化 → model_change 事件。
 - 兼容 Python 3.9。
 """
@@ -129,7 +129,7 @@ class LlamaPoller:
         self._fail_count = 0
         if not self.state["online"]:
             self.state["online"] = True
-            self.events.set_llama_online(now, True, (self.state["model"] or {}).get("name", ""))
+            self.events.set_engine_online(now, True, (self.state["model"] or {}).get("name", ""))
 
         # 新版 llama.cpp 返回裸数组 [ {...} ]，旧版返回 {"slots": [...]}
         if isinstance(data, list):
@@ -155,7 +155,7 @@ class LlamaPoller:
             for s in self.state["slots"]:
                 s["gen_speed_tps"] = 0.0
                 s["prompt_speed_tps"] = 0.0
-            self.events.set_llama_online(now, False)
+            self.events.set_engine_online(now, False)
 
     # ------------------------------------------------------------------
     def _process_slots(self, slots: list, now: float) -> None:

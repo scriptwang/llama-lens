@@ -6,11 +6,11 @@ from backend.history import HistoryStore, HistoryWriter
 
 def test_store_write_query(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
-    store.write_llama([("h1", 1000, 10.0, 20.0, 100, None, None),
+    store.write_engine([("h1", 1000, 10.0, 20.0, 100, None, None),
                        ("h1", 1001, 11.0, 21.0, 101, 0.9, 3.5)])
     store.write_host([("h1", 1000, 50.0, 1000.0, 100.0, 5.0, 1.0, 2.0,
                        0.5, 0.4, 0.3, 0.2, json.dumps({"0": {"util": 90.0}}))])
-    assert len(store.query_llama("h1", 999, 1002)) == 2
+    assert len(store.query_engine("h1", 999, 1002)) == 2
     hrows = store.query_host("h1", 999, 1002)
     assert len(hrows) == 1
     assert json.loads(hrows[0][11])["0"]["util"] == 90.0
@@ -36,11 +36,11 @@ def test_aggregate_minute(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
     m = 1800000000  # 分钟边界
     for i in range(60):
-        store.write_llama([("h1", m + i, 10.0 + i, 20.0, 100 + i, None, 3.5 + i)])
+        store.write_engine([("h1", m + i, 10.0 + i, 20.0, 100 + i, None, 3.5 + i)])
         store.write_host([("h1", m + i, 50.0, 1000.0 + i, None, 1.0, 1.0,
                            2.0, None, None, None, None, None)])
     store.aggregate_minute("h1", m)
-    ll = store.query_llama_1m("h1", m, m + 60)
+    ll = store.query_engine_1m("h1", m, m + 60)
     assert len(ll) == 1
     # 列序: ts, gen_avg, gen_max, prompt_avg, ctx_max, mtp_avg
     assert abs(ll[0][1] - 39.5) < 0.01   # gen_avg = mean(10..69)
@@ -54,7 +54,7 @@ def test_aggregate_minute(tmp_path):
     assert hh[0][4] == 60.0              # net_rx_sum = 60 × 1.0
     # 空分钟不产生行
     store.aggregate_minute("h1", m + 60)
-    assert len(store.query_llama_1m("h1", m + 60, m + 120)) == 0
+    assert len(store.query_engine_1m("h1", m + 60, m + 120)) == 0
     store.close()
 
 
@@ -71,13 +71,13 @@ def test_writer_flush_and_close(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
     w = HistoryWriter(store, flush_interval=1.0, raw_days=7, agg_days=90, events_days=30)
     now = time.time()
-    w.enqueue_llama("h1", now, "gen_speed", 42.0)
+    w.enqueue_engine("h1", now, "gen_speed", 42.0)
     w.enqueue_host("h1", now, "cpu", 55.0)
     w.enqueue_host("h1", now, "gpu_util_0", 90.0)
     w.enqueue_event("h1", {"ts": now, "level": "info", "type": "t", "msg": "m"})
     w.close()  # join + 最终刷盘
     t0, t1 = int(now) - 5, int(now) + 5
-    assert len(store.query_llama("h1", t0, t1)) == 1
+    assert len(store.query_engine("h1", t0, t1)) == 1
     hrows = store.query_host("h1", t0, t1)
     assert len(hrows) == 1
     assert json.loads(hrows[0][11])["0"]["util"] == 90.0

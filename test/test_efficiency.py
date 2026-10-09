@@ -21,13 +21,13 @@ class FakeStore:
                     json.dumps({"0": {"util": 50, "mem": 100, "temp": 60, "power": 100.0}}))
                    for t in range(t0, self.now, 2)]
 
-    def query_llama(self, host_id, t0, t1, stride=1):
+    def query_engine(self, host_id, t0, t1, stride=1):
         return [r for r in self.ll if t0 <= r[0] < t1][::stride]
 
     def query_host(self, host_id, t0, t1, stride=1):
         return [r for r in self.hh if t0 <= r[0] < t1][::stride]
 
-    def query_llama_1m(self, host_id, t0, t1, stride=1):
+    def query_engine_1m(self, host_id, t0, t1, stride=1):
         return []
 
     def query_host_1m(self, host_id, t0, t1, stride=1):

@@ -7,6 +7,7 @@ import time
 
 from fastapi import APIRouter, Depends, Request
 
+from ...engine.spec import get_spec
 from ..core import scanner
 from ..errors import ok
 from ..ssh_pool import exec_cmd, pool
@@ -37,7 +38,7 @@ def _build_markdown(row, snap, services, events, err_logs) -> str:
     # ---- 总体状态 ----
     L.append("## 总体状态")
     if snap:
-        ll = snap.get("llama") or {}
+        ll = snap.get("engine") or {}
         hm = snap.get("host_metrics") or {}
         alerts = snap.get("alerts") or []
         danger = [a for a in alerts if a["level"] == "danger"]
@@ -113,7 +114,7 @@ def _build_markdown(row, snap, services, events, err_logs) -> str:
     # ---- llama API ----
     L.append("## 引擎 API")
     if snap:
-        ll = snap.get("llama") or {}
+        ll = snap.get("engine") or {}
         model = ll.get("model") or {}
         L.append("- /health：%s" % ("OK（在线）" if ll.get("online") else "失败（离线）"))
         L.append("- 模型：%s" % (model.get("name") or "—"))
@@ -148,7 +149,7 @@ def _build_markdown(row, snap, services, events, err_logs) -> str:
 
 def _build_data(row, snap, services, events, err_logs) -> dict:
     """结构化体检数据（前端卡片渲染用；markdown 保留给复制/下载）"""
-    ll = (snap or {}).get("llama") or {}
+    ll = (snap or {}).get("engine") or {}
     hm = (snap or {}).get("host_metrics") or {}
     alerts = (snap or {}).get("alerts") or []
     danger = [a for a in alerts if a["level"] == "danger"]
@@ -167,7 +168,8 @@ def _build_data(row, snap, services, events, err_logs) -> dict:
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         },
         "overall": {
-            "llama_online": bool(ll.get("online")),
+            "engine_online": bool(ll.get("online")),
+            "engine_display": ll.get("display") or "",
             "ssh_ok": bool(hm.get("reachable")),
             "alerts_total": len(alerts),
             "alerts_danger": len(danger),
@@ -206,7 +208,7 @@ def _build_data(row, snap, services, events, err_logs) -> dict:
              "sub_state": s.get("sub_state") or "—", "unit_file_state": s.get("unit_file_state") or "—"}
             for s in services
         ],
-        "llama_api": {
+        "engine_api": {
             "online": bool(ll.get("online")),
             "model": model.get("name") or "—",
             "gen_speed_tps": ll.get("gen_speed_tps") or 0,
@@ -226,7 +228,8 @@ def _error_logs(client, row) -> list:
         cmd = ("tail -n 1000 %s 2>/dev/null | grep -iE 'error|fail|fatal|exception|panic' | tail -n 50"
                % shlex.quote(row["log_path"]))
     else:
-        unit = row["log_unit"] or row["systemd_unit"] or "llama-server"
+        unit = (row["log_unit"] or row["systemd_unit"]
+                or get_spec(row["engine_type"] or "").unit_hint)
         cmd = "journalctl -u %s -p err --no-pager -n 50 2>/dev/null" % shlex.quote(unit)
     code, out, _ = exec_cmd(client, cmd, timeout=15)
     if code != 0 or not out.strip():
@@ -255,7 +258,7 @@ def diagnostic(host_id: int, request: Request, user: str = Depends(get_current_u
         "data": _build_data(row, snap, services, events, err_logs),
         "generated_at": time.time(),
         "summary": {
-            "llama_online": bool((snap or {}).get("llama", {}).get("online")),
+            "engine_online": bool((snap or {}).get("engine", {}).get("online")),
             "ssh_ok": bool((snap or {}).get("host_metrics", {}).get("reachable")),
             "alerts": len((snap or {}).get("alerts") or []),
             "services": len(services),

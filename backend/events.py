@@ -5,7 +5,7 @@
 - ssh:   connected ⇄ disconnected
 - task:  idle → running (task_start) → idle (task_end, 带统计)
 - model: model_path 变化 → model_change
-- boot:  日志 "listening"/"model loaded" → llama_boot
+- boot:  日志 "listening"/"model loaded" → 写入 log_poller.state["boot"]（不发事件）
 
 事件环形缓冲 200 条，字段 {ts, level, type, msg}。兼容 Python 3.9。
 """
@@ -26,7 +26,7 @@ class EventDetector:
         self.events: deque = deque(maxlen=maxlen)
         self._sink = sink  # 可选持久化回调 sink(event_dict)
         self._notify_sink = None  # 可选推送回调 notify_sink(event_dict)
-        self._llama_online: Optional[bool] = None
+        self._engine_online: Optional[bool] = None
         self._ssh_connected: Optional[bool] = None
         self._task_running: bool = False
         self._running_task_id: Optional[int] = None
@@ -60,22 +60,22 @@ class EventDetector:
             except Exception:
                 pass  # 推送失败不影响事件检测
 
-    def set_llama_online(self, ts: float, online: bool, model_name: str = "",
-                         engine_name: str = "llama") -> None:
-        if self._llama_online is None:
-            self._llama_online = online
+    def set_engine_online(self, ts: float, online: bool, model_name: str = "",
+                          engine_name: str = "引擎") -> None:
+        if self._engine_online is None:
+            self._engine_online = online
             if online:
-                self.emit(ts, "info", "llama_up", "%s 上线" % engine_name
+                self.emit(ts, "info", "engine_up", "%s 上线" % engine_name
                           + (" · 模型 %s" % model_name if model_name else ""))
             return
-        if online != self._llama_online:
-            self._llama_online = online
+        if online != self._engine_online:
+            self._engine_online = online
             if online:
-                self.emit(ts, "info", "llama_up", "%s 恢复在线" % engine_name
+                self.emit(ts, "info", "engine_up", "%s 恢复在线" % engine_name
                           + (" · 模型 %s" % model_name if model_name else ""))
             else:
                 self.reset_task_state()
-                self.emit(ts, "error", "llama_down", "%s 离线" % engine_name)
+                self.emit(ts, "error", "engine_down", "%s 离线" % engine_name)
 
     def set_ssh_connected(self, ts: float, connected: bool) -> None:
         if self._ssh_connected is None:
@@ -207,9 +207,6 @@ class EventDetector:
             self._model_path = model_path
             self.emit(ts, "warn", "model_change", "模型变更: %s → %s" % (_short(old), _short(model_path)))
 
-    def llama_boot(self, ts: float, info: str) -> None:
-        self.emit(ts, "info", "llama_boot", "llama 启动: " + info)
-
     # ------------------------------------------------------------------
     # 阈值穿越事件：按 metric 跟踪级别变化（normal/warn/danger）
     ALERT_COOLDOWN_S = 30.0
@@ -279,8 +276,8 @@ class EventDetector:
         return items[-limit:] if limit > 0 else items
 
     @property
-    def llama_online(self) -> Optional[bool]:
-        return self._llama_online
+    def engine_online(self) -> Optional[bool]:
+        return self._engine_online
 
     @property
     def ssh_connected(self) -> Optional[bool]:

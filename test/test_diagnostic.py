@@ -12,8 +12,9 @@ def _row():
 
 def _snap():
     return {
-        "llama": {"online": True, "gen_speed_tps": 45.2,
-                  "model": {"name": "Qwen3.8-27B-Q6_K.gguf"}},
+        "engine": {"online": True, "type": "llama_cpp", "display": "llama.cpp",
+                   "gen_speed_tps": 45.2,
+                   "model": {"name": "Qwen3.8-27B-Q6_K.gguf"}},
         "host_metrics": {
             "reachable": True,
             "cpu": {"usage_pct": 12.5, "load": [0.5, 0.4, 0.3]},

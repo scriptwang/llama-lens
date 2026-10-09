@@ -77,12 +77,12 @@ def test_event_detector_notify_sink():
     det = EventDetector()
     det.set_notify_sink(got.append)
     det.emit(1.0, "danger", "alert", "GPU0 温度超阈值")
-    det.emit(2.0, "error", "llama_down", "llama 离线")
+    det.emit(2.0, "error", "engine_down", "引擎 离线")
     det.emit(3.0, "info", "task_start", "任务 #1 开始")  # 不推
     det.emit(4.0, "info", "task_end", "任务结束")        # 不推
     det.emit(5.0, "warn", "ssh_down", "SSH 断开")
     types = [e["type"] for e in got]
-    assert types == ["alert", "llama_down", "ssh_down"]
+    assert types == ["alert", "engine_down", "ssh_down"]
 
 
 def test_event_detector_no_sink_no_error():

@@ -15,7 +15,8 @@ class _FakeMonitor:
 
     def snapshot(self):
         self.calls += 1
-        return {"ts": 1, "host": {"id": "h1", "name": "h1"}, "llama": {"online": True}}
+        return {"ts": 1, "host": {"id": "h1", "name": "h1"},
+                "engine": {"online": True, "type": "llama_cpp", "display": "llama.cpp"}}
 
 
 def test_host_hub_reuses_same_hub():
@@ -49,7 +50,7 @@ def test_ws_host_broadcasts_snapshot(monkeypatch):
         with client.websocket_connect("/ws/hosts/h1") as ws:
             data = ws.receive_json()
             assert data["host"]["id"] == "h1"
-            assert data["llama"]["online"] is True
+            assert data["engine"]["online"] is True
     # 断开后 hub 仍在 monitor 上，close 应可安全调用
     mon._ws_hub.close()
 

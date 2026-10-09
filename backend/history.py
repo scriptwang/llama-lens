@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 log = logging.getLogger("llamalens.history")
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS ts_llama (
+CREATE TABLE IF NOT EXISTS ts_engine (
   host_id TEXT NOT NULL, ts INTEGER NOT NULL,
   gen_speed REAL, prompt_speed REAL, ctx_used REAL, mtp_acceptance REAL,
   accept_length REAL,
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS ts_host (
   gpu TEXT,
   PRIMARY KEY (host_id, ts)
 );
-CREATE TABLE IF NOT EXISTS ts_llama_1m (
+CREATE TABLE IF NOT EXISTS ts_engine_1m (
   host_id TEXT NOT NULL, ts INTEGER NOT NULL,
   gen_avg REAL, gen_max REAL, prompt_avg REAL, ctx_max REAL, mtp_avg REAL,
   accept_avg REAL,
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_host_ts ON events(host_id, ts);
 """
 
-LLAMA_SERIES = ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance", "accept_length")
+ENGINE_SERIES = ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance", "accept_length")
 HOST_SERIES = ("cpu", "mem_used", "mem_buff_cache", "swap_used",
                "net_rx", "net_tx", "proc_cpu", "load_1", "load_5", "load_15")
 GPU_KINDS = {"gpu_util": "util", "gpu_mem": "mem", "gpu_temp": "temp", "gpu_power": "power"}
@@ -76,10 +76,24 @@ class HistoryStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        # P5b 表名去引擎化：ts_llama → ts_engine（RENAME 只改元数据，不复制行）。
+        # 必须在建表之前执行，否则 SCHEMA 先建出空的 ts_engine，旧数据会留在 ts_llama 里。
+        for old_t, new_t in (("ts_llama", "ts_engine"), ("ts_llama_1m", "ts_engine_1m")):
+            try:
+                has_old = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (old_t,)).fetchone()
+                has_new = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (new_t,)).fetchone()
+                if has_old and not has_new:
+                    self._conn.execute("ALTER TABLE %s RENAME TO %s" % (old_t, new_t))
+                    self._conn.commit()
+                    log.info("历史库表改名：%s → %s", old_t, new_t)
+            except sqlite3.Error:
+                log.exception("历史库表改名失败：%s → %s", old_t, new_t)
         self._conn.executescript(SCHEMA)
         self._conn.commit()
         # 旧库非破坏性迁移：新列缺失时 ALTER 追加（旧行为保持不变）
-        for table, col in (("ts_llama", "accept_length REAL"), ("ts_llama_1m", "accept_avg REAL")):
+        for table, col in (("ts_engine", "accept_length REAL"), ("ts_engine_1m", "accept_avg REAL")):
             try:
                 cols = [r[1] for r in self._conn.execute("PRAGMA table_info(%s)" % table)]
                 if col.split()[0] not in cols:
@@ -104,12 +118,12 @@ class HistoryStore:
     # ------------------------------------------------------------------
     # 写
     # ------------------------------------------------------------------
-    def write_llama(self, rows: List[Tuple]) -> None:
+    def write_engine(self, rows: List[Tuple]) -> None:
         if not rows:
             return
         with self._lock:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO ts_llama VALUES (?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO ts_engine VALUES (?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
     def write_host(self, rows: List[Tuple]) -> None:
@@ -120,12 +134,12 @@ class HistoryStore:
                 "INSERT OR REPLACE INTO ts_host VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
-    def write_llama_1m(self, rows: List[Tuple]) -> None:
+    def write_engine_1m(self, rows: List[Tuple]) -> None:
         if not rows:
             return
         with self._lock:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO ts_llama_1m VALUES (?,?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO ts_engine_1m VALUES (?,?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
     def write_host_1m(self, rows: List[Tuple]) -> None:
@@ -147,9 +161,9 @@ class HistoryStore:
     # ------------------------------------------------------------------
     # 读
     # ------------------------------------------------------------------
-    def query_llama(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
+    def query_engine(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
         sql = ("SELECT ts, gen_speed, prompt_speed, ctx_used, mtp_acceptance, accept_length "
-               "FROM ts_llama WHERE host_id=? AND ts BETWEEN ? AND ?")
+               "FROM ts_engine WHERE host_id=? AND ts BETWEEN ? AND ?")
         params: List[Any] = [host_id, t0, t1]
         if stride > 1:
             sql += " AND ts % ? = 0"
@@ -170,9 +184,9 @@ class HistoryStore:
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
 
-    def query_llama_1m(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
+    def query_engine_1m(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
         sql = ("SELECT ts, gen_avg, gen_max, prompt_avg, ctx_max, mtp_avg, accept_avg "
-               "FROM ts_llama_1m WHERE host_id=? AND ts BETWEEN ? AND ?")
+               "FROM ts_engine_1m WHERE host_id=? AND ts BETWEEN ? AND ?")
         params: List[Any] = [host_id, t0, t1]
         if stride > 1:
             sql += " AND ts % ? = 0"
@@ -208,7 +222,7 @@ class HistoryStore:
     def aggregate_minute(self, host_id: str, minute_start: int) -> None:
         """把 [minute_start, minute_start+60) 的原始数据聚合进 1m 表。"""
         t0, t1 = minute_start, minute_start + 60
-        ll = self.query_llama(host_id, t0, t1)
+        ll = self.query_engine(host_id, t0, t1)
         if ll:
             def _avg(idx):
                 vs = [r[idx] for r in ll if r[idx] is not None]
@@ -216,7 +230,7 @@ class HistoryStore:
             def _max(idx):
                 vs = [r[idx] for r in ll if r[idx] is not None]
                 return max(vs) if vs else None
-            self.write_llama_1m([(host_id, t0, _avg(1), _max(1), _avg(2), _max(3), _avg(4), _avg(5))])
+            self.write_engine_1m([(host_id, t0, _avg(1), _max(1), _avg(2), _max(3), _avg(4), _avg(5))])
         hh = self.query_host(host_id, t0, t1)
         if hh:
             def _havg(idx):
@@ -256,7 +270,7 @@ class HistoryStore:
     def cleanup(self, raw_cutoff: int, agg_cutoff: int, events_cutoff: int) -> None:
         """分批删除超期数据（每批 1 万行，避免长事务）。"""
         with self._lock:
-            for table in ("ts_llama", "ts_host"):
+            for table in ("ts_engine", "ts_host"):
                 while True:
                     cur = self._conn.execute(
                         "DELETE FROM %s WHERE rowid IN "
@@ -264,7 +278,7 @@ class HistoryStore:
                         (raw_cutoff,))
                     if cur.rowcount == 0:
                         break
-            for table in ("ts_llama_1m", "ts_host_1m"):
+            for table in ("ts_engine_1m", "ts_host_1m"):
                 while True:
                     cur = self._conn.execute(
                         "DELETE FROM %s WHERE rowid IN "
@@ -292,7 +306,7 @@ class HistoryWriter:
         self._raw_cutoff = int(time.time()) - raw_days * 86400
         self._agg_cutoff = int(time.time()) - agg_days * 86400
         self._events_cutoff = int(time.time()) - events_days * 86400
-        self._llama: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
+        self._engine_rows: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
         self._host: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
         self._events: List[Tuple] = []
         self._lock = threading.Lock()
@@ -305,9 +319,9 @@ class HistoryWriter:
     # ------------------------------------------------------------------
     # 入队（事件循环线程调用，必须快）
     # ------------------------------------------------------------------
-    def enqueue_llama(self, host_id: str, ts: float, name: str, value) -> None:
+    def enqueue_engine(self, host_id: str, ts: float, name: str, value) -> None:
         with self._lock:
-            self._llama.setdefault((host_id, int(ts)), {})[name] = value
+            self._engine_rows.setdefault((host_id, int(ts)), {})[name] = value
 
     def enqueue_host(self, host_id: str, ts: float, name: str, value) -> None:
         with self._lock:
@@ -331,13 +345,13 @@ class HistoryWriter:
 
     def _flush(self) -> None:
         with self._lock:
-            llama, host, events = self._llama, self._host, self._events
-            self._llama, self._host, self._events = {}, {}, []
-        if llama:
+            engine_rows, host, events = self._engine_rows, self._host, self._events
+            self._engine_rows, self._host, self._events = {}, {}, []
+        if engine_rows:
             rows = [(h, ts, d.get("gen_speed"), d.get("prompt_speed"),
                      d.get("ctx_used"), d.get("mtp_acceptance"), d.get("accept_length"))
-                    for (h, ts), d in llama.items()]
-            self._store.write_llama(rows)
+                    for (h, ts), d in engine_rows.items()]
+            self._store.write_engine(rows)
         if host:
             rows = []
             for (h, ts), d in host.items():

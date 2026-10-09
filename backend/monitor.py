@@ -1,7 +1,7 @@
 """HostMonitor / MonitorRegistry。
 
 - HostMonitor：每台主机一个独立监控单元（采集 + 缓冲 + 事件 + 快照），一台故障不影响其他主机。
-- 1s tick：速度来源优先级（日志 tg_3s > /slots 差分）→ 写 llama 环形缓冲 → 生成快照（含 alerts）。
+- 1s tick：速度来源优先级（日志 tg_3s > /slots 差分）→ 写引擎环形缓冲 → 生成快照（含 alerts）。
 - MonitorRegistry：管理所有 HostMonitor，提供门户摘要。
 - 兼容 Python 3.9。
 """
@@ -35,10 +35,10 @@ class HostMonitor:
         self.events = EventDetector(sink=self._event_sink)
         self.events.set_notify_sink(self._notify_sink)
         self.diff = DiffEngine()
-        self.ring_llama = RingBuffer(global_cfg.llama_points, sink=self._llama_sink)
+        self.ring_engine = RingBuffer(global_cfg.engine_points, sink=self._engine_sink)
         self.ring_host = RingBuffer(global_cfg.host_points, sink=self._host_sink)
         self.ssh = SshConnection(cfg.ssh, self.events, cfg.id)
-        self.engine = create_engine(cfg, self.events, self.ssh, self.ring_llama)
+        self.engine = create_engine(cfg, self.events, self.ssh, self.ring_engine)
         self.ssh_poller = SshPoller(cfg, self.ssh, self.diff, self.ring_host, self.events)
         self._tasks: List[asyncio.Task] = []
         self._snapshot: Optional[Dict[str, Any]] = None
@@ -46,9 +46,9 @@ class HostMonitor:
         self._ws_hub = None  # 主机 WS fanout（ws.py 创建，stop 时关闭）
 
     # ------------------------------------------------------------------
-    def _llama_sink(self, name: str, ts: float, value) -> None:
+    def _engine_sink(self, name: str, ts: float, value) -> None:
         if self.writer is not None:
-            self.writer.enqueue_llama(self.cfg.id, ts, name, value)
+            self.writer.enqueue_engine(self.cfg.id, ts, name, value)
 
     def _host_sink(self, name: str, ts: float, value) -> None:
         if self.writer is not None:
@@ -60,7 +60,10 @@ class HostMonitor:
         if not (cfg.notify_enabled and cfg.notify_url):
             return
         from .notify import send_async
-        title = {"alert": "阈值告警", "llama_up": "llama 上线", "llama_down": "llama 离线",
+        # engine_up/down 为当前事件类型；llama_up/down 是历史行（改名前入库），保留映射
+        title = {"alert": "阈值告警",
+                 "engine_up": "引擎上线", "engine_down": "引擎离线",
+                 "llama_up": "引擎上线", "llama_down": "引擎离线",
                  "ssh_up": "SSH 重连", "ssh_down": "SSH 断开"}.get(ev.get("type"), ev.get("type", "事件"))
         try:
             loop = asyncio.get_running_loop()
@@ -106,16 +109,16 @@ class HostMonitor:
                 gen, prompt, source = self.engine.speeds()
                 # 离线时写 None（未知）而非 0，历史曲线出现断点而不是假零线
                 online = self.engine.online
-                self.ring_llama.push("gen_speed", now, gen if online else None)
-                self.ring_llama.push("prompt_speed", now, prompt if online else None)
+                self.ring_engine.push("gen_speed", now, gen if online else None)
+                self.ring_engine.push("prompt_speed", now, prompt if online else None)
                 self._snapshot = self._build_snapshot(gen, prompt, source)
                 # 上下文占用 1s 采样（取自合并后快照的 engine 块）；
                 # 任务结束点由 LogPoller 另行写入（权威值），离线写 None 形成断点
                 ctx_used = (self._snapshot["engine"].get("ctx") or {}).get("used")
-                self.ring_llama.push("ctx_used", now, ctx_used if online else None)
+                self.ring_engine.push("ctx_used", now, ctx_used if online else None)
                 # 引擎专属时序项（如 SGLang 投机接受长度）
                 for name, value in (self.engine.ring_extras() or {}).items():
-                    self.ring_llama.push(name, now, value if online else None)
+                    self.ring_engine.push(name, now, value if online else None)
             except Exception:
                 log.exception("[%s] tick 失败", self.cfg.id)
 
@@ -141,9 +144,6 @@ class HostMonitor:
             "ts": now,
             "host": {"id": self.cfg.id, "name": self.cfg.name},
             "engine": block,
-            # 旧字段兼容：llama 引擎与 engine 块同形；其他引擎给降级副本
-            "llama": block if block.get("type") == "llama_cpp"
-                     else self._llama_compat(block),
             "host_metrics": host_metrics,
             "events": self.events.list(50),
         }
@@ -151,19 +151,6 @@ class HostMonitor:
         # 阈值穿越事件（级别变化：升级/恢复）
         self.events.check_alerts(snap["alerts"])
         return snap
-
-    @staticmethod
-    def _llama_compat(block: Dict[str, Any]) -> Dict[str, Any]:
-        """非 llama 引擎的旧 snap["llama"] 兼容副本（形状与旧版一致，无日志/槽位数据）。"""
-        return {
-            "online": block.get("online", False),
-            "model": block.get("model") or {},
-            "gen_speed_tps": block.get("gen_speed_tps", 0.0),
-            "prompt_speed_tps": block.get("prompt_speed_tps", 0.0),
-            "speed_source": block.get("speed_source", "api"),
-            "log": None,
-            "slots": [],
-        }
 
     # ------------------------------------------------------------------
     def history(self, window_s: int) -> Dict[str, Any]:
@@ -177,7 +164,7 @@ class HostMonitor:
 
         for name in ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance",
                      "accept_length"):
-            add(self.ring_llama, name)
+            add(self.ring_engine, name)
         for name in HOST_SERIES:
             add(self.ring_host, name)
         for name in self.ring_host.names():
@@ -195,13 +182,13 @@ class HostMonitor:
             return
         now = int(time.time())
         try:
-            t0_llama = now - max(self.ring_llama.maxlen, 3600)
-            lrows = store.query_llama(self.cfg.id, t0_llama, now)
-            if lrows:
-                self.ring_llama.load("gen_speed", [(r[0], r[1]) for r in lrows])
-                self.ring_llama.load("prompt_speed", [(r[0], r[2]) for r in lrows])
-                self.ring_llama.load("ctx_used", [(r[0], r[3]) for r in lrows])
-                self.ring_llama.load("mtp_acceptance", [(r[0], r[4]) for r in lrows])
+            t0_engine = now - max(self.ring_engine.maxlen, 3600)
+            erows = store.query_engine(self.cfg.id, t0_engine, now)
+            if erows:
+                self.ring_engine.load("gen_speed", [(r[0], r[1]) for r in erows])
+                self.ring_engine.load("prompt_speed", [(r[0], r[2]) for r in erows])
+                self.ring_engine.load("ctx_used", [(r[0], r[3]) for r in erows])
+                self.ring_engine.load("mtp_acceptance", [(r[0], r[4]) for r in erows])
 
             t0_host = now - max(self.ring_host.maxlen, 3600)
             hrows = store.query_host(self.cfg.id, t0_host, now)
@@ -234,7 +221,7 @@ class HostMonitor:
     # ------------------------------------------------------------------
     def portal_summary(self) -> Dict[str, Any]:
         snap = self.snapshot()
-        ll = snap["llama"]
+        ll = snap["engine"]
         hm = snap["host_metrics"]
         model = ll.get("model") or {}
         mem = hm.get("mem") or {}
@@ -246,12 +233,14 @@ class HostMonitor:
                 "mem_pct": round(g["mem_used_mb"] / g["mem_total_mb"] * 100.0, 1)
                 if g.get("mem_total_mb") else None,
             })
-        spark = downsample(self.ring_llama.window("gen_speed", 60, time.time()), 30)
+        spark = downsample(self.ring_engine.window("gen_speed", 60, time.time()), 30)
         alerts = snap.get("alerts", [])
         return {
             "id": self.cfg.id,
             "name": self.cfg.name,
             "online": ll.get("online", False),
+            "engine_name": ll.get("display", ""),
+            "engine_caps": ll.get("capabilities", []),
             "ssh_ok": hm.get("reachable", False),
             "model_name": model.get("name", ""),
             "n_params": model.get("n_params"),

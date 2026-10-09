@@ -154,7 +154,7 @@ class HostConfig:
 @dataclass
 class GlobalConfig:
     push_interval: float = 1.0
-    llama_points: int = 3600     # llama 指标环形缓冲点数 @1s（1h）
+    engine_points: int = 3600      # 引擎指标环形缓冲点数 @1s（1h）
     host_points: int = 1800      # host 指标环形缓冲点数 @2s（1h）
     thresholds: Dict[str, Dict[str, float]] = field(default_factory=dict)
     # 历史持久化（SQLite 两级存储，详见 docs/05）
@@ -342,7 +342,8 @@ def load_config(base_dir: str, env_file: Optional[str] = None,
     h_raw = g_raw.get("history") or {}
     global_cfg = GlobalConfig(
         push_interval=float(g_raw.get("push_interval", 1.0)),
-        llama_points=int(h_raw.get("llama_points", 3600)),
+        engine_points=int(h_raw.get("engine_points",
+                          h_raw.get("llama_points", 3600))),  # 旧键 llama_points 兼容
         host_points=int(h_raw.get("host_points", 1800)),
         thresholds=g_raw.get("thresholds") or {},
         history_enabled=bool(h_raw.get("enabled", True)),
