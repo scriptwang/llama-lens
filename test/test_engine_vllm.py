@@ -133,6 +133,21 @@ def test_speculative_accept_rate():
     assert e.state["speculative"]["accept_rate"] == 0.7   # (650-300)/(1000-500)
 
 
+def test_ring_extras_use_persisted_series_names():
+    """ring_extras 的键必须是 history.ENGINE_SERIES 里的列名。
+
+    此前自造 accept_rate：ts_engine 没有该列，HistoryWriter 静默丢弃，
+    表现为面板实时值正常但历史 mtp_acceptance 恒空。
+    """
+    from backend.history import ENGINE_SERIES
+    e = _engine()
+    e._apply_metrics(parse(METRICS_V1_1), 100.0)
+    e._apply_metrics(parse(METRICS_V1_2), 102.0)
+    extras = e.ring_extras()
+    assert extras and set(extras) <= set(ENGINE_SERIES)
+    assert extras["mtp_acceptance"] == 70.0     # accept_rate 0.7 → 百分比
+
+
 def test_missing_metrics_leaves_fields_empty_not_zero():
     e = _engine()
     e._apply_metrics(parse("unrelated_metric 1\n"), 100.0)

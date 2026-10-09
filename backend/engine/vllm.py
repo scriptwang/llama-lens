@@ -202,7 +202,9 @@ class VllmEngine(EngineAdapter):
         spec = self.state["speculative"]
         if spec.get("accept_rate") is None:
             return None
-        return {"accept_rate": spec["accept_rate"] * 100.0}
+        # 时序列名必须是 history.ENGINE_SERIES 里的 mtp_acceptance；
+        # 自造 accept_rate 会被 HistoryWriter 静默丢弃（ts_engine 无该列）
+        return {"mtp_acceptance": spec["accept_rate"] * 100.0}
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,
                     prompt: float, source: str) -> Dict[str, Any]:

@@ -124,7 +124,8 @@ SPECS: Dict[str, EngineSpec] = {
         model_globs=(".ninfer",),
         model_switchable=False,   # 制品在启动时固定 GPU 驻留，切换=重启进程，不做
         log_glob="*.log",
-        notes="单卡单模型 1-8 执行道；/metrics 为 Prometheus 计数器（重启归零）",
+        notes="单卡单模型 1-8 执行道；/metrics 为冒号命名空间 Prometheus"
+              "（llamacpp: 兼容族 + ninfer: 自有族，2026-10-09 tvai 实测）",
     ),
     "vllm": EngineSpec(
         type="vllm",
