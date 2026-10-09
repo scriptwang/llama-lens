@@ -83,3 +83,24 @@ def test_writer_flush_and_close(tmp_path):
     assert json.loads(hrows[0][11])["0"]["util"] == 90.0
     assert len(store.query_events("h1")) == 1
     store.close()
+
+
+def test_writer_flush_drives_aggregation(tmp_path):
+    """回归：_flush() 必须把本批主机交给 1m 聚合。
+
+    P5b 改名时漏改 _flush 里的局部变量 llama → NameError 被 _run 的 try/except 吞掉：
+    插入照常成功（缓冲在 insert 前已 swap 清空，故不重复写），只有 _aggregate_due /
+    _cleanup_due 停摆 —— ts_engine 在涨而 ts_engine_1m 恒不变，真机日志每 5s 一条 ERROR。
+    因此必须直接调用 _flush()（不经线程），让异常暴露出来。
+    """
+    store = HistoryStore(str(tmp_path / "h.db"))
+    w = HistoryWriter(store, flush_interval=1.0, raw_days=7, agg_days=90, events_days=30)
+    seen = []
+    w._aggregate_due = lambda hosts: seen.append(set(hosts))
+    now = time.time()
+    w.enqueue_engine("ha", now, "gen_speed", 10.0)
+    w.enqueue_host("hb", now, "cpu", 20.0)
+    w._flush()
+    assert seen and seen[0] == {"ha", "hb"}
+    w.close()
+    store.close()

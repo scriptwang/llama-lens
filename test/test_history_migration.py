@@ -4,6 +4,7 @@ RENAME 只改元数据不复制行；迁移必须发生在 executescript(SCHEMA)
 否则 SCHEMA 先建出空的新表，旧数据会被留在旧表里（静默丢历史）。
 """
 import sqlite3
+import time
 
 from backend.history import HistoryStore, HistoryWriter
 
@@ -63,10 +64,17 @@ def test_reopen_is_idempotent(tmp_path):
 
 
 def test_writer_flush_targets_engine_table(tmp_path):
+    """writer 刷盘必须写进改名后的 ts_engine。
+
+    时间戳必须用当前时间：_flush() 末尾会跑保留期清理，raw_days 之前的行会被删除。
+    原先用 1000.4（1970 年）也能"通过"，是因为 _flush 里一处 NameError 在 insert 之后、
+    _cleanup_due 之前中断了执行 —— 修复 NameError 后清理正常执行，假时间戳行被按策略清掉。
+    """
     store = HistoryStore(str(tmp_path / "w.db"))
     w = HistoryWriter(store, flush_interval=1.0, raw_days=7, agg_days=90, events_days=30)
-    w.enqueue_engine("h1", 1000.4, "gen_speed", 42.0)
-    w.close()                                            # join + 最终刷盘
-    rows = store.query_engine("h1", 995, 1005)
+    now = time.time()
+    w.enqueue_engine("h1", now, "gen_speed", 42.0)
+    w.close()                                            # stop + join + 最终刷盘
+    rows = store.query_engine("h1", int(now) - 5, int(now) + 5)
     assert len(rows) == 1 and rows[0][1] == 42.0
     store.close()

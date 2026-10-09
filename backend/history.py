@@ -372,7 +372,7 @@ class HistoryWriter:
             except sqlite3.Error:
                 log.exception("事件落库失败: %s", host_id)
         # 用刚刷盘批次的主机集合驱动聚合（swap 后的新缓冲通常为空，不能作依据）
-        flushed_hosts = {h for h, _ in llama.keys()} | {h for h, _ in host.keys()}
+        flushed_hosts = {h for h, _ in engine_rows.keys()} | {h for h, _ in host.keys()}
         self._aggregate_due(flushed_hosts)
         self._cleanup_due()
 
