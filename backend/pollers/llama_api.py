@@ -1,6 +1,7 @@
 """llama-server HTTP 采集器（LlamaPoller）。
 
 - /health + /slots 每 interval（默认 1s）轮询；/props + /v1/models 每 slow_interval（默认 30s）。
+- 引擎鉴权：cfg.engine.api_key 存在时全部请求带 Authorization: Bearer（复用 engine/httpbase.auth_headers）。
 - 每 slot 速度差分（n_decoded / n_prompt_tokens_processed），任务开始/结束事件。
 - 连续 3 次请求失败 → online=False + engine_down 事件；恢复 → engine_up。
 - 模型路径变化 → model_change 事件。
@@ -14,6 +15,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 from ..config import HostConfig
+from ..engine.httpbase import auth_headers
 from ..events import EventDetector
 
 log = logging.getLogger("llamalens.llama")
@@ -88,12 +90,19 @@ class LlamaPoller:
 
     # ------------------------------------------------------------------
     async def start(self) -> None:
-        log.info("[%s] LlamaPoller 启动 %s:%s（%.1fs / 慢 %.1fs）",
+        # 引擎鉴权：llama-server 以 --api-key 启动时 /slots 等端点返回 401，
+        # 采集必须带 Authorization: Bearer（key 存在主机配置 engine_api_key_enc，
+        # 经 hostsync 解密进 EngineCfg.api_key）。此前 llama_cpp 走遗留 poller
+        # 没接上鉴权，导致带 key 的实例 /health 200 但 /slots 401 → 被误判离线。
+        headers = auth_headers(getattr(self.cfg.engine, "api_key", None))
+        log.info("[%s] LlamaPoller 启动 %s:%s（%.1fs / 慢 %.1fs%s）",
                  self.cfg.id, self.cfg.llama.host, self.cfg.llama.port,
-                 self.cfg.llama.interval, self.cfg.llama.slow_interval)
+                 self.cfg.llama.interval, self.cfg.llama.slow_interval,
+                 "，鉴权 Bearer" if headers else "")
         self._client = httpx.AsyncClient(
             base_url=_base_url(self.cfg.llama.host, self.cfg.llama.port),
             timeout=self.cfg.llama.timeout,
+            headers=headers,
         )
         last_slow = 0.0
         try:
