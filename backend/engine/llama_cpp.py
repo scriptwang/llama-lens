@@ -19,6 +19,7 @@ log = logging.getLogger("llamalens.engine.llama_cpp")
 class LlamaCppEngine(EngineAdapter):
     type_name = "llama_cpp"
     display_name = "llama.cpp"
+    spec_accept_path = ("log", "mtp", "acceptance")
 
     def __init__(self, cfg, events, ssh, ring):
         super().__init__(cfg, events, ssh, ring)

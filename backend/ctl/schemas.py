@@ -2,6 +2,8 @@ from typing import List, Optional
 
 from pydantic import BaseModel
 
+from ..engine.spec import DEFAULT_ENGINE_TYPE
+
 
 class LoginReq(BaseModel):
     username: str
@@ -39,8 +41,8 @@ class HostConnectReq(BaseModel):
     log_catchup_sec: int = 30
     disk_mounts: Optional[list] = None
     thresholds: Optional[dict] = None
-    # 推理引擎配置（默认 llama_cpp；sglang 需 host/port，api_key 可选）
-    engine_type: str = "llama_cpp"
+    # 推理引擎配置（默认类型见 engine/spec.py DEFAULT_ENGINE_TYPE）
+    engine_type: str = DEFAULT_ENGINE_TYPE
     engine_host: Optional[str] = None
     engine_port: Optional[int] = None
     engine_interval: float = 1.0

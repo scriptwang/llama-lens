@@ -130,11 +130,17 @@ def test_connectivity_connect_error_no_key_leak(monkeypatch):
     assert "local-test-key" not in str(d)
 
 
+# 引擎类型 → 服务扫描关键词（新增引擎时两处都要登记，测试会挡住漏登记）
+_SCAN_KEY = {"llama_cpp": "llama", "sglang": "sglang", "ninfer": "ninfer",
+             "vllm": "vllm", "strata": "strata"}
+
+
 def test_builtin_scan_rules_cover_all_engines():
-    """内置扫描规则覆盖面板支持的全部引擎（llama + sglang）。"""
+    """规格表登记的每个引擎都必须有服务扫描关键词（否则该引擎服务扫不出来）。"""
     from backend.ctl import config as cfg
-    assert "llama" in cfg.BUILTIN_SCAN_RULES["name_keywords"]
-    assert "sglang" in cfg.BUILTIN_SCAN_RULES["name_keywords"]
-    assert "sglang" in cfg.BUILTIN_SCAN_RULES["content_markers"]
-    for et in h.ENGINE_TYPES:
-        assert et in ("llama_cpp", "sglang")
+    from backend.engine.spec import known_types
+    rules = cfg.BUILTIN_SCAN_RULES
+    for et in known_types():
+        key = _SCAN_KEY[et]
+        assert key in rules["name_keywords"], "%s 缺 name_keywords" % et
+        assert any(key in b for b in rules["binary_names"]), "%s 缺 binary_names" % et

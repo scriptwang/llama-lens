@@ -12,6 +12,8 @@ from typing import Optional, List, Dict, Any
 
 import yaml
 
+from .engine.spec import DEFAULT_ENGINE_TYPE, get_spec, known_types
+
 log = logging.getLogger("llamalens.config")
 
 # ---------------------------------------------------------------------------
@@ -207,14 +209,16 @@ def _build_llama(d: dict) -> LlamaCfg:
 def _build_engine(d: dict, llama_d: Optional[dict]) -> EngineCfg:
     d = d or {}
     llama_d = llama_d or {}
-    etype = str(d.get("type", "")).strip().lower() or "llama_cpp"
-    if etype not in ("llama_cpp", "sglang"):
-        raise ValueError("engine.type 仅支持 llama_cpp | sglang，当前: %s" % etype)
+    etype = str(d.get("type", "")).strip().lower() or DEFAULT_ENGINE_TYPE
+    try:
+        spec = get_spec(etype)          # 引擎白名单与默认值单一真相：engine/spec.py
+    except ValueError:
+        raise ValueError("engine.type 不支持: %s（支持: %s）" % (etype, ", ".join(known_types())))
     host = d.get("host") or llama_d.get("host", "")
     return EngineCfg(
         type=etype,
         host=host,
-        port=int(d.get("port") or (30000 if etype == "sglang" else 8080)),
+        port=int(d.get("port") or spec.default_port),
         interval=float(d.get("interval", 1.0)),
         slow_interval=float(d.get("slow_interval", 30.0)),
         timeout=float(d.get("timeout", 3.0)),
@@ -260,14 +264,15 @@ def _build_host(d: dict, global_t: dict) -> HostConfig:
         raise ValueError("hosts 条目缺少 id 字段")
     proc = d.get("process")
     if isinstance(proc, dict):
-        process_name = proc.get("name", "llama-server")
+        process_name = proc.get("name") or ""
     else:
-        process_name = d.get("process_name", "llama-server")
+        process_name = d.get("process_name") or ""
     engine = _build_engine(d.get("engine"), d.get("llama"))
+    espec = get_spec(engine.type)
     process_cmdline = d.get("process_cmdline", "") or ""
-    if not process_cmdline and engine.type == "sglang":
-        # sglang 主进程 comm 名不固定（python3/sglang），默认按 cmdline 固定串识别
-        process_cmdline = "sglang serve"
+    if not process_cmdline:
+        # comm 名对不上引擎的（如 sglang 主进程是 python3）由规格表给 cmdline 固定串默认
+        process_cmdline = espec.process.cmdline
     process_cmdline = re.sub(r"[^\w .:/+-]", "", process_cmdline).strip()
     return HostConfig(
         id=str(host_id),
@@ -275,11 +280,11 @@ def _build_host(d: dict, global_t: dict) -> HostConfig:
         llama=_build_llama(d.get("llama")),
         ssh=_build_ssh(d.get("ssh")),
         engine=engine,
-        process_name=process_name,
+        process_name=process_name or espec.process.comm or "llama-server",
         process_cmdline=process_cmdline,
         log=_build_log(d.get("log")),
         disk_mounts=[str(x) for x in (d.get("disk_mounts") or ["/"])],
-        systemd_unit=d.get("systemd_unit") or "llama-server.service",
+        systemd_unit=d.get("systemd_unit") or espec.unit_hint,
         thresholds=merge_thresholds(global_t, d.get("thresholds") or {}),
     )
 

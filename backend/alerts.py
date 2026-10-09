@@ -1,6 +1,8 @@
 """阈值引擎：每次快照生成时评估，产出 alerts[]（metric/level/value/threshold）。
 
-- 默认规则见 config.DEFAULT_THRESHOLDS；mtp 为“低于阈值告警”（inverted）。
+- 默认规则见 config.DEFAULT_THRESHOLDS；mtp（投机解码接受率）为“低于阈值告警”（inverted）。
+- P2a 起本模块**不认识任何引擎名**：队列/投机接受率等按「快照块里有没有这个字段」评估，
+  字段由 engine/base.py 的 snapshot_block() 归一化提供。缺能力 → 不评估，不硬造数据。
 - 前端只渲染：danger → 红，warn → 黄。兼容 Python 3.9。
 """
 from typing import Any, Dict, List, Optional
@@ -32,10 +34,9 @@ def evaluate_alerts(thresholds: Dict[str, Dict[str, float]],
             elif warn is not None and value >= warn:
                 add(metric, "warn", value, warn)
 
-    # 服务级
-    etype = engine.get("type", "llama_cpp")
+    # 服务级（统一 metric 名：engine，不再按引擎区分 llama/engine）
     if not engine.get("online"):
-        add("llama" if etype == "llama_cpp" else "engine", "danger", 0, 1)
+        add("engine", "danger", 0, 1)
     if not host_metrics.get("reachable"):
         add("ssh", "warn", 0, 1)
 
@@ -57,16 +58,17 @@ def evaluate_alerts(thresholds: Dict[str, Dict[str, float]],
     for mnt in (host_metrics.get("disk") or {}).get("mounts") or []:
         check("disk:%s" % mnt.get("mount"), mnt.get("use_pct"), "disk")
 
-    # 上下文（llama: 日志合并后的 ctx；sglang: KV cache 占用）
+    # 上下文占用（kind 可为 ctx 或 kv，两者都是百分比，语义一致）
     check("ctx", (engine.get("ctx") or {}).get("pct"), "ctx")
 
-    # MTP 接受率（仅 llama.cpp 日志源）
-    mtp = (engine.get("log") or {}).get("mtp") or {}
-    if mtp.get("acceptance") is not None:
-        check("mtp", round(mtp["acceptance"] * 100.0, 1), "mtp")
+    # 投机解码接受率（统一字段 speculative.accept_rate；阈值键沿用 mtp，用户配置不变）
+    spec = engine.get("speculative") or {}
+    if spec.get("accept_rate") is not None:
+        check("mtp", round(spec["accept_rate"] * 100.0, 1), "mtp")
 
-    # 请求队列（仅 SGLang）
-    if etype == "sglang":
-        check("queue", (engine.get("requests") or {}).get("waiting"), "queue")
+    # 请求队列（统一字段 queue.waiting；无队列能力的引擎不会写入）
+    queue = engine.get("queue") or {}
+    if queue.get("waiting") is not None:
+        check("queue", queue.get("waiting"), "queue")
 
     return alerts

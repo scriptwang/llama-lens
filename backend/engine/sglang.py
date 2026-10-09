@@ -62,6 +62,7 @@ def _num(v: Any) -> int:
 class SglangEngine(EngineAdapter):
     type_name = "sglang"
     display_name = "SGLang"
+    queue_key = "requests"
 
     def __init__(self, cfg: HostConfig, events: EventDetector, ssh, ring):
         super().__init__(cfg, events, ssh, ring)

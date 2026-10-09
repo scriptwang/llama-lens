@@ -95,15 +95,16 @@ def _ensure_secret_file(name: str, gen) -> str:
 
 
 # 内置扫描规则（config.yaml 无 scan 段且数据库无记录时的兜底）
-# 覆盖面板支持的全部引擎（ENGINE_TYPES: llama_cpp / sglang），多引擎服务均可被扫描识别
+# 覆盖 backend/engine/spec.py 规格表登记的全部引擎；新增引擎时同步补关键词。
+# 注意：线上 DB settings.scan_rules 会覆盖本兜底，扩充引擎后需在界面【规则】里同步。
 BUILTIN_SCAN_RULES = {
-    "name_keywords": ["llama", "sglang"],
+    "name_keywords": ["llama", "sglang", "ninfer", "vllm", "strata"],
     "binary_names": [
         "llama-server", "llama-cli", "llama-bench", "llama-quantize",
         "llama-gguf", "llama-perplexity", "llama-tokenizer", "main",
-        "sglang",
+        "sglang", "ninfer-serve", "ninfer", "vllm", "strata",
     ],
-    "content_markers": [".gguf", "sglang"],
+    "content_markers": [".gguf", ".ninfer", "sglang", "ninfer", "vllm", "strata"],
 }
 
 

@@ -18,7 +18,8 @@ from ..schemas import HostConnectReq, HostUpdateReq
 from ..security import decrypt_secret, encrypt_secret
 from ..ssh_pool import pool, run, exec_cmd
 from ..core.systemctl import cmd_prefix
-from ...engine.sglang import _base_url
+from ...engine.httpbase import base_url as _base_url
+from ...engine.spec import DEFAULT_ENGINE_TYPE, SPECS, Probe, get_spec, known_types
 
 router = APIRouter(prefix="/api/hosts", tags=["hosts"])
 
@@ -34,13 +35,11 @@ SAFE_MOUNT_RE = re.compile(r"^/[A-Za-z0-9._-]*$")    # 挂载点
 SAFE_CMDLINE_RE = re.compile(r"^[\w .:/+-]*$")   # 进程匹配串
 
 
-ENGINE_TYPES = ("llama_cpp", "sglang")
-
-
 def validate_engine_fields(engine_type, process_cmdline) -> None:
-    """校验引擎字段。process_cmdline 会拼进远端 shell 命令，必须白名单限制。"""
-    if engine_type not in ENGINE_TYPES:
-        raise ApiError(VALIDATION_FAILED, "engine_type 必须是 %s 之一" % "/".join(ENGINE_TYPES))
+    """校验引擎字段。process_cmdline 会拼进远端 shell 命令，必须白名单限制。
+    引擎白名单单一真相：backend/engine/spec.py 的 SPECS。"""
+    if engine_type not in SPECS:
+        raise ApiError(VALIDATION_FAILED, "engine_type 必须是 %s 之一" % "/".join(known_types()))
     cmd = (process_cmdline or "").strip()
     if len(cmd) > 128 or not SAFE_CMDLINE_RE.match(cmd):
         raise ApiError(VALIDATION_FAILED, "进程匹配串仅允许字母数字及 . _ : / + - 空格，长度 ≤ 128")
@@ -83,7 +82,7 @@ def _public(row) -> dict:
         "notify_type": row["notify_type"] or "wecom",
         "notify_url": row["notify_url"] or "",
         "gateway_excluded": bool(row["gateway_excluded"]),
-        "engine_type": row["engine_type"] or "llama_cpp",
+        "engine_type": row["engine_type"] or DEFAULT_ENGINE_TYPE,
         "engine_host": row["engine_host"] or "",
         "engine_port": row["engine_port"] or 0,
         "process_cmdline": row["process_cmdline"] or "",
@@ -165,7 +164,7 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         1 if req.log_follow else 0, req.log_catchup_sec,
         json.dumps(req.disk_mounts) if req.disk_mounts else '["/"]',
         json.dumps(req.thresholds) if req.thresholds else None,
-        req.engine_type or "llama_cpp", req.engine_host or "", req.engine_port or 0,
+        req.engine_type or DEFAULT_ENGINE_TYPE, req.engine_host or "", req.engine_port or 0,
         req.engine_interval, req.engine_slow_interval, req.engine_timeout,
         (req.process_cmdline or "").strip(),
     )
@@ -373,7 +372,7 @@ def test_host(host_id: int, request: Request, user: str = Depends(get_current_us
 
 @router.post("/{host_id}/connectivity-test")
 def connectivity_test(host_id: int, request: Request, user: str = Depends(get_current_user)):
-    """连通性测试：SSH（id -u）+ 引擎 API（sglang 用 /v1/loads、llama 用 /health），分别计时。"""
+    """连通性测试：SSH（id -u）+ 引擎 API（探测路径与成功判据取自 engine/spec.py），分别计时。"""
     row = get_host_row(host_id)
 
     ssh = {"ok": False}
@@ -393,10 +392,13 @@ def connectivity_test(host_id: int, request: Request, user: str = Depends(get_cu
         ssh["latency_ms"] = int((time.time() - t0) * 1000)
         ssh["detail"] = type(e).__name__
 
-    etype = row["engine_type"] or "llama_cpp"
-    is_sglang = etype == "sglang"
+    etype = row["engine_type"] or DEFAULT_ENGINE_TYPE
+    espec = get_spec(etype)
+    info: Probe = espec.info or espec.probe
     ehost = row["engine_host"] or row["llama_host"] or row["host"]
-    eport = int(row["engine_port"] or 0) or (30000 if is_sglang else int(row["llama_port"] or 8080))
+    eport = (int(row["engine_port"] or 0)
+               or (int(row["llama_port"] or 0) if espec.use_llama_port else 0)
+               or espec.default_port)
     ekey = decrypt_secret(row["engine_api_key_enc"]) if row["engine_api_key_enc"] else None
     eng = {"ok": False}
     t0 = time.time()
@@ -406,13 +408,13 @@ def connectivity_test(host_id: int, request: Request, user: str = Depends(get_cu
             headers={"Authorization": f"Bearer {ekey}"} if ekey else {},
             timeout=8.0,
         ) as c:
-            r = c.get("/v1/loads" if is_sglang else "/health")
+            r = c.get(info.path)
         eng["latency_ms"] = int((time.time() - t0) * 1000)
-        if r.status_code == 200:
+        if r.status_code == info.ok_status:
             eng["ok"] = True
-            if is_sglang:
+            if info.version_field:
                 try:
-                    ver = (r.json() or {}).get("version")
+                    ver = (r.json() or {}).get(info.version_field)
                     if ver:
                         eng["detail"] = "version %s" % ver
                 except Exception:

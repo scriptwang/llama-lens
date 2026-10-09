@@ -296,22 +296,22 @@ def test_sglang_offline_and_recovery():
 # ---------------------------------------------------------------- 告警
 def test_queue_alerts_sglang_only():
     hm = {"reachable": True, "gpus": [], "cpu": {}, "mem": {}, "disk": {}}
-    sg = {"type": "sglang", "online": True, "requests": {"waiting": 8}}
+    sg = {"type": "sglang", "online": True, "queue": {"waiting": 8}}
     m = {x["metric"]: x["level"]
          for x in evaluate_alerts(DEFAULT_THRESHOLDS, sg, hm)}
     assert m["queue"] == "warn"
-    sg["requests"]["waiting"] = 16
+    sg["queue"]["waiting"] = 16
     m = {x["metric"]: x["level"]
          for x in evaluate_alerts(DEFAULT_THRESHOLDS, sg, hm)}
     assert m["queue"] == "danger"
-    # llama 主机不评估 queue
-    ll = {"type": "llama_cpp", "online": True, "requests": {"waiting": 99}}
+    # 无队列能力的引擎不写入 queue 字段 → 不评估（按字段存在性，不按引擎名）
+    ll = {"type": "llama_cpp", "online": True}
     m = {x["metric"]: x["level"]
          for x in evaluate_alerts(DEFAULT_THRESHOLDS, ll, hm)}
     assert "queue" not in m
 
 
-def test_engine_offline_alert_name():
+def test_engine_offline_alert_name_unified():
     hm = {"reachable": True, "gpus": [], "cpu": {}, "mem": {}, "disk": {}}
     sg = {"type": "sglang", "online": False}
     m = {x["metric"]: x["level"]
@@ -320,7 +320,7 @@ def test_engine_offline_alert_name():
     ll = {"type": "llama_cpp", "online": False}
     m = {x["metric"]: x["level"]
          for x in evaluate_alerts(DEFAULT_THRESHOLDS, ll, hm)}
-    assert m["llama"] == "danger"
+    assert m["engine"] == "danger"   # P2a：统一 metric 名
 
 
 # ---------------------------------------------------------------- DB 行映射
@@ -373,8 +373,11 @@ def test_validate_engine_fields():
     from backend.ctl.routers.hosts import validate_engine_fields
     validate_engine_fields("llama_cpp", "")
     validate_engine_fields("sglang", "sglang serve")
+    # P2b：白名单来自规格表 → 已登记的 vllm/ninfer/strata 均为合法类型
+    validate_engine_fields("vllm", "")
+    validate_engine_fields("ninfer", "ninfer-serve")
     with pytest.raises(ApiError):
-        validate_engine_fields("vllm", "")
+        validate_engine_fields("nope", "")
     with pytest.raises(ApiError):
         validate_engine_fields("sglang", "a; rm -rf /")
     with pytest.raises(ApiError):

@@ -19,7 +19,7 @@ def _hm(reachable=True, gpus=None, cpu=None, mem=None, disk=None):
 def test_offline_alerts():
     a = evaluate_alerts(DEFAULT_THRESHOLDS, _llama(False), _hm(False))
     m = {x["metric"]: x["level"] for x in a}
-    assert m["llama"] == "danger"
+    assert m["engine"] == "danger"
     assert m["ssh"] == "warn"
 
 
@@ -46,7 +46,7 @@ def test_cpu_mem_disk():
 def test_mtp_inverted_and_ctx():
     eng = _llama()
     eng["ctx"] = {"pct": 85.0}
-    eng["log"] = {"mtp": {"acceptance": 0.60}}
+    eng["speculative"] = {"kind": "mtp", "accept_rate": 0.60}
     a = evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm())
     m = {x["metric"]: x["level"] for x in a}
     assert m["mtp"] == "danger"   # 60% < 65（低于阈值告警）

@@ -1,0 +1,179 @@
+"""引擎规格注册表：把散落在 config/hostsync/alerts/hosts 里的引擎知识收敛到一处。
+
+新增引擎 = 在 SPECS 注册一条 + 写一个 EngineAdapter 子类。
+上层禁止比较引擎名字符串，一律 get_spec(etype) / adapter.has_cap()。
+
+接口面依据（2026-10-09 实查官方文档，非推测）：
+- llama.cpp llama-server：/slots /props /v1/models；日志进 journal
+- SGLang：/v1/loads /get_server_info /get_model_info /v1/models
+- NInfer（Neroued/ninfer）：GET /health {"status":"ok"}、GET /metrics（Prometheus，ninfer_* 指标族）、
+  GET /v1/models；进程 ninfer-serve；默认端口 8080；制品 .ninfer；Chat 响应带 llama.cpp 兼容 timings
+- vLLM：/v1/models、/metrics（vllm:* 指标族）
+- Strata（Niko1221/Strata）：默认端口 8080、/v1 + /v1/messages + /v1/responses、日志 strata-<model>.log；
+  观测端点面未公开确认 → 能力集保守，待实机探测后扩充（不猜）
+兼容 Python 3.9。
+"""
+from dataclasses import dataclass, field
+from typing import Dict, FrozenSet, Optional, Tuple
+
+from .caps import (
+    CAP_CHAT_PROXY, CAP_CONTEXT, CAP_METRICS_SCRAPE, CAP_MODEL_INFO, CAP_MODEL_INVENTORY,
+    CAP_ONLINE, CAP_QUEUE, CAP_SLOTS, CAP_SPEED, CAP_SPECULATIVE, CAP_TASK_LOG, validate_caps,
+)
+
+# 指标来源形态（决定适配器怎么写）
+SRC_JSON = "json"              # 引擎专属 JSON 端点（llama /slots、sglang /v1/loads）
+SRC_PROMETHEUS = "prometheus"  # GET /metrics 计数器/仪表
+SRC_LOG = "log"                # 日志解析（journal 或文件）
+SRC_RESPONSE = "response"      # 响应内 timings 扩展（ninfer/llama.cpp）
+SRC_UNKNOWN = "unknown"        # 未探明（strata 当前状态）
+
+
+@dataclass(frozen=True)
+class Probe:
+    """探活与连通性测试规格：上层不再 if 引擎决定路径。"""
+    path: str
+    ok_status: int = 200
+    # 可选：JSON 字段判据（如 ninfer /health 返回 {"status":"ok"}，503 表示不可用）
+    json_field: Optional[str] = None
+    json_equals: Optional[str] = None
+    # 可选：探活成功后顺带取版本（连通性测试展示用）
+    version_field: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ProcessSpec:
+    """进程识别：comm 精确名（内核截断到 15 字符）或 cmdline 固定串。"""
+    comm: str = ""
+    cmdline: str = ""
+
+
+@dataclass(frozen=True)
+class EngineSpec:
+    type: str
+    display: str
+    default_port: int
+    probe: Probe                          # 在线判据（poller 用）
+    process: ProcessSpec
+    unit_hint: str                      # systemd unit 建议名（用户可覆盖）
+    metrics_source: str                 # SRC_* 之一
+    capabilities: FrozenSet[str]
+    info: Optional[Probe] = None          # 连通性测试/版本探测（可与在线判据不同）
+    use_llama_port: bool = False          # 端口缺省是否回退到 llama.port（仅 llama_cpp 历史行为）
+    model_globs: Tuple[str, ...] = ()   # 模型清单扫描 glob（空=不支持文件扫描）
+    model_switchable: bool = False      # 清单是否支持一键切换（改启动参数）
+    model_arg_flags: Tuple[str, ...] = ()   # 切换时改写的参数（llama: ("-m","--mmproj")）
+    log_glob: str = ""                  # 引擎自带日志文件 glob（非 journal 场景）
+    notes: str = ""
+
+    def __post_init__(self):
+        object.__setattr__(self, "capabilities", validate_caps(self.capabilities))
+
+
+SPECS: Dict[str, EngineSpec] = {
+    "llama_cpp": EngineSpec(
+        type="llama_cpp",
+        display="llama.cpp",
+        default_port=8080,
+        # /slots 单独即可判在线（模型未加载 503 / 宕机连接失败），无需再发 /health
+        probe=Probe(path="/slots"),
+        process=ProcessSpec(comm="llama-server"),
+        unit_hint="llama-server.service",
+        metrics_source=SRC_JSON,
+        capabilities=frozenset({
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_SLOTS,
+            CAP_SPECULATIVE, CAP_TASK_LOG, CAP_MODEL_INVENTORY, CAP_CHAT_PROXY,
+        }),
+        info=Probe(path="/health"),
+        use_llama_port=True,
+        model_globs=(".gguf",),
+        model_switchable=True,
+        model_arg_flags=("-m", "--mmproj"),
+    ),
+    "sglang": EngineSpec(
+        type="sglang",
+        display="SGLang",
+        default_port=30000,
+        probe=Probe(path="/v1/loads", version_field="version"),
+        info=Probe(path="/v1/loads", version_field="version"),
+        process=ProcessSpec(cmdline="sglang serve"),
+        unit_hint="sglang.service",
+        metrics_source=SRC_JSON,
+        capabilities=frozenset({
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY,
+        }),
+    ),
+    "ninfer": EngineSpec(
+        type="ninfer",
+        display="NInfer",
+        default_port=8080,
+        probe=Probe(path="/health", json_field="status", json_equals="ok", version_field="version"),
+        info=Probe(path="/health", version_field="version"),
+        process=ProcessSpec(comm="ninfer-serve", cmdline="ninfer-serve"),
+        unit_hint="ninfer.service",
+        metrics_source=SRC_PROMETHEUS,
+        capabilities=frozenset({
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_METRICS_SCRAPE, CAP_MODEL_INVENTORY,
+        }),
+        model_globs=(".ninfer",),
+        model_switchable=False,   # 制品在启动时固定 GPU 驻留，切换=重启进程，不做
+        log_glob="*.log",
+        notes="单卡单模型 1-8 执行道；/metrics 为 Prometheus 计数器（重启归零）",
+    ),
+    "vllm": EngineSpec(
+        type="vllm",
+        display="vLLM",
+        default_port=8000,
+        probe=Probe(path="/v1/models"),
+        info=Probe(path="/v1/models", version_field="version"),
+        process=ProcessSpec(cmdline="vllm serve"),
+        unit_hint="vllm.service",
+        metrics_source=SRC_PROMETHEUS,
+        capabilities=frozenset({
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_METRICS_SCRAPE,
+        }),
+        notes="vllm:* 指标族（num_requests_running/waiting、gpu_cache_usage_perc、spec_decode_*）",
+    ),
+    "strata": EngineSpec(
+        type="strata",
+        display="Strata",
+        default_port=8080,
+        # 观测端点面未公开确认；/v1/models 是最保守的可达性判据（OpenAI 兼容一定在）
+        probe=Probe(path="/v1/models"),
+        info=Probe(path="/v1/models"),
+        process=ProcessSpec(cmdline="strata"),
+        unit_hint="strata.service",
+        metrics_source=SRC_UNKNOWN,
+        capabilities=frozenset({CAP_ONLINE, CAP_MODEL_INFO, CAP_CHAT_PROXY}),
+        model_globs=(".gguf",),
+        model_switchable=False,
+        log_glob="strata-*.log",
+        notes="能力集保守：需实机探测 /slots /metrics 是否存在后再扩充（不猜）",
+    ),
+}
+
+
+# 未显式配置引擎时的默认类型（DB 列默认值与 Python 侧默认值的单一真相）
+DEFAULT_ENGINE_TYPE = "llama_cpp"
+
+
+def get_spec(etype: str) -> EngineSpec:
+    spec = SPECS.get((etype or "").strip().lower())
+    if spec is None:
+        raise ValueError("未知引擎类型: %s（支持: %s）" % (etype, ", ".join(sorted(SPECS))))
+    return spec
+
+
+def known_types() -> Tuple[str, ...]:
+    return tuple(sorted(SPECS))
+
+
+def default_port(etype: str) -> int:
+    return get_spec(etype).default_port
+
+
+def capabilities_of(etype: str) -> FrozenSet[str]:
+    return get_spec(etype).capabilities

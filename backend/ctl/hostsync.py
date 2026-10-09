@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from ..config import (EngineCfg, HostConfig, LlamaCfg, LogCfg, SshCfg,
                       merge_thresholds)
+from ..engine.spec import DEFAULT_ENGINE_TYPE, get_spec
 from . import database as db
 from .security import decrypt_secret, encrypt_secret
 
@@ -91,25 +92,27 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         host_t = json.loads(row["thresholds"]) if row["thresholds"] else {}
     except (ValueError, TypeError):
         host_t = {}
-    etype = (row["engine_type"] or "llama_cpp") if "engine_type" in row.keys() else "llama_cpp"
+    etype = (row["engine_type"] or DEFAULT_ENGINE_TYPE) \
+        if "engine_type" in row.keys() else DEFAULT_ENGINE_TYPE
     ehost = (row["engine_host"] or row["llama_host"] or row["host"]) if "engine_host" in row.keys() else ""
     eport = int(row["engine_port"]) if "engine_port" in row.keys() else 0
     eint = float(row["engine_interval"]) if "engine_interval" in row.keys() else 1.0
     eslow = float(row["engine_slow_interval"]) if "engine_slow_interval" in row.keys() else 30.0
     etimeo = float(row["engine_timeout"]) if "engine_timeout" in row.keys() else 3.0
     ekey = decrypt_secret(row["engine_api_key_enc"]) if (row["engine_api_key_enc"] if "engine_api_key_enc" in row.keys() else None) else None
+    espec = get_spec(etype)
     engine = EngineCfg(
         type=etype,
         host=ehost,
-        port=eport or (30000 if etype == "sglang" else 8080),
+        port=eport or espec.default_port,
         interval=eint,
         slow_interval=eslow,
         timeout=etimeo,
         api_key=ekey,
     )
     process_cmdline = (row["process_cmdline"] or "") if "process_cmdline" in row.keys() else ""
-    if not process_cmdline and engine.type == "sglang":
-        process_cmdline = "sglang serve"
+    if not process_cmdline:
+        process_cmdline = espec.process.cmdline
     process_cmdline = re.sub(r"[^\w .:/+-]", "", process_cmdline).strip()
     return HostConfig(
         id=row["mid"],
@@ -117,11 +120,11 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         llama=llama,
         ssh=ssh,
         engine=engine,
-        process_name=row["process_name"],
+        process_name=row["process_name"] or espec.process.comm or "llama-server",
         process_cmdline=process_cmdline,
         log=log_cfg,
         disk_mounts=list(mounts),
-        systemd_unit=row["systemd_unit"] or "llama-server.service",
+        systemd_unit=row["systemd_unit"] or espec.unit_hint,
         thresholds=merge_thresholds(global_thresholds, host_t),
         notify_enabled=bool(row["notify_enabled"]),
         notify_type=row["notify_type"] or "wecom",

@@ -129,7 +129,7 @@ class HostMonitor:
     def _build_snapshot(self, gen: float, prompt: float, source: str) -> Dict[str, Any]:
         now = time.time()
         hm = self.ssh_poller.metrics
-        block = self.engine.build_block(hm, gen, prompt, source)
+        block = self.engine.snapshot_block(hm, gen, prompt, source)
 
         # all_services 仅供 /api/services/state 复用（不进快照，避免 WS 每秒多推全量服务状态）
         host_metrics = {k: v for k, v in hm.items() if k not in ("_model_sizes", "all_services")}
