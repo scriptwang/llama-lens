@@ -8,7 +8,7 @@
  * - 目录大小按需 du（点【计算大小】或属性框），结果缓存，绝不自动扫盘。
  * - 破坏性操作（删除/重命名移动/改权限）全部二次确认，重命名不覆盖已存在目标。
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import { Search, Star, Folder, Document, ArrowUp, ArrowDown, Close, Link, Download, Delete } from '@element-plus/icons-vue'
@@ -426,12 +426,88 @@ async function copyText(t) {
   catch { ElMessage.warning('浏览器不允许剪贴板写入，请手动复制') }
 }
 function onGlobalKey(ev) { if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false } }
+
+// ---------------- 列表自检：行距 / 每屏行数 ----------------
+// 现场出现过「同一份前端，别人一屏 24 行、你这里一屏 9 行」：行盒子被页面外的样式
+// （扩展注入、无障碍/行距设置、残留样式）撑高，本机怎么都复现不出来。
+// 与其继续猜，不如把实测读数钉在状态栏里 —— 一张截图就能定位，无需开控制台。
+const listEl = ref(null)
+const listBox = reactive({ rowH: 0, rows: 0, bad: [] })
+// 行高异常时顺手把「谁干的」揪出来：遍历可访问样式表，找出匹配首行、且声明了 >=40px 的
+// 尺寸/行距的规则（我们的规则是 27px，不会自证）。跨域表读不到 cssRules，记一行来源即可。
+function sheetLabel(sheet) {
+  if (sheet.href) return sheet.href
+  const node = sheet.ownerNode
+  const owner = node && node.ownerDocument && node.ownerDocument.defaultView
+  return node && node.tagName ? `内联 <${node.tagName.toLowerCase()}>` : (owner ? owner.location.origin : '未知样式表')
+}
+function findRowStyleCulprits(row, boxH, pitch) {
+  const hits = []
+  if (pitch > boxH + 4) {
+    // 行盒正常、行距却变大 → 容器在分配高度（grid 1fr / flex 伸展 / 行间距），报告计算样式
+    const cs = getComputedStyle(row.parentElement)
+    hits.push(`容器 .${row.parentElement.className} 计算样式 { display: ${cs.display}; grid-auto-rows: ${cs.gridAutoRows}; row-gap: ${cs.rowGap}; align-content: ${cs.alignContent} } —— 行盒只有 ${Math.round(boxH)}px，行距却 ${Math.round(pitch)}px`)
+  }
+  const walk = (rules) => {
+    for (const r of rules) {
+      if (r.cssRules) walk(r.cssRules)          // @media / @supports 里钻一层
+      if (!r.style || !r.selectorText) continue
+      let matched = false
+      try { matched = row.matches(r.selectorText) } catch { /* 伪元素等选择器 matches 会抛，跳过 */ }
+      if (!matched) continue
+      for (const p of ['min-height', 'height', 'line-height', 'padding-top', 'padding-bottom', 'flex-grow']) {
+        const v = r.style.getPropertyValue(p)
+        if (!v) continue
+        const num = parseFloat(v)
+        const bad = p === 'flex-grow' ? num >= 1 : num >= 40
+        if (bad) hits.push(`${sheetLabel(sheet)} → ${r.selectorText} { ${p}: ${v} }`)
+      }
+    }
+  }
+  let sheet = null
+  for (sheet of document.styleSheets) {
+    let rules = null
+    try { rules = sheet.cssRules } catch { hits.push(`${sheetLabel(sheet)} →（跨域样式表，读不到规则）`) }
+    if (rules) walk(rules)
+  }
+  return hits.slice(0, 4)
+}
+function measureList() {
+  const el = listEl.value
+  const rows = el ? [...el.querySelectorAll('.fp-row')] : []
+  if (!rows.length) { listBox.rowH = 0; listBox.rows = 0; listBox.bad = []; return }
+  const box = rows[0].getBoundingClientRect()
+  if (!box.height) return              // 面板被 v-show 藏起来时没有尺寸，等显示后再量
+  const next = rows[1] && rows[1].getBoundingClientRect()
+  const pitch = next ? next.top - box.top : box.height   // 用户感知的是行距，不只是行盒高度
+  listBox.rowH = Math.round(pitch * 10) / 10
+  listBox.rows = Math.floor(el.getBoundingClientRect().height / pitch)
+  listBox.bad = pitch > 34 ? findRowStyleCulprits(rows[0], box.height, pitch) : []
+}
+let listRO = null
+// 布局被动过也要重算：外部样式表 / 扩展注入 <style>、html 上的 class 变化都可能改行距，
+// 而这些不会改变列表自身尺寸（例如 grid 1fr：行盒没变、行距变了），所以额外监听 head 与 html。
+let listMO = null
+let measureRAF = 0
+const remeasure = () => {
+  if (measureRAF) return
+  measureRAF = requestAnimationFrame(() => { measureRAF = 0; measureList() })
+}
+watch([() => fpPageEntries.value.length, () => props.active, fpDetail], () => nextTick(measureList))
 onMounted(() => {
   loadPrefs()
   fpLoadFavs()
   window.addEventListener('click', closeMenu)
   window.addEventListener('keydown', onGlobalKey)
+  measureList()
+  listRO = new ResizeObserver(remeasure)        // 窗口/分屏尺寸变化 → 每屏行数跟着变
+  if (listEl.value) listRO.observe(listEl.value)
+  listMO = new MutationObserver(remeasure)
+  if (listEl.value) listMO.observe(listEl.value, { childList: true, subtree: true, attributeFilter: ['class', 'style'] })
+  listMO.observe(document.head, { childList: true, subtree: true, characterData: true })
+  listMO.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'lang', 'dir'] })
 })
+onBeforeUnmount(() => { listRO?.disconnect(); listMO?.disconnect(); if (measureRAF) cancelAnimationFrame(measureRAF) })
 
 // ---------------- 格式化 ----------------
 function fmtSize(n) {
@@ -556,7 +632,7 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
       <span class="fp-h fp-h-ops" />
     </div>
 
-    <div v-loading="fpLoading" class="fp-list" :class="{ detail: fpDetail }">
+    <div v-loading="fpLoading" ref="listEl" class="fp-list" :class="{ detail: fpDetail }">
       <div v-for="e in fpPageEntries" :key="e.name" class="fp-row"
            :class="{ dir: e.is_dir, link: isLinkOf(e), detail: fpDetail }"
            :title="rowTitle(e)"
@@ -595,6 +671,9 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
         <span class="dim">· 目录不计入（右键【计算大小】）</span>
         <template v-if="fpSummary.duCount"> · 已统计 {{ fpSummary.duCount }} 个目录 = <b class="mono">{{ fmtSize(fpSummary.duBytes) }}</b></template>
         <template v-if="fpPageCount > 1"> · 第 {{ fpPage }}/{{ fpPageCount }} 页</template>
+        <!-- 自检读数：行距被页面外样式撑高时这里会报警并给出来源，截图即诊断 -->
+        <span v-if="listBox.rowH" class="dim"> · 行距 {{ listBox.rowH }}px · 每屏约 {{ listBox.rows }} 行</span>
+        <span v-if="listBox.bad.length" class="fp-warn" :title="listBox.bad.join('\n')"> · ⚠ 行距被外部样式撑高（悬停看来源）</span>
       </span>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage <= 1" @click="fpPage--">上一页</el-button>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage >= fpPageCount" @click="fpPage++">下一页</el-button>
@@ -678,16 +757,19 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fp-head.detail, .fp-row.detail { min-width: 620px; }
 .fp-head, .fp-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 74px 112px var(--fp-ops); gap: 8px; align-items: center; }
 .fp-head.detail, .fp-row.detail { grid-template-columns: 18px minmax(0, 1fr) 74px 112px 50px 72px var(--fp-ops); }
-.fp-head { padding: 4px 10px; border-bottom: 1px solid var(--lc-border, #eee); font-size: 11px; color: var(--lc-text-muted, #888); }
+.fp-head { padding: 4px 10px; border-bottom: 1px solid var(--lc-border, #eee); font-size: 11px; color: var(--lc-text-muted, #888); line-height: 1; max-height: 24px; }
 .fp-h { background: none; border: none; color: inherit; font: inherit; font-size: 11px; text-align: left; display: inline-flex; align-items: center; gap: 2px; cursor: pointer; padding: 0; min-width: 0; }
 .fp-h-size, .fp-h-time, .fp-h-ops { justify-content: flex-end; }
 .fp-h:not(.fp-h-ico):not(.fp-h-ops):hover { color: var(--lc-primary, #409eff); }
-/* align-content / flex 是防拉伸的保险：正常情况 .fp-list 是普通块、行高由内容决定（实测 27px）。
-   但只要有任何外部 / 陈旧规则把这里变成 flex 或 grid 列容器，行就会被平均分配剩余高度
-   （实测事故：1279px 高的窗口里 24 项被拉成 ~106px 一行，一屏只剩 8 行，看起来像「行高失控」）。
-   两行声明让行在任何容器模型下都钉回内容高度。 */
-.fp-list { flex: 1; overflow-y: auto; min-height: 120px; align-content: flex-start; grid-auto-rows: min-content; }
-.fp-row { padding: 2px 10px; min-height: 26px; flex: 0 0 auto; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--lc-border, #eee) 50%, transparent); }
+/* display: block !important 是刻意写的：这里没有任何内部规则需要 .fp-list 变成 flex/grid 容器，
+   可一旦外部样式（扩展、残留样式）把它变成弹性/网格并且行轨道用 1fr 或伸展，24 行就会被摊满整个
+   高度（现场就是 ~106px/行、一屏只剩 9 行）。带 !important 才压得住这种声明。
+   align-content / grid-auto-rows 是同一条失败链上的第二道保险。 */
+.fp-list { display: block !important; flex: 1; overflow-y: auto; min-height: 120px; align-content: flex-start; grid-auto-rows: min-content; line-height: normal; }
+/* 行盒子钉死：height + max-height 双向夹住外部规则（min-height / 绝对行距 / 扩展注入）撑高的可能；
+   line-height: 1.2 阻断继承来的绝对行距（「文字没变大、行距却变 96px」这类污染），又不会裁 CJK 字形；
+   min-height 归零，overflow: hidden 做最后一道闸。行内子元素实测最高 22px（操作按钮），27px 不裁字。 */
+.fp-row { padding: 2px 10px; height: 27px; max-height: 27px; min-height: 0; line-height: 1.2; flex: 0 0 auto; overflow: hidden; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--lc-border, #eee) 50%, transparent); }
 .fp-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 8%, transparent); }
 .fp-ico { color: var(--lc-text-muted, #999); }
 .fp-row.dir .fp-ico { color: #e0b34c; }
@@ -708,6 +790,7 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fp-empty { padding: 18px 10px; text-align: center; color: var(--lc-text-muted, #888); font-size: 12px; }
 .fp-pager { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--lc-border, #eee); }
 .fp-pager-info { flex: 1; font-size: 11px; color: var(--lc-text-muted, #888); line-height: 1.5; }
+.fp-warn { color: #e6a23c; cursor: help; }
 .fp-pager { flex-wrap: wrap; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .dim { color: var(--lc-text-muted, #888); }
