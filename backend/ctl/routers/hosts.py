@@ -69,6 +69,30 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def spec_monitor_defaults(engine_type: str) -> tuple:
+    """按引擎规格给监控侧字段（进程名 / systemd unit / 日志 unit）出默认值。
+
+    动机：主机表单不传这三个字段（表单里根本没有它们），而请求模型的默认值是
+    llama-server 三件套。于是任何非 llama.cpp 主机（sglang / ninfer / vllm /
+    strata / basalt）一加进来，进程匹配、systemd 单元、journalctl 日志单元全指向
+    llama-server——引擎显示是对的，日志 Tab / 进程诊断却查的是别人的单元。
+    单一真相仍是 engine/spec.py，这里只做兜底，用户显式填的值优先。
+    cmdline 匹配的引擎（sglang / vllm 的 comm 为空，主进程是 python3）仍会落到
+    "llama-server" 这个占位进程名——它们的实际匹配靠 process_cmdline，进程卡标题
+    也按 cmdline 显示（见前端 processMatchKind），与此前 hostsync 的行为保持一致。
+    """
+    try:
+        espec = get_spec(engine_type or DEFAULT_ENGINE_TYPE)
+    except ValueError:
+        espec = get_spec(DEFAULT_ENGINE_TYPE)
+    process_name = espec.process.comm or "llama-server"
+    systemd_unit = espec.unit_hint
+    # journal 的 unit 名与 systemd_unit 对齐（去掉 .service 后缀）；
+    # llama_cpp 的规格默认值本来就是 "llama-server" / "llama-server.service"，行为不变。
+    log_unit = systemd_unit[:-len(".service")] if systemd_unit.endswith(".service") else systemd_unit
+    return process_name, systemd_unit, log_unit
+
+
 def _public(row) -> dict:
     return {
         "id": row["id"],
@@ -126,10 +150,14 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         raise ApiError(VALIDATION_FAILED, "密码不能为空")
     if req.auth_type == "key" and not req.key_data:
         raise ApiError(VALIDATION_FAILED, "私钥内容不能为空")
-    validate_monitor_fields(req.systemd_unit, req.process_name, req.log_source,
-                            req.log_unit, req.log_path, req.disk_mounts)
+    # 先按引擎类型校验并补齐监控侧默认值（get_spec 对未知类型抛错，故先跑引擎校验）
     validate_engine_fields(req.engine_type, req.process_cmdline)
-    unit = req.systemd_unit or "llama-server.service"
+    d_proc, d_unit, d_log_unit = spec_monitor_defaults(req.engine_type)
+    unit = req.systemd_unit or d_unit
+    process_name = req.process_name or d_proc
+    log_unit = req.log_unit or d_log_unit
+    validate_monitor_fields(unit, process_name, req.log_source,
+                            log_unit, req.log_path, req.disk_mounts)
 
     test_row = {
         "id": 0,
@@ -159,8 +187,8 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         req.llama_host or req.host, req.llama_port, req.llama_interval,
         req.llama_slow_interval, req.llama_timeout,
         req.ssh_interval, req.ssh_keepalive, req.ssh_timeout,
-        req.key_path, req.process_name, unit,
-        req.log_source, req.log_unit, req.log_path,
+        req.key_path, process_name, unit,
+        req.log_source, log_unit, req.log_path,
         1 if req.log_follow else 0, req.log_catchup_sec,
         json.dumps(req.disk_mounts) if req.disk_mounts else '["/"]',
         json.dumps(req.thresholds) if req.thresholds else None,
@@ -305,6 +333,20 @@ def list_fs(host_id: int, path: str = "/", pattern: str = "", user: str = Depend
 @router.put("/{host_id}")
 async def update_host(host_id: int, req: HostUpdateReq, request: Request, user: str = Depends(get_current_user)):
     row0 = get_host_row(host_id)
+    # 引擎类型先校验（未知类型直接 400），再按"最终引擎类型"的规格补默认值
+    eff_engine = req.engine_type if req.engine_type is not None else row0["engine_type"]
+    validate_engine_fields(
+        eff_engine,
+        req.process_cmdline if req.process_cmdline is not None else row0["process_cmdline"],
+    )
+    d_proc, d_unit, d_log_unit = spec_monitor_defaults(eff_engine)
+    # 清空字段 = 回到该引擎的规格默认值，而不是回到 llama-server 字面量
+    if req.systemd_unit is not None and not req.systemd_unit.strip():
+        req.systemd_unit = d_unit
+    if req.process_name is not None and not req.process_name.strip():
+        req.process_name = d_proc
+    if req.log_unit is not None and not req.log_unit.strip():
+        req.log_unit = d_log_unit
     # 校验"更新后最终状态"（变更字段 + 现有值合并），防命令注入
     validate_monitor_fields(
         req.systemd_unit if req.systemd_unit is not None else row0["systemd_unit"],
@@ -314,12 +356,6 @@ async def update_host(host_id: int, req: HostUpdateReq, request: Request, user: 
         req.log_path if req.log_path is not None else row0["log_path"],
         req.disk_mounts if req.disk_mounts is not None else json.loads(row0["disk_mounts"] or "[]"),
     )
-    validate_engine_fields(
-        req.engine_type if req.engine_type is not None else row0["engine_type"],
-        req.process_cmdline if req.process_cmdline is not None else row0["process_cmdline"],
-    )
-    if req.systemd_unit == "":
-        req.systemd_unit = "llama-server.service"
     fields, params = [], []
     if req.alias is not None:
         fields.append("alias = ?")

@@ -32,10 +32,12 @@ class HostConnectReq(BaseModel):
     ssh_keepalive: int = 15
     ssh_timeout: float = 15.0
     key_path: Optional[str] = None
-    process_name: str = "llama-server"
-    systemd_unit: str = "llama-server.service"
+    # 这三个留空时按 engine/spec.py 的规格兜底（见 routers/hosts.py:spec_monitor_defaults）。
+    # 写死 llama-server 字面量会让非 llama.cpp 主机的日志/进程单元指向错误的服务。
+    process_name: Optional[str] = None
+    systemd_unit: Optional[str] = None
     log_source: str = "journal"
-    log_unit: str = "llama-server"
+    log_unit: Optional[str] = None
     log_path: Optional[str] = None
     log_follow: bool = True
     log_catchup_sec: int = 30

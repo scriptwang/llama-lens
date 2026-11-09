@@ -26,6 +26,43 @@ def _pct(v) -> str:
     return "—" if v is None else "%d%%" % round(v)
 
 
+def _col(row, key, default=""):
+    """取主机行的可选列：生产是 sqlite3.Row（缺列 IndexError），测试是 dict（缺列 KeyError）。
+
+    只用于「点名」这类附加信息——附加检查绝不能把整份体检报告搞崩。
+    """
+    try:
+        v = row[key]
+    except (KeyError, IndexError):
+        return default
+    return default if v is None else v
+
+
+def _monitor_mismatch(row) -> list:
+    """监控字段与引擎类型对不上的提示（体检点名，不自动改）。
+
+    历史默认值把 process_name / systemd_unit / log_unit 写死成 llama-server 三件套，
+    非 llama.cpp 主机沿用这些值时，journalctl 查的是别人的单元——「引擎显示 Strata、
+    日志却一片空白」就是这么来的。自动改写会覆盖用户显式配置，所以只点名 + 给改法。
+    """
+    try:
+        espec = get_spec(_col(row, "engine_type"))
+    except ValueError:
+        return []
+    if espec.type == "llama_cpp":
+        return []
+    hints = []
+    log_unit = str(_col(row, "log_unit")).strip()
+    if log_unit in ("llama-server", "llama-server.service"):
+        hints.append("日志单元仍是 `%s`，但该主机引擎是 %s —— 【日志】与体检的错误日志查的是 llama-server 的单元，"
+                     "多半一片空白。改法：主机接口 `PUT /api/hosts/%s` 把 `log_unit` 设为该服务真实 unit 名"
+                     "（规格建议 `%s`）。" % (log_unit, espec.display, _col(row, "id"), espec.unit_hint))
+    if str(_col(row, "systemd_unit")).strip() == "llama-server.service":
+        hints.append("systemd 单元仍是 `llama-server.service`，与 %s 服务不符（服务启停、进程诊断按它走）。"
+                     "改法：设 `systemd_unit`（规格建议 `%s`）。" % (espec.display, espec.unit_hint))
+    return hints
+
+
 def _build_markdown(row, snap, services, events, err_logs) -> str:
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     name = row["alias"] or row["host"]
@@ -52,6 +89,14 @@ def _build_markdown(row, snap, services, events, err_logs) -> str:
     else:
         L.append("- （监控未启用，无实时状态）")
     L.append("")
+
+    # ---- 配置一致性（引擎类型 vs 监控字段，只点名不自动改）----
+    mismatch = _monitor_mismatch(row)
+    if mismatch:
+        L.append("## 配置一致性")
+        for h in mismatch:
+            L.append("- ⚠ %s" % h)
+        L.append("")
 
     # ---- 系统 ----
     L.append("## 系统")
@@ -167,6 +212,8 @@ def _build_data(row, snap, services, events, err_logs) -> dict:
             "port": row["port"],
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         },
+        # 引擎类型与监控字段（log_unit / systemd_unit）不一致的点名，前端不渲染也只得多
+        "config_warnings": _monitor_mismatch(row),
         "overall": {
             "engine_online": bool(ll.get("online")),
             "engine_display": ll.get("display") or "",

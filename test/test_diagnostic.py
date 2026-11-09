@@ -59,3 +59,19 @@ def test_markdown_no_snapshot():
 def test_markdown_alerts_listed():
     md = _build_markdown(_row(), _snap(), [], [], [])
     assert "[warn] gpu_temp：72 >= 70" in md
+
+
+def test_markdown_flags_monitor_field_mismatch():
+    """引擎不是 llama.cpp 却还沿用 llama-server 的日志/systemd 单元 → 体检点名并给改法。"""
+    row = _row()
+    row["engine_type"] = "strata"
+    md = _build_markdown(row, _snap(), [], [], [])
+    assert "## 配置一致性" in md
+    assert "日志单元仍是 `llama-server`" in md
+    assert "strata.service" in md          # 改法给出规格建议值
+    assert "systemd 单元仍是 `llama-server.service`" in md
+
+    row2 = _row()
+    row2.update({"engine_type": "strata", "log_unit": "strata-iq3-2p",
+                 "systemd_unit": "strata-iq3-2p.service"})
+    assert "## 配置一致性" not in _build_markdown(row2, _snap(), [], [], [])
