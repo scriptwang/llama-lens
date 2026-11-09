@@ -29,6 +29,9 @@ from .history import HistoryStore, HistoryWriter
 from .monitor import MonitorRegistry
 from .ws import router as ws_router
 from .gateway import data_router as gateway_data_router, admin_router as gateway_admin_router
+from .power import PowerScheduler
+from .power.api import router as power_router
+from .power.store import PowerStore
 
 log = logging.getLogger("llmlens.main")
 
@@ -192,6 +195,25 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
                 log.exception("网关初始化失败，网关功能不可用")
         app.state.gateway = gateway_state
 
+        # 功耗模块（idlehub 能力迁移）：策略/夜间报告数据独立库 data/power.db；
+        # 调度器不重复 SSH 采集，直接读 SshPoller 共享输出；
+        # power_* 事件复用历史库 events 表（history 未启用时仅审计表留痕）。
+        power_store = None
+        power_scheduler = None
+        try:
+            power_store = PowerStore(os.path.join(base_dir, "data", "power.db"))
+
+            def _power_event_sink(mid: str, ev: dict) -> None:
+                if history_writer is not None:
+                    history_writer.enqueue_event(mid, ev)
+
+            power_scheduler = PowerScheduler(registry, power_store, history_store,
+                                             event_sink=_power_event_sink)
+        except Exception:
+            log.exception("功耗模块初始化失败，功耗功能不可用")
+        app.state.power = power_scheduler
+        app.state.power_store = power_store
+
         # 启动时从历史 DB 回填环形缓冲：容器重启后内存缓冲为空，短窗口（≤1h）
         # 否则只能看到重启后的数据。回填最近 1h，消除缺口（一次性、启动前完成）。
         if history_store is not None:
@@ -201,9 +223,15 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
         log.info("LLMLens 启动：端口 %d，主机 %s", app_cfg.port,
                  [h.id for h in app_cfg.hosts] or "(无)")
         await registry.start()
+        if power_scheduler is not None:
+            await power_scheduler.start()
         try:
             yield
         finally:
+            if power_scheduler is not None:
+                await power_scheduler.stop()
+            if power_store is not None:
+                power_store.close()
             await registry.stop()
             if gateway_state is not None:
                 gateway_state["writer"].close()
@@ -223,6 +251,7 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
     app.include_router(ws_router)
     app.include_router(gateway_data_router)
     app.include_router(gateway_admin_router)
+    app.include_router(power_router)
     for r in ctl_routers:
         app.include_router(r)
     app.add_exception_handler(ApiError, api_error_handler)

@@ -1,0 +1,386 @@
+"""功耗模块 REST API（/api/power/*）：TestClient + 注入 fake registry。"""
+import json
+import time
+import types
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.ctl import config as ctl_config
+from backend.main import create_app
+from backend.power.policy import PowerScheduler
+from backend.power.store import PowerStore
+from backend.store import RingBuffer
+
+
+class FakeSsh:
+    def __init__(self, mac_probe=""):
+        self.mac_probe = mac_probe
+        self.commands = []
+
+    async def exec_command(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        if "address" in cmd:  # MAC 探测
+            return self.mac_probe
+        if "suspend" in cmd or "poweroff" in cmd:
+            return None
+        return "ok"
+
+
+class FakeMon:
+    def __init__(self, mid, name, metrics, mac_probe=""):
+        self.cfg = types.SimpleNamespace(id=mid, name=name)
+        self.ssh = FakeSsh(mac_probe)
+        self.ssh_poller = types.SimpleNamespace(metrics=metrics)
+        self.ring_host = RingBuffer(1800)
+
+
+class FakeRegistry:
+    def __init__(self, mons):
+        self.monitors = mons
+
+    def get(self, mid):
+        return self.monitors.get(mid)
+
+
+def _idle_metrics():
+    return {
+        "reachable": True,
+        "gpus": [{"power_w": 20.0, "util_pct": 2.0}],
+        "gpu_exit": 0,
+        "cpu": {"usage_pct": 0.0},
+        "sessions": {"peers": []},
+    }
+
+
+class FakeHistory:
+    def __init__(self):
+        now = int(time.time())
+        self._raw_rows = [(now - i * 120, 0.0, None, None, None, None, None,
+                           None, None, None, None,
+                           json.dumps({"0": {"util": 2.0, "power": 20.0}}))
+                          for i in range(300)]
+        self._1m_rows = [(now - i * 3600, 0.0, None, None, None, None, None,
+                          json.dumps({"0": {"util_avg": 2.0, "power_avg": 20.0}}))
+                         for i in range(200)]
+
+    def query_host(self, mid, t0, t1, stride=1):
+        # fake 不模拟 stride 过滤（只验证 API 取数与合成逻辑）
+        return [r for r in self._raw_rows if t0 <= r[0] <= t1]
+
+    def query_host_1m(self, mid, t0, t1, stride=1):
+        return [r for r in self._1m_rows if t0 <= r[0] <= t1]
+
+    def query_events_range(self, mid, t0, t1, limit=500):
+        return []
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(ctl_config.settings, "auth_enabled", False)
+    app = create_app(str(tmp_path))
+    client = TestClient(app)
+    client.__enter__()
+    try:
+        now = time.time()
+        mon = FakeMon("ai", "AI主机", _idle_metrics())
+        for i in range(300):
+            ts = now - i * 2
+            mon.ring_host.push("cpu", ts, 0.0)
+            mon.ring_host.push("gpu_power_0", ts, 20.0)
+        reg = FakeRegistry({"ai": mon})
+        pstore = PowerStore(str(tmp_path / "power.db"))
+        app.state.registry = reg
+        app.state.power_store = pstore
+        app.state.history = FakeHistory()
+        app.state.power = PowerScheduler(reg, pstore, app.state.history)
+        # 测试绝不能往局域网真发 WOL 魔法包：此前 3 个 wake 测试每跑一次套件，
+        # 就向 10.0.0.255 广播一次魔法包（LAN 上开了 WoL 的机器真会被唤醒）。
+        # 改成 stub 并断言传参，唤醒语义照样覆盖。
+        sent_wol = []
+
+        def fake_send_wol(mac, targets):
+            sent_wol.append((mac, list(targets)))
+            return len(targets)
+
+        monkeypatch.setattr("backend.power.api.send_wol", fake_send_wol)
+        client._test_power = (mon, pstore)
+        client._test_wol_sent = sent_wol
+        yield client
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_overview(client):
+    import asyncio
+    # 默认策略 enabled=0 会跳过 tick；先开启再 tick，检测器才评估出实时态
+    client.app.state.power_store.set_policy({"enabled": 1})
+    # 窗口外不累计空闲，但实时态照常更新
+    asyncio.run(client.app.state.power.tick_once())
+    r = client.get("/api/power/overview")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["policy"]["action"] == "log"
+    assert body["total_est_w"] == 105.0  # 40 base + 45 cpu_idle + 20 gpu
+    h = body["hosts"][0]
+    assert h["mid"] == "ai"
+    assert h["name"] == "AI主机"
+    assert h["state"] == "idle"
+    assert h["est_w"] == 105.0
+    assert h["details"]["gpu_ok"] is True
+    assert h["mac_valid"] is False
+    assert "scheduler" in body and body["scheduler"]["running"] is False
+    assert "now_local" in body
+
+
+def test_policy_get_put(client):
+    r = client.get("/api/power/policy")
+    assert r.status_code == 200
+    assert r.json()["idle_minutes"] == 180
+    r = client.put("/api/power/policy", json={
+        "enabled": 1, "window_start": "01:00", "window_end": "08:00",
+        "idle_minutes": 90, "action": "suspend", "check_sessions": 1,
+        "report_at": "09:10"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["enabled"] == 1 and body["idle_minutes"] == 90
+    assert body["action"] == "suspend" and body["report_at"] == "09:10"
+    # 持久化
+    mon, pstore = client._test_power
+    assert pstore.get_policy()["action"] == "suspend"
+
+
+def test_policy_put_invalid(client):
+    assert client.put("/api/power/policy", json={"action": "reboot"}).status_code == 400
+    assert client.put("/api/power/policy", json={"window_start": "9:5"}).status_code == 400
+    assert client.put("/api/power/policy", json={"idle_minutes": 0}).status_code == 400
+
+
+def test_host_config_get_put(client):
+    r = client.get("/api/power/hosts/ai/config")
+    assert r.status_code == 200
+    assert r.json()["base_w"] == 40.0
+    r = client.put("/api/power/hosts/ai/config",
+                   json={"mac": "52:54:00:aa:bb:cc", "base_w": 42, "actions_allowed": 1})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["mac"] == "52:54:00:aa:bb:cc" and body["base_w"] == 42.0
+    assert body["actions_allowed"] == 1
+    mon, pstore = client._test_power
+    assert pstore.get_host_config("ai")["mac"] == "52:54:00:aa:bb:cc"
+
+
+def test_host_config_invalid(client):
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"mac": "52:54:00:aa:bb"}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"cpu_idle_w": 200, "cpu_max_w": 100}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"base_w": "abc"}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config", json={}).status_code == 400
+    assert client.get("/api/power/hosts/nope/config").status_code == 404
+
+
+def test_history_memory_window(client):
+    r = client.get("/api/power/hosts/ai/history", params={"window": 3600})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["tier"] == "memory"
+    s = body["series"]
+    assert "power_est" in s and "gpu_power" in s and "cpu" in s
+    assert s["power_est"]["values"][0] == 105.0
+    assert s["gpu_power"]["values"][0] == 20.0
+    assert s["cpu"]["values"][0] == 0.0
+
+
+def test_history_raw_window(client):
+    r = client.get("/api/power/hosts/ai/history", params={"window": 86400})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["tier"] == "raw"
+    assert body["series"]["power_est"]["values"][0] == 105.0
+
+
+def test_history_1m_window(client):
+    r = client.get("/api/power/hosts/ai/history", params={"window": 2592000})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["tier"] == "1m"
+    assert body["series"]["power_est"]["values"][0] == 105.0
+
+
+def test_history_custom_range(client):
+    now = int(time.time())
+    r = client.get("/api/power/hosts/ai/history",
+                   params={"start": now - 3600, "end": now})
+    assert r.status_code == 200
+    assert r.json()["tier"] == "raw"
+    # 范围太短
+    assert client.get("/api/power/hosts/ai/history",
+                      params={"start": now - 30, "end": now}).status_code == 400
+    # 未知主机
+    assert client.get("/api/power/hosts/nope/history",
+                      params={"window": 3600}).status_code == 404
+
+
+def test_wake_with_stored_mac(client):
+    client.put("/api/power/hosts/ai/config", json={"mac": "52:54:00:aa:bb:cc"})
+    r = client.post("/api/power/hosts/ai/wake")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True and body["mac"] == "52:54:00:aa:bb:cc"
+    mon, pstore = client._test_power
+    assert pstore.list_actions()[0]["action"] == "wake"
+    # 无实际 suspend/poweroff 命令
+    assert mon.ssh.commands == []
+    # 只发 stub 记录的包，且广播目标来自主机配置
+    assert client._test_wol_sent == [("52:54:00:aa:bb:cc", ["10.0.0.255"])]
+
+
+def test_wake_auto_probes_mac(client):
+    # 未配 MAC：经 SSH 探测目标网卡真实 MAC 并自动纠正
+    mon, pstore = client._test_power
+    mon.ssh.mac_probe = "aa:bb:cc:dd:ee:ff"
+    r = client.post("/api/power/hosts/ai/wake")
+    assert r.status_code == 200
+    assert r.json()["mac"] == "aa:bb:cc:dd:ee:ff"
+    assert pstore.get_host_config("ai")["mac"] == "aa:bb:cc:dd:ee:ff"
+    # 动作列表倒序：wake 最后记录；mac_corrected 应存在
+    assert any(a["action"] == "mac_corrected" for a in pstore.list_actions())
+    assert client._test_wol_sent == [("aa:bb:cc:dd:ee:ff", ["10.0.0.255"])]
+
+
+def test_wake_fails_without_mac_unreachable(client):
+    mon, pstore = client._test_power
+    mon.ssh.mac_probe = ""  # 探测失败（主机不可达）
+    r = client.post("/api/power/hosts/ai/wake")
+    assert r.status_code == 400
+    assert "MAC" in r.json()["detail"]
+    assert pstore.list_actions()[0]["action"] == "wake_error"
+    assert client._test_wol_sent == []   # MAC 无效时不得发包
+
+
+# ----------------------------------------------------------------------
+# 手动挂起 / 关机（功耗页按钮）
+# ----------------------------------------------------------------------
+def test_manual_suspend_endpoint_requires_authorization(client):
+    """未勾选【允许自动动作】→ 403，且绝不执行 systemctl。"""
+    r = client.post("/api/power/hosts/ai/action", json={"action": "suspend"})
+    assert r.status_code == 403
+    assert "允许自动动作" in r.json()["detail"]
+    mon, pstore = client._test_power
+    assert mon.ssh.commands == []
+    assert pstore.list_actions() == []
+
+
+def test_manual_suspend_endpoint_executes_and_audits(client):
+    client.put("/api/power/hosts/ai/config", json={"actions_allowed": 1})
+    r = client.post("/api/power/hosts/ai/action", json={"action": "suspend"})
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "mid": "ai", "action": "suspend"}
+    mon, pstore = client._test_power
+    assert mon.ssh.commands == ["systemctl suspend"]
+    acts = pstore.list_actions()
+    assert acts[0]["action"] == "action_suspend"
+    assert "手动" in acts[0]["detail"]
+
+
+def test_manual_poweroff_endpoint(client):
+    client.put("/api/power/hosts/ai/config", json={"actions_allowed": 1})
+    r = client.post("/api/power/hosts/ai/action", json={"action": "poweroff"})
+    assert r.status_code == 200
+    mon, _ = client._test_power
+    assert mon.ssh.commands == ["systemctl poweroff"]
+
+
+def test_manual_action_endpoint_validates(client):
+    client.put("/api/power/hosts/ai/config", json={"actions_allowed": 1})
+    # 动作白名单：不能借这个接口跑别的命令
+    assert client.post("/api/power/hosts/ai/action",
+                       json={"action": "reboot"}).status_code == 400
+    assert client.post("/api/power/hosts/ai/action",
+                       json={"action": "systemctl poweroff; rm -rf /"}).status_code == 400
+    assert client.post("/api/power/hosts/nope/action",
+                       json={"action": "suspend"}).status_code == 404
+    mon, _ = client._test_power
+    assert mon.ssh.commands == []
+
+
+def test_policy_all_day_and_empty_window(client):
+    """全天窗口 00:00→24:00 存得下且 overview 判定恒在窗内；起止相同 = 400。"""
+    r = client.put("/api/power/policy", json={
+        "enabled": 1, "window_start": "00:00", "window_end": "24:00",
+        "idle_minutes": 30, "action": "suspend"})
+    assert r.status_code == 200
+    assert r.json()["window_end"] == "24:00"
+    ov = client.get("/api/power/overview").json()
+    assert ov["in_window"] is True
+    assert ov["policy"]["idle_minutes"] == 30
+    r = client.put("/api/power/policy", json={
+        "window_start": "00:00", "window_end": "00:00"})
+    assert r.status_code == 400
+    assert "永不检测" in r.json()["detail"]
+
+
+def test_history_accepts_short_windows(client):
+    """功耗页近端窗口 5/15/30 分钟必须是合法窗口（走内存层）。"""
+    for w in (300, 900, 1800):
+        r = client.get("/api/power/hosts/ai/history", params={"window": w})
+        assert r.status_code == 200, w
+        body = r.json()
+        assert body["window"] == w and body["tier"] == "memory"
+        assert body["series"]["power_est"]["ts"], w
+
+
+def test_reports_flow(client):
+    mon, pstore = client._test_power
+    # 空列表
+    assert client.get("/api/power/reports").json() == []
+    assert client.get("/api/power/reports/2026-11-01").status_code == 404
+    pstore.save_report("2026-11-04", "# 报告内容")
+    r = client.get("/api/power/reports")
+    assert r.json()[0]["date"] == "2026-11-04"
+    r = client.get("/api/power/reports/2026-11-04")
+    assert r.json()["content"] == "# 报告内容"
+    # 重新生成（fake history 有 1m 数据）
+    r = client.post("/api/power/reports/2026-11-03/regenerate")
+    assert r.status_code == 200
+    assert r.json()["total_wh"] > 0
+    assert client.get("/api/power/reports/2026-11-03").status_code == 200
+
+
+def test_actions_endpoint(client):
+    mon, pstore = client._test_power
+    pstore.record_action("ai", "idle_start", "测试")
+    r = client.get("/api/power/actions")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] >= 1
+    assert body["rows"][0]["action"] == "idle_start"
+
+
+def test_actions_endpoint_paginates_per_host(client):
+    """分页必须按主机过滤 + 翻页拿得到更早的记录（老写法拉 100 条全局再过滤，
+    别的主机刷屏就把这台的历史挤出窗口）。"""
+    mon, pstore = client._test_power
+    for i in range(6):
+        pstore.record_action("tvai", "idle_start", "tvai-%d" % i)
+        pstore.record_action("ai", "idle_start", "ai-%d" % i)
+    for _ in range(40):
+        pstore.record_action("other", "idle_start", "noise")
+
+    r = client.get("/api/power/actions?mid=tvai&limit=3")
+    assert r.status_code == 200
+    page1 = r.json()
+    assert page1["total"] == 6, page1
+    assert [x["detail"] for x in page1["rows"]] == ["tvai-5", "tvai-4", "tvai-3"]
+    assert all(x["mid"] == "tvai" for x in page1["rows"])
+
+    page2 = client.get("/api/power/actions?mid=tvai&limit=3&offset=3").json()
+    assert [x["detail"] for x in page2["rows"]] == ["tvai-2", "tvai-1", "tvai-0"]
+
+    page3 = client.get("/api/power/actions?mid=tvai&limit=3&offset=6").json()
+    assert page3["rows"] == [] and page3["total"] == 6
+
+    assert client.get("/api/power/actions?limit=0").status_code == 422
+    assert client.get("/api/power/actions?offset=-1").status_code == 422

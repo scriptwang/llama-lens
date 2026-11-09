@@ -1,0 +1,446 @@
+"""PowerScheduler 调度逻辑：空闲累计 → 动作、降级、窗口/离线重置、心跳自愈、报告触发。"""
+import asyncio
+import time
+import types
+
+import pytest
+
+from backend.power.policy import PowerScheduler
+from backend.power.store import PowerStore
+from backend.store import RingBuffer
+
+
+class FakeSsh:
+    def __init__(self):
+        self.commands = []
+
+    async def exec_command(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        if "suspend" in cmd or "poweroff" in cmd:
+            return None  # 挂起/关机后连接断开（预期）
+        return "ok"
+
+
+class FakeMon:
+    def __init__(self, mid, name, metrics):
+        self.cfg = types.SimpleNamespace(id=mid, name=name)
+        self.ssh = FakeSsh()
+        self.ssh_poller = types.SimpleNamespace(metrics=metrics)
+        self.ring_host = RingBuffer(100)
+
+
+class FakeRegistry:
+    def __init__(self, mons):
+        self.monitors = mons
+
+    def get(self, mid):
+        return self.monitors.get(mid)
+
+
+def _idle_metrics():
+    return {
+        "reachable": True,
+        "gpus": [{"power_w": 20.0, "util_pct": 2.0}],
+        "gpu_exit": 0,
+        "cpu": {"usage_pct": 2.0},
+        "sessions": {"peers": []},
+    }
+
+
+def _busy_metrics():
+    m = _idle_metrics()
+    m["gpus"] = [{"power_w": 200.0, "util_pct": 90.0}]
+    return m
+
+
+def _set_policy(pstore, action="log", enabled=1, idle_minutes=1, **over):
+    d = {"enabled": enabled, "window_start": "00:00", "window_end": "23:59",
+         "idle_minutes": idle_minutes, "action": action, "check_sessions": 1,
+         "report_at": "23:58"}
+    d.update(over)
+    return pstore.set_policy(d)
+
+
+@pytest.fixture
+def pstore(tmp_path):
+    return PowerStore(str(tmp_path / "power.db"))
+
+
+@pytest.fixture
+def in_window(monkeypatch):
+    """恒在检测窗内（避免测试受真实时钟影响）。"""
+    monkeypatch.setattr("backend.power.policy.in_window", lambda *a, **k: True)
+    return True
+
+
+def test_idle_start_then_log_action(pstore, in_window):
+    """短空闲段（< SPELL_LOG_DELAY_S）不写 idle_start，但照样触发动作与累计。"""
+    _set_policy(pstore, action="log")
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+
+    asyncio.run(ps.tick_once())  # 首次空闲：开始累计（碎段闸门还没到，不写审计）
+    assert ps.detectors["ai"].idle_since is not None
+    assert pstore.list_actions() == []
+
+    # 手动把 idle_since 推到超过阈值 → 下一 tick 触发动作
+    ps.detectors["ai"].idle_since = time.time() - 70
+    asyncio.run(ps.tick_once())
+    acts = pstore.list_actions()
+    assert acts[0]["action"] == "action_log"
+    assert "dry-run" in acts[0]["detail"]
+    # 70s < SPELL_LOG_DELAY_S：整段空闲不留 idle_start 噪音
+    assert not [a for a in acts if a["action"] == "idle_start"]
+    # 动作后 idle_since 重置为 now（可再次触发，与 idlehub 一致）
+    assert time.time() - ps.detectors["ai"].idle_since < 5
+    # 无真实 SSH 命令
+    assert mon.ssh.commands == []
+
+
+def test_idle_start_logged_once_after_spell_delay(pstore, in_window):
+    """空闲段满 SPELL_LOG_DELAY_S 才补写 idle_start，且整段只写一次。"""
+    _set_policy(pstore, action="log", idle_minutes=600)  # 不触发动作，只看审计
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+
+    asyncio.run(ps.tick_once())   # 空闲开始
+    asyncio.run(ps.tick_once())   # 段长仍 < 5 分钟 → 不写
+    assert pstore.list_actions() == []
+
+    ps.detectors["ai"].idle_since = time.time() - 310
+    asyncio.run(ps.tick_once())   # 满 5 分钟 → 补写一次
+    assert [a["action"] for a in pstore.list_actions()] == ["idle_start"]
+    assert ps.detectors["ai"].idle_start_logged is True
+
+    ps.detectors["ai"].idle_since = time.time() - 600
+    asyncio.run(ps.tick_once())   # 更久也不重复写（同一空闲段只记一次）
+    assert len(pstore.list_actions()) == 1
+
+
+def test_suspend_downgraded_when_not_authorized(pstore, in_window):
+    _set_policy(pstore, action="suspend")
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())  # 建立 detector + idle_since
+    ps.detectors["ai"].idle_since = time.time() - 70
+    asyncio.run(ps.tick_once())
+    acts = pstore.list_actions()
+    assert acts[0]["action"] == "action_log"  # 未授权 → 降级 log
+    assert "降级" in acts[0]["detail"]
+    assert mon.ssh.commands == []  # 不发 systemctl
+
+
+def test_suspend_executed_when_authorized(pstore, in_window):
+    _set_policy(pstore, action="suspend")
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    ps.detectors["ai"].idle_since = time.time() - 70
+    asyncio.run(ps.tick_once())
+    acts = pstore.list_actions()
+    assert acts[0]["action"] == "action_suspend"
+    assert mon.ssh.commands == ["systemctl suspend"]
+    d = ps.detectors["ai"]
+    assert d.last_action == "suspend"
+
+
+def test_poweroff_executed_when_authorized(pstore, in_window):
+    _set_policy(pstore, action="poweroff")
+    pstore.upsert_host_config("tvai", actions_allowed=1)
+    mon = FakeMon("tvai", "TV", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    ps.detectors["tvai"].idle_since = time.time() - 70
+    asyncio.run(ps.tick_once())
+    assert pstore.list_actions()[0]["action"] == "action_poweroff"
+    assert mon.ssh.commands == ["systemctl poweroff"]
+
+
+def _long_idle(ps, mid, seconds=310):
+    """把当前空闲段拉长到超过 SPELL_LOG_DELAY_S（以便 idle_break 有对象）。"""
+    ps.detectors[mid].idle_since = time.time() - seconds
+
+
+def test_idle_break_on_busy(pstore, in_window):
+    _set_policy(pstore, idle_minutes=60)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+    asyncio.run(ps.tick_once())
+    assert ps.detectors["ai"].idle_since is not None
+    _long_idle(ps, "ai")
+    asyncio.run(ps.tick_once())  # 满 5 分钟 → idle_start 落审计
+    assert pstore.list_actions()[0]["action"] == "idle_start"
+    mon.ssh_poller.metrics = _busy_metrics()  # 负载恢复
+    asyncio.run(ps.tick_once())
+    assert ps.detectors["ai"].idle_since is None
+    acts = pstore.list_actions()
+    assert acts[0]["action"] == "idle_break"
+    assert "中断" in acts[0]["detail"]
+
+
+def test_short_spell_break_is_silent(pstore, in_window):
+    """碎段（<5 分钟）：不打审计，但空闲累计必须立即清零（挂起安全性不受影响）。
+
+    2026-11-06 00:02–00:32 tvai 在阈值线上抖出 30+ 对 idle_start/idle_break，
+    这条锁死"沉默但不失守"的行为。
+    """
+    _set_policy(pstore, idle_minutes=60)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+    asyncio.run(ps.tick_once())
+    assert ps.detectors["ai"].idle_since is not None
+    mon.ssh_poller.metrics = _busy_metrics()
+    asyncio.run(ps.tick_once())
+    assert ps.detectors["ai"].idle_since is None
+    assert pstore.list_actions() == []
+
+
+def test_idle_flap_needs_consecutive_idle_ticks(pstore, in_window):
+    """进入 idle 需连续 settle_idle_ticks 个 tick；离开立即生效（迟滞只收紧挂起方向）。"""
+    _set_policy(pstore, idle_minutes=60)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)  # 默认 settle=3
+    asyncio.run(ps.tick_once())            # 冷启动：无历史态，直接采纳即时判定
+    d = ps.detectors["ai"]
+    assert d.state == "idle" and d.idle_since is not None
+    mon.ssh_poller.metrics = _busy_metrics()
+    asyncio.run(ps.tick_once())            # 立即出 idle
+    assert d.state == "busy" and d.idle_since is None
+
+    mon.ssh_poller.metrics = _idle_metrics()
+    asyncio.run(ps.tick_once())            # 1/3：即时 idle，稳定态仍 busy
+    assert d.raw_state == "idle" and d.state == "busy" and d.idle_since is None
+    asyncio.run(ps.tick_once())            # 2/3：仍未切换
+    assert d.state == "busy" and d.idle_since is None
+    asyncio.run(ps.tick_once())            # 3/3：切到 idle，重新开始累计
+    assert d.state == "idle" and d.idle_since is not None
+    assert pstore.list_actions() == []
+
+
+def test_offline_resets_idle(pstore, in_window):
+    _set_policy(pstore, idle_minutes=60)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+    asyncio.run(ps.tick_once())
+    _long_idle(ps, "ai")
+    asyncio.run(ps.tick_once())  # idle_start 落审计
+    mon.ssh_poller.metrics = {"reachable": False}
+    asyncio.run(ps.tick_once())
+    assert ps.detectors["ai"].idle_since is None
+    assert pstore.list_actions()[0]["action"] == "idle_break"
+
+
+def test_window_exit_resets_idle(pstore, monkeypatch):
+    _set_policy(pstore, idle_minutes=60)
+    monkeypatch.setattr("backend.power.policy.in_window", lambda *a, **k: False)
+    import backend.power.policy as pp
+    d = pp.PowerDetector("ai", set())
+    d.idle_since = time.time() - 400
+    d.idle_start_logged = True   # 该段已写过 idle_start
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    ps.detectors["ai"] = d
+    asyncio.run(ps.tick_once())
+    assert d.idle_since is None
+    assert pstore.list_actions()[0]["action"] == "idle_break"
+    assert "检测窗口" in pstore.list_actions()[0]["detail"]
+
+
+def test_policy_disabled_no_actions(pstore, in_window):
+    _set_policy(pstore, action="poweroff", enabled=0)
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    assert mon.ssh.commands == []
+    assert pstore.list_actions() == []
+    assert ps.detectors["ai"].idle_since is None
+
+
+def test_per_host_error_isolated(pstore, monkeypatch):
+    """单主机 tick 异常不得影响其他主机（per-host try/except）。"""
+    _set_policy(pstore, idle_minutes=1)
+
+    class BoomMetrics:
+        """metrics.get('cpu') 抛错（检测器只读 get，模拟该键解析失败）。"""
+
+        def __init__(self, base):
+            self._base = base
+
+        def get(self, k, default=None):
+            if k == "cpu":
+                raise RuntimeError("boom")
+            return self._base.get(k, default)
+
+    bad = FakeMon("bad", "坏主机", _idle_metrics())
+    bad.ssh_poller.metrics = BoomMetrics(_idle_metrics())
+    good = FakeMon("good", "好主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"bad": bad, "good": good}), pstore, None)
+
+    asyncio.run(ps.tick_once())
+    # bad 主机解析失败（evaluate 内取 cpu 抛错）→ 不累计空闲；good 正常开始累计
+    assert ps.detectors["bad"].idle_since is None
+    assert ps.detectors["good"].idle_since is not None
+    assert ps.last_error is None  # per-host 隔离，不算 tick 级错误
+
+
+def test_scheduler_heartbeat_survives_tick_error(pstore, monkeypatch):
+    """idlehub 教训回归：tick 级异常只记 last_error + 心跳，任务绝不死亡。"""
+    _set_policy(pstore, idle_minutes=1)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+
+    async def boom(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(PowerScheduler, "tick_once", boom)
+    monkeypatch.setattr("backend.power.policy.TICK_S", 0.05)
+
+    async def run_loop():
+        await ps.start()
+        await asyncio.sleep(0.25)
+        assert ps.last_tick > 0          # 心跳在推进
+        assert ps.last_error and "boom" in ps.last_error
+        assert ps.health()["running"]
+        await ps.stop()
+
+    asyncio.run(run_loop())
+    assert ps.last_error is not None
+
+
+def test_report_generation_trigger(pstore, monkeypatch):
+    """report_at 时刻自动生成夜间报告（固定时钟，确定性）。"""
+    from datetime import datetime
+
+    # 固定"当前时刻" = 2026-11-04 09:05:00（本地时区）
+    fixed_dt = datetime(2026, 11, 4, 9, 5, 0)
+    fixed_ts = fixed_dt.timestamp()
+
+    class FakeTime:
+        @staticmethod
+        def time():
+            return fixed_ts
+
+    class FakeDatetime:
+        @staticmethod
+        def fromtimestamp(ts):
+            return datetime.fromtimestamp(ts)
+
+    monkeypatch.setattr("backend.power.policy.time", FakeTime)
+    monkeypatch.setattr("backend.power.policy.datetime", FakeDatetime)
+
+    from backend.power import report as report_mod
+    w0, w1 = report_mod.report_window("2026-11-04")
+    rows = []
+    t = w0
+    while t < w1:
+        rows.append((t, 2.0, None, None, None, None, None,
+                     '{"0": {"util_avg": 2.0, "power_avg": 20.0}}'))
+        t += 60
+
+    class FakeHistory:
+        def query_host_1m(self, mid, a, b, stride=1):
+            return [r for r in rows if a <= r[0] <= b]
+
+        def query_events_range(self, mid, a, b, limit=500):
+            return []
+
+    _set_policy(pstore, action="log", idle_minutes=60, report_at="09:05")
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, FakeHistory())
+
+    asyncio.run(ps.tick_once())
+    rep = pstore.get_report("2026-11-04")
+    assert rep is not None
+    assert "夜间功耗报告" in rep["content"]
+    # 窗口 12.5h = 750 分钟 × 106.8W（40 base + cpu(2%) 46.8 + 20 gpu）
+    # = 106.8W × 12.5h = 1335 Wh（±1 分钟窗口边界差异）
+    import re
+    m = re.search(r"总估算能耗 \*\*([\d.]+) Wh", rep["content"])
+    assert m, rep["content"]
+    assert 1300 < float(m.group(1)) < 1340
+    # 同分钟重复 tick 不重复生成
+    asyncio.run(ps.tick_once())
+    assert pstore.list_reports()[0]["generated_at"] == rep["generated_at"]
+
+
+# ---------------- 手动动作（功耗页「立即挂起/关机」按钮，2026-11-08）----------------
+
+def test_manual_action_blocked_without_actions_allowed(pstore, in_window):
+    """未授权主机手动挂起也被拒：不给 actions_allowed 这道底线留绕过后门。"""
+    _set_policy(pstore, action="suspend")
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    with pytest.raises(PermissionError):
+        asyncio.run(ps.manual_action("ai", "suspend"))
+    assert mon.ssh.commands == []
+    assert pstore.list_actions() == []
+
+
+def test_manual_action_ignores_window_and_idle_accumulation(pstore, monkeypatch):
+    """手动动作不看检测窗口、也不要求空闲累计：用户就是要现在挂起。
+
+    策略 action 是 log 也照样执行（手动意图优先于自动动作类型），
+    但仍走同一条审计路径。
+    """
+    monkeypatch.setattr("backend.power.policy.in_window", lambda *a, **k: False)
+    _set_policy(pstore, action="log")
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    mon = FakeMon("ai", "AI主机", _busy_metrics())   # 繁忙主机：自动路径绝不会挂起它
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    assert ps.detectors["ai"].idle_since is None
+    asyncio.run(ps.manual_action("ai", "suspend"))
+    assert mon.ssh.commands == ["systemctl suspend"]
+    acts = pstore.list_actions()
+    assert acts[0]["action"] == "action_suspend"
+    assert "手动" in acts[0]["detail"]
+    # 手动动作后空闲累计被打断，不会紧接着再触发一次自动动作
+    assert ps.detectors["ai"].idle_since is None
+
+
+def test_manual_action_rejects_unknown_host_and_bad_action(pstore, in_window):
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    with pytest.raises(KeyError):
+        asyncio.run(ps.manual_action("nope", "suspend"))
+    with pytest.raises(ValueError):
+        asyncio.run(ps.manual_action("ai", "reboot"))
+    assert mon.ssh.commands == []
+
+
+def test_manual_action_failure_is_audited_and_raised(pstore, in_window):
+    """SSH 执行失败：写 action_error 审计，并让 API 侧拿到失败（不假装成功）。"""
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+
+    class BrokenSsh:
+        async def exec_command(self, cmd, timeout=None):
+            raise OSError("SSH session not active")
+
+    mon.ssh = BrokenSsh()
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    with pytest.raises(RuntimeError):
+        asyncio.run(ps.manual_action("ai", "poweroff"))
+    assert pstore.list_actions()[0]["action"] == "action_error"
+
+
+def test_auto_action_failure_does_not_kill_tick(pstore, in_window):
+    """自动路径的执行失败仍被吞在 _do_action 内（调度任务不得因一次失败而死）。"""
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    _set_policy(pstore, action="suspend")
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+
+    class BrokenSsh:
+        async def exec_command(self, cmd, timeout=None):
+            raise OSError("SSH session not active")
+
+    mon.ssh = BrokenSsh()
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    ps.detectors["ai"].idle_since = time.time() - 70
+    asyncio.run(ps.tick_once())          # 不抛异常
+    assert pstore.list_actions()[0]["action"] == "action_error"
+    assert ps.last_error is None         # tick 未被异常打断

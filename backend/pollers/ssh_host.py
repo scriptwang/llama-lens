@@ -26,7 +26,7 @@ log = logging.getLogger("llmlens.sshpoller")
 
 BATCH_CMD = r"""
 echo ==GPU==
-nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.memory,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null
+nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.memory,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null; echo EXIT:$?
 echo ==APPS==
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null
 echo ==STAT==
@@ -87,6 +87,8 @@ echo ==MODELS==
 if [ -n "$PID" ]; then
   tr '\0' '\n' < /proc/$PID/cmdline 2>/dev/null | awk 'p=="--model"||p=="-m"||p=="--mmproj"{{print; p=""; next}}{{p=$0}}' | xargs -r -d '\n' ls -l 2>/dev/null
 fi
+echo ==WHO==
+who 2>/dev/null
 echo ==END==
 """
 
@@ -208,6 +210,35 @@ def parse_gpu(section: str) -> List[Dict[str, Any]]:
             "apps": [],
         })
     return gpus
+
+
+def parse_gpu_exit(section: str) -> Optional[int]:
+    """GPU 段末尾的 `EXIT:<code>` 行 → nvidia-smi 退出码。
+
+    供功耗空闲判定区分"无 GPU"（127 命令不存在）与"驱动异常读数失败"
+    （其他非 0 → 按 busy 防误挂起）。无该行（旧命令/解析失败）返回 None。
+    """
+    for line in section.splitlines():
+        line = line.strip()
+        if line.startswith("EXIT:"):
+            return _i(line[5:])
+    return None
+
+
+def parse_sessions(section: str) -> Dict[str, Any]:
+    """==WHO== 段：`who` 输出 → {count, peers:[peer,...]}。
+
+    每行末列形如 `(10.0.0.11)` 为来源 IP；本地终端无括号 → peer 为空串。
+    功耗调度器据此排除监控器自身连接（见 power/idle.py）。
+    """
+    peers = []
+    for line in section.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.search(r"\(([^)]*)\)\s*$", line)
+        peers.append(m.group(1) if m else "")
+    return {"count": len(peers), "peers": peers}
 
 
 def parse_apps(section: str) -> List[Dict[str, Any]]:
@@ -607,6 +638,8 @@ class SshPoller:
             g["apps"] = apps
             g["cuda"] = cuda_ver
         m["gpus"] = gpus
+        # nvidia-smi 退出码：功耗空闲判定区分"无 GPU"与"驱动异常"
+        m["gpu_exit"] = parse_gpu_exit(sec.get("GPU", ""))
 
         # CPU（整机 + 每核差分）
         stat = parse_stat(sec.get("STAT", ""))
@@ -618,6 +651,9 @@ class SshPoller:
             per_core.append(self.diff.cpu_pct("cpu:%s:%d" % (self.host_id, i), ts, total, idle))
         cpu["per_core_pct"] = per_core
         cpu["load"] = parse_loadavg(sec.get("LOAD", ""))
+
+        # 活跃登录会话（who）：功耗空闲判定的"真人在线"条件
+        m["sessions"] = parse_sessions(sec.get("WHO", ""))
 
         # 内存
         m["mem"] = parse_meminfo(sec.get("MEM", ""))

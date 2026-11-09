@@ -1,0 +1,262 @@
+"""功耗模块数据访问层（独立 SQLite：data/power.db，与 history/gateway 同模式）。
+
+- power_policy：全局策略（id=1 单行）。
+- power_host_config：每主机功耗参数 + WOL MAC/广播 + 动作授权开关。
+- power_actions：动作审计（log/suspend/poweroff/wake/idle_start/idle_break）。
+- power_reports：夜间报告（Markdown 全文）。
+
+独立成库的原因：策略/WOL 属"控制面"数据，与只读监控时序（history.db）、
+网关（gateway.db）解耦，各自迁移/清理互不影响。兼容 Python 3.9。
+"""
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+log = logging.getLogger("llmlens.powerstore")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS power_policy (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  window_start TEXT NOT NULL DEFAULT '00:00',
+  window_end TEXT NOT NULL DEFAULT '09:00',
+  idle_minutes INTEGER NOT NULL DEFAULT 180,
+  action TEXT NOT NULL DEFAULT 'log',
+  check_sessions INTEGER NOT NULL DEFAULT 1,
+  report_at TEXT NOT NULL DEFAULT '09:05'
+);
+CREATE TABLE IF NOT EXISTS power_host_config (
+  mid TEXT PRIMARY KEY,
+  mac TEXT NOT NULL DEFAULT '',
+  broadcast TEXT NOT NULL DEFAULT '10.0.0.255',
+  base_w REAL NOT NULL DEFAULT 40.0,
+  cpu_idle_w REAL NOT NULL DEFAULT 45.0,
+  cpu_max_w REAL NOT NULL DEFAULT 135.0,
+  gpu_power_w REAL NOT NULL DEFAULT 25.0,
+  gpu_util_pct REAL NOT NULL DEFAULT 10.0,
+  cpu_pct REAL NOT NULL DEFAULT 5.0,
+  actions_allowed INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS power_actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mid TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_power_actions_ts ON power_actions(ts);
+CREATE TABLE IF NOT EXISTS power_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  date TEXT NOT NULL UNIQUE,
+  generated_at INTEGER NOT NULL,
+  content TEXT NOT NULL
+);
+"""
+
+# 动作白名单（log 为安全默认）
+ACTIONS = ("log", "suspend", "poweroff")
+RE_HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+# power_host_config 允许写入的字段（API 白名单）
+HOST_CFG_FIELDS = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
+                   "gpu_power_w", "gpu_util_pct", "cpu_pct", "actions_allowed", "note")
+
+
+def parse_hhmm(s: str) -> int:
+    """'HH:MM' → 当日分钟数；格式非法抛 ValueError。"""
+    m = RE_HHMM.match(str(s).strip())
+    if not m:
+        raise ValueError("时间格式应为 HH:MM，当前: %r" % (s,))
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+# 窗口"止"额外允许 24:00 = 止于当日结束（含 23:59 那一分钟），用于表达"全天检测"。
+# 没有它，全天无法表达：HH:MM 最大 23:59 会漏掉 23:59；而 start=end=00:00 在
+# [start,end) 语义下是空窗口（永远不检测）——用户想"30 分钟空闲就挂起"时必踩。
+END_OF_DAY = "24:00"
+END_OF_DAY_MIN = 24 * 60
+
+
+def parse_hm_end(s: str) -> int:
+    """窗口止时刻解析：'24:00' → 1440，其余走 parse_hhmm（起点不接受 24:00）。"""
+    v = str(s).strip()
+    if v == END_OF_DAY:
+        return END_OF_DAY_MIN
+    return parse_hhmm(v)
+
+
+def in_window(window_start: str, window_end: str, ts: Optional[float] = None) -> bool:
+    """当前时刻是否处于 [start, end) 窗口；支持跨午夜（22:00 → 06:00）
+    与全天（00:00 → 24:00）。"""
+    from datetime import datetime
+    cur = datetime.fromtimestamp(ts or time.time())
+    cur_min = cur.hour * 60 + cur.minute
+    s, e = parse_hhmm(window_start), parse_hm_end(window_end)
+    if s <= e:
+        return s <= cur_min < e
+    return cur_min >= s or cur_min < e
+
+
+class PowerStore:
+    """SQLite 读写（单连接 + 锁；控制面数据量小，同步 API 即可）。"""
+
+    def __init__(self, db_path: str):
+        d = os.path.dirname(db_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.executescript(SCHEMA)
+        if not self._conn.execute("SELECT 1 FROM power_policy WHERE id=1").fetchone():
+            self._conn.execute("INSERT INTO power_policy(id) VALUES (1)")
+        self._conn.commit()
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            self._conn.close()
+
+    # ------------------------------------------------------------------
+    # 全局策略
+    # ------------------------------------------------------------------
+    def get_policy(self) -> Dict[str, Any]:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM power_policy WHERE id=1").fetchone()
+        return dict(r)
+
+    def set_policy(self, d: Dict[str, Any]) -> Dict[str, Any]:
+        """整行更新（API 层已校验；此处二次兜底）。"""
+        enabled = 1 if d.get("enabled") else 0
+        ws, we = str(d.get("window_start", "00:00")), str(d.get("window_end", "09:00"))
+        s_min, e_min = parse_hhmm(ws), parse_hm_end(we)
+        # 起止相同 = 空窗口（[start,end) 语义下永不检测）。这种静默失效比报错更危险：
+        # 用户以为"全天"就是 00:00→00:00（实测需求原文要"支持全天"，正是这个坑）。
+        if s_min == e_min:
+            raise ValueError("检测窗口起止相同（%s→%s）等于永不检测；全天请用 00:00 → 24:00"
+                             % (ws, we))
+        idle_min = int(d.get("idle_minutes", 180))
+        if idle_min < 1:
+            raise ValueError("idle_minutes 必须 ≥ 1")
+        action = str(d.get("action", "log"))
+        if action not in ACTIONS:
+            raise ValueError("action 必须是 %s" % "/".join(ACTIONS))
+        check_sess = 1 if d.get("check_sessions") else 0
+        report_at = str(d.get("report_at", "09:05"))
+        parse_hhmm(report_at)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE power_policy SET enabled=?, window_start=?, window_end=?,"
+                " idle_minutes=?, action=?, check_sessions=?, report_at=? WHERE id=1",
+                (enabled, ws, we, idle_min, action, check_sess, report_at))
+            self._conn.commit()
+        return self.get_policy()
+
+    # ------------------------------------------------------------------
+    # 每主机配置
+    # ------------------------------------------------------------------
+    def get_host_config(self, mid: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM power_host_config WHERE mid=?", (mid,)).fetchone()
+        return dict(r) if r else None
+
+    def get_all_host_configs(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM power_host_config").fetchall()
+        return {r["mid"]: dict(r) for r in rows}
+
+    def upsert_host_config(self, mid: str, **fields: Any) -> None:
+        """按白名单 upsert（未提供的字段保持不变；新主机自动建行取默认值）。"""
+        clean = {k: v for k, v in fields.items() if k in HOST_CFG_FIELDS}
+        if not clean:
+            return
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT mid FROM power_host_config WHERE mid=?", (mid,)).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO power_host_config (mid) VALUES (?)", (mid,))
+            sets = ",".join("%s=?" % k for k in clean)
+            self._conn.execute(
+                "UPDATE power_host_config SET %s WHERE mid=?" % sets,
+                list(clean.values()) + [mid])
+            self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # 动作审计
+    # ------------------------------------------------------------------
+    def record_action(self, mid: str, action: str, detail: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO power_actions (mid, ts, action, detail) VALUES (?,?,?,?)",
+                (mid, int(time.time()), action, detail or ""))
+            self._conn.commit()
+
+    def list_actions(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT mid, ts, action, detail FROM power_actions "
+                "ORDER BY ts DESC, id DESC LIMIT ?", (min(limit, 500),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def page_actions(self, mid: Optional[str] = None, limit: int = 25,
+                     offset: int = 0) -> Dict[str, Any]:
+        """审计日志分页：mid 为空 = 全部主机。
+
+        返回 ``{rows, total, limit, offset}``。老接口 list_actions 留着不动，
+        因为功耗概览/报告还要用它取最近若干条。
+        """
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        where, args = ("", [])  # type: ignore[var-annotated]
+        if mid:
+            where, args = "WHERE mid=?", [mid]
+        with self._lock:
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM power_actions %s" % where, args).fetchone()[0]
+            rows = self._conn.execute(
+                "SELECT mid, ts, action, detail FROM power_actions %s "
+                "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?" % where,
+                args + [limit, offset]).fetchall()
+        return {"rows": [dict(r) for r in rows], "total": int(total),
+                "limit": limit, "offset": offset}
+
+    # ------------------------------------------------------------------
+    # 夜间报告
+    # ------------------------------------------------------------------
+    def save_report(self, date_str: str, content: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO power_reports (date, generated_at, content) VALUES (?,?,?) "
+                "ON CONFLICT(date) DO UPDATE SET generated_at=excluded.generated_at,"
+                " content=excluded.content",
+                (date_str, int(time.time()), content))
+            self._conn.commit()
+
+    def get_report(self, date_str: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM power_reports WHERE date=?", (date_str,)).fetchone()
+        return dict(r) if r else None
+
+    def list_reports(self, limit: int = 14) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT date, generated_at FROM power_reports ORDER BY date DESC LIMIT ?",
+                (min(limit, 60),)).fetchall()
+        return [dict(r) for r in rows]

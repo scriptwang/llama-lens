@@ -1,0 +1,433 @@
+"""功耗模块 REST 路由（/api/power/*）。
+
+与主 api.py 同模式：Bearer 鉴权（get_current_user）、plain JSON、
+窗口分层取数（≤3600 内存环形缓冲 / ≤7d 原始层 / 更长 1m 聚合层）。
+兼容 Python 3.9。
+"""
+import json
+import logging
+import time
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from ..ctl.routers.auth import get_current_user
+from ..store import downsample
+from .estimator import estimate_w, normalize_cfg
+from .report import build_report, today_report_date
+from .store import in_window, parse_hhmm, PowerStore
+from .wol import PROBE_MAC_CMD, send_wol, valid_mac
+
+log = logging.getLogger("llmlens.power.api")
+
+router = APIRouter(prefix="/api/power", tags=["power"])
+
+# 功耗趋势窗口分层（与主 history 一致：≤3600 内存 / ≤7d 原始 / 更长 1m）
+# 5/15/30 分钟档供功耗页近端排查（引擎刚起负载时看分钟级形状），走内存环形缓冲，无额外成本
+VALID_WINDOWS = (300, 900, 1800, 3600, 14400, 86400, 604800, 2592000, 7776000)
+MEMORY_MAX_WINDOW = 3600
+RAW_MAX_WINDOW = 604800
+
+_HOST_CFG_EDITABLE = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
+                      "gpu_power_w", "gpu_util_pct", "cpu_pct", "actions_allowed", "note")
+
+
+def _power(request: Request):
+    p = getattr(request.app.state, "power", None)
+    if p is None:
+        raise HTTPException(status_code=503, detail="power scheduler not running")
+    return p
+
+
+def _pstore(request: Request) -> PowerStore:
+    s = getattr(request.app.state, "power_store", None)
+    if s is None:
+        raise HTTPException(status_code=503, detail="power store not available")
+    return s
+
+
+def _monitor(request: Request, mid: str):
+    reg = request.app.state.registry
+    m = reg.get(mid)
+    if m is None:
+        raise HTTPException(status_code=404, detail="unknown host: %s" % mid)
+    return m
+
+
+def _host_cfg_dict(pstore: PowerStore, mid: str) -> Dict[str, Any]:
+    return normalize_cfg(pstore.get_host_config(mid))
+
+
+# ----------------------------------------------------------------------
+# 概览
+# ----------------------------------------------------------------------
+@router.get("/overview")
+async def power_overview(request: Request, user: str = Depends(get_current_user)):
+    ps = _power(request)
+    pstore = _pstore(request)
+    policy = pstore.get_policy()
+    now = time.time()
+    now_local = datetime.fromtimestamp(now)
+
+    hosts = []
+    total_est = 0.0
+    for mid, mon in list(request.app.state.registry.monitors.items()):
+        d = ps.detectors.get(mid)
+        snap = d.snapshot(now) if d else {"mid": mid, "state": "unknown", "est_w": None}
+        hcfg = _host_cfg_dict(pstore, mid)
+        if snap.get("est_w"):
+            total_est += snap["est_w"]
+        hosts.append({**snap,
+                      "name": mon.cfg.name or mid,
+                      "mac": hcfg["mac"],
+                      "mac_valid": valid_mac(hcfg["mac"]),
+                      "broadcast": hcfg["broadcast"],
+                      "actions_allowed": hcfg["actions_allowed"]})
+    return {
+        "now": now,
+        "now_local": now_local.strftime("%Y-%m-%d %H:%M:%S"),
+        "policy": policy,
+        "in_window": in_window(policy["window_start"], policy["window_end"], now),
+        "total_est_w": round(total_est, 1),
+        "hosts": hosts,
+        "scheduler": ps.health(),
+    }
+
+
+# ----------------------------------------------------------------------
+# 全局策略
+# ----------------------------------------------------------------------
+@router.get("/policy")
+async def get_policy(request: Request, user: str = Depends(get_current_user)):
+    return _pstore(request).get_policy()
+
+
+@router.put("/policy")
+async def put_policy(request: Request, user: str = Depends(get_current_user)):
+    body = await request.json()
+    pstore = _pstore(request)
+    cur = pstore.get_policy()
+    merged = {
+        "enabled": body.get("enabled", cur["enabled"]),
+        "window_start": body.get("window_start", cur["window_start"]),
+        "window_end": body.get("window_end", cur["window_end"]),
+        "idle_minutes": body.get("idle_minutes", cur["idle_minutes"]),
+        "action": body.get("action", cur["action"]),
+        "check_sessions": body.get("check_sessions", cur["check_sessions"]),
+        "report_at": body.get("report_at", cur["report_at"]),
+    }
+    try:
+        return pstore.set_policy(merged)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ----------------------------------------------------------------------
+# 每主机配置
+# ----------------------------------------------------------------------
+@router.get("/hosts/{mid}/config")
+async def get_host_config(request: Request, mid: str,
+                          user: str = Depends(get_current_user)):
+    _monitor(request, mid)
+    return _host_cfg_dict(_pstore(request), mid)
+
+
+@router.put("/hosts/{mid}/config")
+async def put_host_config(request: Request, mid: str,
+                          user: str = Depends(get_current_user)):
+    mon = _monitor(request, mid)
+    body = await request.json()
+    pstore = _pstore(request)
+    cur = _host_cfg_dict(pstore, mid)
+    updates: Dict[str, Any] = {}
+    for k in _HOST_CFG_EDITABLE:
+        if k not in body:
+            continue
+        v = body[k]
+        if k == "mac":
+            v = str(v or "").strip()
+            if v and not valid_mac(v):
+                raise HTTPException(status_code=400,
+                                    detail="MAC 格式非法（应为 6 字节，如 52:54:00:aa:bb:cc）")
+            updates["mac"] = v
+        elif k == "broadcast" or k == "note":
+            updates[k] = str(v or "")
+        elif k == "actions_allowed":
+            updates["actions_allowed"] = 1 if v else 0
+        else:
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="%s 必须为数值" % k)
+            if fv < 0:
+                raise HTTPException(status_code=400, detail="%s 不能为负" % k)
+            updates[k] = fv
+    if not updates:
+        raise HTTPException(status_code=400, detail="无可更新字段")
+    # CPU 功耗模型一致性
+    if "cpu_idle_w" in updates and "cpu_max_w" in updates and \
+            updates["cpu_idle_w"] > updates["cpu_max_w"]:
+        raise HTTPException(status_code=400, detail="cpu_idle_w 不能大于 cpu_max_w")
+    pstore.upsert_host_config(mid, **updates)
+    detail = "更新功耗配置: %s" % ", ".join(sorted(updates))
+    pstore.record_action(mid, "config", detail)
+    return _host_cfg_dict(pstore, mid)
+
+
+# ----------------------------------------------------------------------
+# 功耗趋势
+# ----------------------------------------------------------------------
+def _history_power_store(request: Request, mid: str, window: int,
+                         t0: Optional[int] = None, t1: Optional[int] = None) -> Dict[str, Any]:
+    store = request.app.state.history
+    if store is None:
+        raise HTTPException(status_code=400,
+                            detail="长窗口历史不可用（历史存储未启用），最大窗口 3600")
+    now = int(time.time())
+    if t1 is None:
+        t1 = now
+    if t0 is None:
+        t0 = t1 - window
+    hcfg = _host_cfg_dict(_pstore(request), mid)
+    series: Dict[str, Any] = {}
+    if window <= RAW_MAX_WINDOW:
+        tier = "raw"
+        stride = max(1, window // 600)
+        rows = store.query_host(mid, t0, t1, stride)
+        cpu_idx, gpu_idx = 1, 11
+    else:
+        tier = "1m"
+        stride = max(1, window // 600)
+        rows = store.query_host_1m(mid, t0, t1, stride)
+        cpu_idx, gpu_idx = 1, 7
+    est_ts, est_v, gpu_ts, gpu_v, cpu_ts, cpu_v = [], [], [], [], [], []
+    for r in rows:
+        ts = float(r[0])
+        cpu = r[cpu_idx]
+        gpu_total = 0.0
+        has_gpu = False
+        raw = r[gpu_idx]
+        if raw:
+            try:
+                data = json.loads(raw)
+            except (ValueError, TypeError):
+                data = {}
+            for g in data.values():
+                p = g.get("power") if tier == "raw" else g.get("power_avg")
+                if p is not None:
+                    gpu_total += p
+                    has_gpu = True
+        if cpu is None and not has_gpu:
+            continue
+        est_ts.append(ts)
+        est_v.append(estimate_w(cpu, [gpu_total] if has_gpu else [], hcfg))
+        cpu_ts.append(ts)
+        cpu_v.append(cpu)
+        if has_gpu:
+            gpu_ts.append(ts)
+            gpu_v.append(gpu_total)
+    for name, ts, vs in (("power_est", est_ts, est_v), ("gpu_power", gpu_ts, gpu_v),
+                         ("cpu", cpu_ts, cpu_v)):
+        pts = downsample(list(zip(ts, vs)), 600)
+        if pts:
+            series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
+    return {"window": window, "tier": tier, "series": series}
+
+
+@router.get("/hosts/{mid}/history")
+async def host_power_history(request: Request, mid: str,
+                             window: int = Query(default=3600),
+                             start: Optional[int] = None,
+                             end: Optional[int] = None,
+                             user: str = Depends(get_current_user)):
+    mon = _monitor(request, mid)
+    now = int(time.time())
+    if start is not None and end is not None:
+        t0 = int(start)
+        t1 = min(int(end), now)
+        if t1 - t0 < 60:
+            raise HTTPException(status_code=400, detail="时间范围太短（至少 1 分钟）")
+        if t1 - t0 > 90 * 86400:
+            raise HTTPException(status_code=400, detail="时间范围太长（最多 90 天）")
+        if t0 < now - 90 * 86400:
+            t0 = now - 90 * 86400
+        return _history_power_store(request, mid, t1 - t0, t0=t0, t1=t1)
+    if window not in VALID_WINDOWS:
+        window = 3600
+    if window <= MEMORY_MAX_WINDOW:
+        return _power_series_ring(mon, _pstore(request), mid, window)
+    return _history_power_store(request, mid, window)
+
+
+def _power_series_ring(mon, pstore: PowerStore, mid: str, window: int) -> Dict[str, Any]:
+    now = time.time()
+    ring = mon.ring_host
+    hcfg = _host_cfg_dict(pstore, mid)
+    cpu_pts = ring.window("cpu", window, now)
+    gpu_names = [n for n in ring.names() if n.startswith("gpu_power_")]
+    cpu_map = {t: v for t, v in cpu_pts if v is not None}
+    ts_set = set(cpu_map.keys())
+    gpu_map: Dict[float, float] = {}
+    for n in gpu_names:
+        for t, v in ring.window(n, window, now):
+            if v is not None:
+                gpu_map[t] = gpu_map.get(t, 0.0) + v
+    for t in gpu_map:
+        ts_set.add(t)
+    est_ts, est_v, gpu_ts, gpu_v, cpu_ts, cpu_v = [], [], [], [], [], []
+    for ts in sorted(ts_set):
+        cpu = cpu_map.get(ts)
+        g = gpu_map.get(ts)
+        if cpu is None and g is None:
+            continue
+        est_ts.append(ts)
+        est_v.append(estimate_w(cpu, [g] if g is not None else [], hcfg))
+        if cpu is not None:
+            cpu_ts.append(ts)
+            cpu_v.append(cpu)
+        if g is not None:
+            gpu_ts.append(ts)
+            gpu_v.append(g)
+    series: Dict[str, Any] = {}
+    for name, ts, vs in (("power_est", est_ts, est_v), ("gpu_power", gpu_ts, gpu_v),
+                         ("cpu", cpu_ts, cpu_v)):
+        pts = downsample(list(zip(ts, vs)), 600)
+        if pts:
+            series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
+    return {"window": window, "tier": "memory", "series": series}
+
+
+# ----------------------------------------------------------------------
+# WOL 唤醒
+# ----------------------------------------------------------------------
+@router.post("/hosts/{mid}/wake")
+async def host_wake(request: Request, mid: str, user: str = Depends(get_current_user)):
+    mon = _monitor(request, mid)
+    pstore = _pstore(request)
+    ps = _power(request)
+    hcfg = _host_cfg_dict(pstore, mid)
+    mac = (hcfg.get("mac") or "").strip()
+    if not valid_mac(mac):
+        # MAC 缺失/非法：先经 SSH 探测目标网卡真实 MAC 并自动纠正（idlehub 事故防护）
+        probed = await _probe_mac(mon)
+        if probed and valid_mac(probed):
+            mac = probed
+            pstore.upsert_host_config(mid, mac=probed)
+            pstore.record_action(mid, "mac_corrected",
+                                 "唤醒前自动纠正 MAC 为 %s" % probed)
+            ps._emit(mid, "info", "power_mac_corrected",
+                     "唤醒前自动纠正 MAC 为 %s" % probed)
+    if not valid_mac(mac):
+        pstore.record_action(mid, "wake_error",
+                             "唤醒失败：MAC 无效且主机不可达（无法探测）")
+        raise HTTPException(
+            status_code=400,
+            detail="MAC 无效且主机当前不可达（无法自动探测）。请先在配置中填写正确 MAC。")
+    import asyncio
+    loop = asyncio.get_running_loop()
+    n = await loop.run_in_executor(None, send_wol, mac, [hcfg.get("broadcast") or "10.0.0.255"])
+    pstore.record_action(mid, "wake", "WOL 唤醒发送（%d 广播目标）" % n)
+    ps._emit(mid, "info", "power_wake_sent",
+             "WOL 唤醒已发送（MAC %s，%d 广播目标）" % (mac, n))
+    return {"ok": True, "mac": mac, "broadcast_targets": n}
+
+
+# ----------------------------------------------------------------------
+# 手动挂起 / 关机（功耗页按钮）
+# ----------------------------------------------------------------------
+@router.post("/hosts/{mid}/action")
+async def host_action(request: Request, mid: str,
+                      user: str = Depends(get_current_user)):
+    """手动 suspend/poweroff：跳过检测窗口与空闲累计，但复用同一条授权与审计路径。
+
+    授权沿用主机级 actions_allowed（未在【主机级配置】勾选"允许自动动作"的主机，
+    手动也拒绝）——否则这道安全底线就多了个"点一下就能关机"的绕过口子。
+    """
+    _monitor(request, mid)  # 未知主机 → 404
+    body = await request.json()
+    action = str((body or {}).get("action") or "").strip()
+    if action not in ("suspend", "poweroff"):
+        raise HTTPException(status_code=400, detail="action 必须是 suspend/poweroff")
+    ps = _power(request)
+    try:
+        await ps.manual_action(mid, action)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="unknown host: %s" % mid)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "mid": mid, "action": action}
+
+
+async def _probe_mac(mon) -> str:
+    try:
+        out = await mon.ssh.exec_command(PROBE_MAC_CMD, timeout=10)
+    except Exception as e:
+        log.warning("[power] MAC 探测失败: %s", e)
+        return ""
+    return (out or "").strip()
+
+
+# ----------------------------------------------------------------------
+# 动作审计
+# ----------------------------------------------------------------------
+@router.get("/actions")
+async def list_power_actions(request: Request,
+                             mid: Optional[str] = Query(default=None, max_length=64),
+                             limit: int = Query(default=25, ge=1, le=200),
+                             offset: int = Query(default=0, ge=0),
+                             user: str = Depends(get_current_user)):
+    """功耗审计分页。mid 为空 = 全部主机；返回 {rows, total, limit, offset}。
+
+    以前是「一次性拉 100 条全局记录，前端再按主机过滤」，结果某台主机刷屏时
+    这台主机的历史直接看不见（2026-11-09 用户反馈「这个日志你搞一个分页啊」）。
+    """
+    return _pstore(request).page_actions(mid=mid, limit=limit, offset=offset)
+
+
+# ----------------------------------------------------------------------
+# 夜间报告
+# ----------------------------------------------------------------------
+@router.get("/reports")
+async def list_reports(request: Request,
+                       limit: int = Query(default=14, ge=1, le=60),
+                       user: str = Depends(get_current_user)):
+    return _pstore(request).list_reports(limit)
+
+
+@router.get("/reports/{date}")
+async def get_report(request: Request, date: str,
+                     user: str = Depends(get_current_user)):
+    r = _pstore(request).get_report(date)
+    if r is None:
+        raise HTTPException(status_code=404, detail="report not found: %s" % date)
+    return r
+
+
+@router.post("/reports/{date}/regenerate")
+async def regen_report(request: Request, date: str,
+                       user: str = Depends(get_current_user)):
+    import asyncio
+    store = request.app.state.history
+    if store is None:
+        raise HTTPException(status_code=400, detail="历史存储未启用，无法生成报告")
+    pstore = _pstore(request)
+    hosts = []
+    for mid, mon in list(request.app.state.registry.monitors.items()):
+        hosts.append({"mid": mid, "name": mon.cfg.name or mid,
+                      "cfg": _host_cfg_dict(pstore, mid)})
+    if not hosts:
+        raise HTTPException(status_code=400, detail="无在线主机配置")
+    try:
+        content, stats = await asyncio.get_running_loop().run_in_executor(
+            None, build_report, store, pstore, hosts, date)
+    except Exception as e:
+        log.exception("[power] 报告重新生成失败")
+        raise HTTPException(status_code=500, detail="报告生成失败: %s" % e)
+    pstore.save_report(date, content)
+    ps = _power(request)
+    ps._emit(hosts[0]["mid"], "info", "power_report",
+             "夜间报告已重新生成: %s（总 %.1f Wh）" % (date, stats["total_wh"]))
+    return {"date": date, "total_wh": stats["total_wh"], "window": stats["window"]}
