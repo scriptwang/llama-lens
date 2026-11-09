@@ -79,6 +79,7 @@ import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import http from '../api/client'
 import { api } from '../api'
+import { tabTitle } from '../speed'
 
 const props = defineProps({
   hostId: { type: String, default: '' },
@@ -214,6 +215,13 @@ const decodeTip = computed(() => (st.value.online
 const prefillTip = computed(() => (st.value.online
   ? `prefill ${num(st.value.prompt) || 0} t/s${speedSourceTip.value}` : offlineText.value))
 const speedLevel = computed(() => (st.value.online ? 'normal' : 'off'))
+
+// 浏览器标签页标题要素：decode 速度、主机名、prefill 速度（拼串在 App.vue，
+// 那里决定顺序与截断）。同时开多台主机时，标签页上能区分的只有「主机名 + 在跑多快」。
+watch([() => props.hostName, () => st.value.gen, () => st.value.prompt], () => {
+  tabTitle.value = { name: props.hostName || '', gen: num(st.value.gen), prompt: num(st.value.prompt) }
+}, { immediate: true })
+onBeforeUnmount(() => { tabTitle.value = null })   // 回门户：标题退回全局速度
 
 const ctxText = computed(() => {
   const s = st.value

@@ -432,7 +432,7 @@ function onGlobalKey(ev) { if (ev.key === 'Escape') { closeMenu(); if (detail.op
 // （扩展注入、无障碍/行距设置、残留样式）撑高，本机怎么都复现不出来。
 // 与其继续猜，不如把实测读数钉在状态栏里 —— 一张截图就能定位，无需开控制台。
 const listEl = ref(null)
-const listBox = reactive({ rowH: 0, rows: 0, bad: [] })
+const listBox = reactive({ rowH: 0, rows: 0, cells: '', bad: [], warn: '' })
 // 行高异常时顺手把「谁干的」揪出来：遍历可访问样式表，找出匹配首行、且声明了 >=40px 的
 // 尺寸/行距的规则（我们的规则是 27px，不会自证）。跨域表读不到 cssRules，记一行来源即可。
 function sheetLabel(sheet) {
@@ -475,15 +475,52 @@ function findRowStyleCulprits(row, boxH, pitch) {
 function measureList() {
   const el = listEl.value
   const rows = el ? [...el.querySelectorAll('.fp-row')] : []
-  if (!rows.length) { listBox.rowH = 0; listBox.rows = 0; listBox.bad = []; return }
+  if (!rows.length) { listBox.rowH = 0; listBox.rows = 0; listBox.cells = ''; listBox.bad = []; listBox.warn = ''; return }
   const box = rows[0].getBoundingClientRect()
   if (!box.height) return              // 面板被 v-show 藏起来时没有尺寸，等显示后再量
   const next = rows[1] && rows[1].getBoundingClientRect()
   const pitch = next ? next.top - box.top : box.height   // 用户感知的是行距，不只是行盒高度
   listBox.rowH = Math.round(pitch * 10) / 10
   listBox.rows = Math.floor(el.getBoundingClientRect().height / pitch)
-  listBox.bad = pitch > 34 ? findRowStyleCulprits(rows[0], box.height, pitch) : []
+
+  // 内容自检：行盒在、里面却没东西也会「黑屏」（现场：28 个空行盒、只剩分隔线）。
+  // 只看行距发现不了这类问题，所以把「每行几个单元格 / 有几个被隐藏」也量出来。
+  const kids = [...rows[0].children]
+  const want = fpDetail.value ? 7 : 5
+  listBox.cells = `${kids.length}/${want}`
+  const hidden = kids.filter((c) => {
+    const cs = getComputedStyle(c)
+    return cs.display === 'none' || cs.visibility === 'hidden' || Number.parseFloat(cs.opacity) === 0 || !c.getClientRects().length
+  }).map((c) => {
+    const cs = getComputedStyle(c)
+    const name = (typeof c.className === 'string' && c.className.trim().split(' ')[0]) || c.tagName
+    return `${name}{display:${cs.display};visibility:${cs.visibility};opacity:${cs.opacity};w:${Math.round(c.getBoundingClientRect().width)};fs:${cs.fontSize}}`
+  })
+
+  const bad = []
+  const warn = []
+  if (pitch > 34) { bad.push(...findRowStyleCulprits(rows[0], box.height, pitch)); warn.push('行距被外部样式撑高') }
+  if (kids.length < want) {
+    warn.push(`行内单元格缺失 ${kids.length}/${want}`)
+    bad.push(`首个行盒 HTML：${rows[0].outerHTML.slice(0, 200)}`)
+  }
+  if (hidden.length) { warn.push(`行内 ${hidden.length} 个单元格被隐藏`); bad.push(...hidden) }
+  // 单元格都在、文本却是空的 → 不是样式问题，是数据字段缺失，把首条数据原样带出来。
+  if (kids.length >= want && !rows[0].textContent.trim()) {
+    warn.push('行内无文本（疑似数据字段缺失）')
+    try { bad.push(`首条数据：${JSON.stringify(fpPageEntries.value[0]).slice(0, 200)}`) } catch { bad.push('首条数据无法序列化') }
+  }
+  if (warn.length) {
+    bad.push(`列表计算样式 { display: ${getComputedStyle(el).display}; visibility: ${getComputedStyle(el).visibility} }`, `行计算样式 { display: ${getComputedStyle(rows[0]).display}; visibility: ${getComputedStyle(rows[0]).visibility}; color: ${getComputedStyle(rows[0]).color}; font-size: ${getComputedStyle(rows[0]).fontSize} }`)
+  }
+  listBox.bad = bad.slice(0, 6)
+  listBox.warn = warn.join('、')
+  if (bad.length && console.warn) {
+    const tag = `${kids.length}/${want}|${Math.round(pitch)}`
+    if (tag !== lastBadTag) { lastBadTag = tag; console.warn('[FilePanel] 行渲染自检：', listBox.warn, '\n', rows[0]) }
+  } else if (!bad.length) lastBadTag = ''
 }
+let lastBadTag = ''
 let listRO = null
 // 布局被动过也要重算：外部样式表 / 扩展注入 <style>、html 上的 class 变化都可能改行距，
 // 而这些不会改变列表自身尺寸（例如 grid 1fr：行盒没变、行距变了），所以额外监听 head 与 html。
@@ -671,9 +708,9 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
         <span class="dim">· 目录不计入（右键【计算大小】）</span>
         <template v-if="fpSummary.duCount"> · 已统计 {{ fpSummary.duCount }} 个目录 = <b class="mono">{{ fmtSize(fpSummary.duBytes) }}</b></template>
         <template v-if="fpPageCount > 1"> · 第 {{ fpPage }}/{{ fpPageCount }} 页</template>
-        <!-- 自检读数：行距被页面外样式撑高时这里会报警并给出来源，截图即诊断 -->
-        <span v-if="listBox.rowH" class="dim"> · 行距 {{ listBox.rowH }}px · 每屏约 {{ listBox.rows }} 行</span>
-        <span v-if="listBox.bad.length" class="fp-warn" :title="listBox.bad.join('\n')"> · ⚠ 行距被外部样式撑高（悬停看来源）</span>
+        <!-- 自检读数：行距、每屏行数、每行单元格数都摆在状态栏，一张截图就能定位问题 -->
+        <span v-if="listBox.rowH" class="dim"> · 行距 {{ listBox.rowH }}px · 每屏约 {{ listBox.rows }} 行 · 单元格 {{ listBox.cells }}</span>
+        <span v-if="listBox.bad.length" class="fp-warn" :title="listBox.bad.join('\n')"> · ⚠ {{ listBox.warn }}（悬停看详情）</span>
       </span>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage <= 1" @click="fpPage--">上一页</el-button>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage >= fpPageCount" @click="fpPage++">下一页</el-button>
