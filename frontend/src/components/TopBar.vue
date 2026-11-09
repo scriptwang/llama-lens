@@ -348,7 +348,9 @@ watch(() => props.hostId, loadPwr)
 }
 .pwr-auth:hover { background: rgba(255, 197, 61, 0.2); }
 .topbar {
-  height: 56px;
+  /* 高度由 HostDetailView 的 --tb-h 定义（Tab 条 sticky 偏移与工作区高度都按它推），
+     这里的兜底值必须和 --tb-h 一致 */
+  height: var(--tb-h, 56px);
   display: flex;
   align-items: center;
   gap: 20px;

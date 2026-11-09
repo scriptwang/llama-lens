@@ -901,20 +901,31 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+/* 页面竖向 chrome 的唯一出处：顶栏 56 + Tab 条 28 + content 上内边距 10。
+   TopBar 的高度、Tab 条的 sticky 偏移、终端 / 文件工作区的高度都由这三个变量推出来，
+   改一处全联动（JS 里 AutoBrowseBar 的 chrome 与滚动锚点仍用同名常量，改动时同步）。 */
+.detail {
+  --tb-h: 56px;
+  --tabs-h: 28px;
+  --pad-top: 10px;
+}
 .content {
-  padding: 10px 24px 40px;
+  padding: var(--pad-top, 10px) 24px 40px;
   display: flex;
   flex-direction: column;
   gap: 22px;
 }
-/* 文件 Tab：与终端 Tab 同一档高度，内部自己滚。160 = 顶栏 56 + Tab 条 28 + content 上内边距 10
-   + 工具栏/标签条约 66（Tab 条压紧凑后由 190 降到 160；改 Tab 条高度要同步 TerminalTab 的 .term-body） */
-.files-body { height: calc(100vh - 160px); min-height: 420px; }
+/* 文件 Tab：与终端 Tab 同一档高度，内部自己滚。chrome 部分走 .detail 的变量，末尾 66 是文件 Tab
+   自己的工具栏 + 间距（实测工作区 top=94 + 面板头 ~40 + 间距 ~26） */
+.files-body {
+  height: calc(100vh - var(--chrome-top, 0px) - var(--tb-h, 56px) - var(--tabs-h, 28px) - var(--pad-top, 10px) - 66px);
+  min-height: 420px;
+}
 /* 顶部 Tab 条：紧凑档。实测整条 48 → 28px（1920 宽下 navBottom 106 → 84），八个 Tab 单行排开
    （缩到 1024 宽仍单行，最右只到 x=430）；sticky 偏移不变，监控页滚动锚点/自动浏览不用改 */
 .tabs {
   position: sticky;
-  top: calc(var(--chrome-top, 0px) + 56px);
+  top: calc(var(--chrome-top, 0px) + var(--tb-h, 56px));
   z-index: 19;
   display: flex;
   gap: 2px;

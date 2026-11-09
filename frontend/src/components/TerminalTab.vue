@@ -490,16 +490,26 @@ watch(() => props.hostId, () => {
 </script>
 
 <style scoped>
-.term-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-.term-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 10px; border-radius: 20px; border: 1px solid var(--lc-border, #333); white-space: nowrap; }
+/* 工具栏一带原本是终端最浪费的一条：实测工具栏 31px + .tab-pane 默认 gap 22px + margin-bottom 10px
+   = 63px 才轮到工作区（用户原话「这里太高了，这里都没东西」）。压成 25 + 8 + 0，工作区白赚两行。
+   宽度方向保持左（状态/标签）右（动作）两端对齐：窄屏下按钮不会被标签挤掉。 */
+.tab-pane.term-scope {
+  gap: 8px;
+  /* 整块高度 = 视口 − 页面 chrome（顶栏 / Tab 条 / content 上内边距，见 HostDetailView 的 --tb-h 等变量）。
+     工作区自己 flex:1，工具栏以后变高变矮都不用再改 calc 里的魔术数。 */
+  height: calc(100vh - var(--chrome-top, 0px) - var(--tb-h, 56px) - var(--tabs-h, 28px) - var(--pad-top, 10px));
+  min-height: 480px;
+}
+.term-toolbar { display: flex; align-items: center; gap: 6px; margin-bottom: 0; }
+.term-status { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 1px 8px; border-radius: 20px; border: 1px solid var(--lc-border, #333); white-space: nowrap; }
 .st-dot { width: 8px; height: 8px; border-radius: 50%; background: #888; }
 .st-connected { color: #22c55e; } .st-connected .st-dot { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
 .st-connecting { color: #eab308; } .st-connecting .st-dot { background: #eab308; animation: term-pulse 1s infinite; }
 .st-closed, .st-error { color: #ef4444; } .st-closed .st-dot, .st-error .st-dot { background: #ef4444; }
 @keyframes term-pulse { 50% { opacity: 0.3; } }
 .term-host-label { color: var(--text-dim, #888); font-size: 12px; white-space: nowrap; }
-.term-tabs { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; overflow-x: auto; padding: 2px; scrollbar-width: thin; }
-.term-tab { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; border-radius: 6px; border: 1px solid var(--lc-border, #333); font-size: 12px; cursor: pointer; color: var(--lc-text-muted, #999); user-select: none; flex-shrink: 0; }
+.term-tabs { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; overflow-x: auto; padding: 0; scrollbar-width: thin; }
+.term-tab { display: inline-flex; align-items: center; gap: 5px; padding: 2px 6px 2px 8px; border-radius: 6px; border: 1px solid var(--lc-border, #333); font-size: 12px; cursor: pointer; color: var(--lc-text-muted, #999); user-select: none; flex-shrink: 0; }
 .term-tab:hover { color: var(--text, #ddd); }
 .term-tab.on { background: color-mix(in srgb, var(--lc-primary, #409eff) 12%, transparent); border-color: var(--lc-primary, #409eff); color: var(--text, #eee); }
 .tt-title { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -507,14 +517,13 @@ watch(() => props.hostId, () => {
 .tt-close { font-size: 12px; color: #888; }
 .tt-close:hover { color: #ef4444; }
 .toolbar-spacer { flex: 1; }
-/* 160 ≈ 顶栏 56 + Tab 条 28 + content 上内边距 10 + 工具栏/标签条约 66（实测工作区 top=157）；
-   Tab 条高度变了要同步 HostDetailView 的 .files-body */
-.term-body { display: flex; gap: 12px; align-items: stretch; height: calc(100vh - 160px); min-height: 420px; }
+/* 工作区高度由上面的 .term-scope 减掉工具栏得出，不再写 calc(100vh − 魔术数) */
+.term-body { display: flex; gap: 12px; align-items: stretch; flex: 1 1 auto; min-height: 0; }
 /* 全屏（页面级铺满）：整块浮到视口最上层，顶栏 / Tab 条 / 页面留白全被盖住。
    z-index 1000 是刻意选的：高于页面里最高的顶栏（20），低于 Element Plus 弹层（实测 popper 2028），
    所以下拉、消息、确认框照样能盖在终端上面。 */
 .term-scope.page-fill {
-  position: fixed; inset: 0; z-index: 1000;
+  position: fixed; inset: 0; z-index: 1000; height: auto;   /* 铺满时高度由 inset 决定，覆盖上面的 chrome 推算 */
   display: flex; flex-direction: column; gap: 10px;
   padding: 10px 12px 12px; background: var(--bg, #10121a);
 }
