@@ -4,6 +4,8 @@ from backend.ctl.routers.models import (
     _fit,
     _pair_mmproj,
     _service_model_map,
+    auxiliary_hit,
+    set_model_arg,
 )
 
 
@@ -87,3 +89,35 @@ def test_service_model_map():
     assert in_use["/m/a.gguf"] == ["s1.service"]
     assert in_use["/m/b.gguf"] == ["s2.service"]
     assert mm_in_use["/m/a-mm.gguf"] == ["s1.service"]
+
+
+def test_auxiliary_hit_flags_non_model_gguf():
+    # 清单里这些 .gguf 与主模型混在一起（同目录同扩展名），切换前必须认出来：
+    # 把 mmproj/vocab 写进 ExecStart 的 -m，服务会直接起不来
+    assert auxiliary_hit("/share/AI/mmproj-Swift-F16.gguf") == "mmproj"
+    assert auxiliary_hit("/root/.cache/vision/text_vocab.gguf") == "vocab"
+    assert auxiliary_hit("/m/llava-projector.gguf") == "projector"
+    assert auxiliary_hit("/m/model-q8_0.imatrix.gguf") == "imatrix"
+
+
+def test_auxiliary_hit_allows_real_models():
+    assert auxiliary_hit("/share/AI/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp-vision.gguf") == ""
+    assert auxiliary_hit("/m/deepseek-coder-Q4_K_M.gguf") == ""
+    assert auxiliary_hit("") == ""
+
+
+def test_set_model_arg_rewrites_existing_flag():
+    args = [{"flag": "-m", "value": "/old/a.gguf"}, {"flag": "--port", "value": "8080"}]
+    assert set_model_arg(args, "/new/b.gguf") is True
+    assert args[0]["value"] == "/new/b.gguf"
+    assert len(args) == 2                      # 不追加新参数
+
+
+def test_set_model_arg_refuses_when_flag_absent():
+    # NInfer/sglang：模型是位置参数。旧代码会追加 "-m 路径"，把服务改死
+    args = [{"flag": None, "positional": True, "value": "/models/Swift.ninfer"},
+            {"flag": "--model-id", "value": "Swift-1.5"},
+            {"flag": "--port", "value": "8080"}]
+    assert set_model_arg(args, "/models/other.gguf") is False
+    assert len(args) == 3                      # 关键：一个参数都没加
+    assert args[0]["value"] == "/models/Swift.ninfer"

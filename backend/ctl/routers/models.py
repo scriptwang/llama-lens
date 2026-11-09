@@ -99,6 +99,35 @@ def _scan_gguf(client, roots: list) -> list:
     return models
 
 
+# 附属件文件名特征：这些不是可加载主模型（把它们塞进 -m 会让服务起不来）
+_AUX_RE = re.compile(r"(mmproj|projector|vocab|tokenizer|chat_template|imatrix)", re.I)
+
+
+def auxiliary_hit(path: str) -> str:
+    """文件名像附属文件（视觉投影 / 词表 / 分词器 / imatrix 量表）时返回命中的特征词，否则空串。
+
+    清单里这些 .gguf 和主模型混在一起（同目录、同扩展名），只看大小认不出来；
+    一键切换如果把 mmproj 当主模型写进 ExecStart，服务会直接起不来。
+    """
+    name = (path or "").rsplit("/", 1)[-1]
+    m = _AUX_RE.search(name)
+    return m.group(1) if m else ""
+
+
+def set_model_arg(args: list, model: str) -> bool:
+    """把已存在的 -m/--model 参数改成新模型；返回是否改到。
+
+    改不到（命令行里没有这个 flag）时**不追加**：对 NInfer/sglang 这类引擎，
+    追加一个 `-m` 是无效参数，会把服务改死。调用方据此拒绝切换。
+    """
+    hit = False
+    for a in args:
+        if a.get("flag") in ("-m", "--model"):
+            a["value"] = model
+            hit = True
+    return hit
+
+
 def _pair_mmproj(models: list) -> None:
     """同目录内配对 mmproj：优先文件名包含模型主名（去量化后缀/扩展名）的，否则取目录内第一个 mmproj 文件。
     mmproj 文件自身不再配对（避免 mmproj 配 mmproj）。"""
@@ -252,6 +281,7 @@ def list_models(host_id: int, request: Request, min_mb: int = 0, user: str = Dep
     in_use, mm_in_use = _service_model_map(services)
     for m in models:
         m["used_by"] = in_use.get(m["path"], [])
+        m["auxiliary"] = auxiliary_hit(m["name"])  # 非空 = 附属件（不能当主模型切换）
         if "mmproj" in m["name"].lower():
             m["mmproj_used_by"] = mm_in_use.get(m["path"], [])
         else:
@@ -278,6 +308,11 @@ def switch_model(name: str, host_id: int, req: SwitchModelReq, request: Request,
             raise ApiError(FILE_NOT_FOUND, f"服务文件不存在：{name}")
         if not sftp_exists(client, model):
             raise ApiError(FILE_NOT_FOUND, f"模型文件不存在：{model}")
+        aux = auxiliary_hit(model)
+        if aux:
+            raise ApiError(VALIDATION_FAILED,
+                           "%s 看着是附属文件（命中 %s），不是可加载主模型；"
+                           "视觉投影请填在 mmproj 位置" % (model.rsplit("/", 1)[-1], aux))
         if mmproj and not sftp_exists(client, mmproj):
             raise ApiError(FILE_NOT_FOUND, f"mmproj 文件不存在：{mmproj}")
 
@@ -292,13 +327,14 @@ def switch_model(name: str, host_id: int, req: SwitchModelReq, request: Request,
             raise ApiError(PARSE_FAILED, str(e))
 
         args = parsed["args"]
-        has_model = False
-        for a in args:
-            if a.get("flag") in ("-m", "--model"):
-                a["value"] = model
-                has_model = True
-        if not has_model:
-            args.append({"flag": "-m", "canonical": "model", "value": model, "known": True})
+        if not set_model_arg(args, model):
+            # NInfer / sglang 的模型是位置参数或别的写法（没有 -m/--model）。
+            # 旧代码在这种情况下会往命令行尾巴上追加一个 "-m 路径"——对非 llama.cpp 二进制
+            # 那是无效参数，紧接着 daemon-reload + restart，等于把正在服务的 GPU 主机改坏。
+            raise ApiError(VALIDATION_FAILED,
+                           "该服务的命令行里没有 -m/--model（%s 这类引擎用位置参数或其它写法），"
+                           "自动切换只支持 llama.cpp 风格命令行，已拒绝以免改坏服务；"
+                           "请在【服务】里手工编辑 ExecStart" % parsed["executable"].rsplit("/", 1)[-1])
         if mmproj:
             has_mm = False
             for a in args:

@@ -44,14 +44,17 @@
       <el-button size="small" plain @click="resetFilters">重置</el-button>
     </div>
 
-    <el-empty v-if="!loading && !models.length" description="浏览路径下未扫描到 .gguf 模型文件（可在【主机管理】调整浏览路径）" :image-size="60" />
+    <el-empty v-if="!loading && !models.length" :description="emptyText" :image-size="60" />
     <el-empty v-else-if="!filteredModels.length" description="没有符合搜索条件的模型" :image-size="60">
       <el-button type="primary" plain size="small" @click="resetFilters">清空搜索</el-button>
     </el-empty>
     <el-table v-else :data="filteredModels" v-loading="loading" size="small" stripe>
       <el-table-column label="模型" min-width="260" sortable :sort-method="(a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { sensitivity: 'base' })">
         <template #default="{ row }">
-          <div class="mt-name">{{ row.name }}</div>
+          <div class="mt-name">{{ row.name }}
+            <el-tag v-if="row.auxiliary" size="small" type="info" effect="plain" class="mt-aux"
+                    :title="`附属文件（命中 ${row.auxiliary}）：可作为 --mmproj 等参数，不能作为主模型`">附属</el-tag>
+          </div>
           <div class="mt-path">{{ row.path }}</div>
         </template>
       </el-table-column>
@@ -90,7 +93,11 @@
       </el-table-column>
       <el-table-column label="操作" width="110" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" type="primary" plain @click="openSwitch(row)">
+          <!-- 附属件（mmproj/vocab/…）不能当主模型：后端也会拒，这里提前把按钮关掉并说明 -->
+          <el-tooltip v-if="row.auxiliary" :content="`附属文件（命中 ${row.auxiliary}），只能作为 --mmproj 等参数使用，不能当主模型切换`" placement="top">
+            <el-button size="small" plain disabled>切换</el-button>
+          </el-tooltip>
+          <el-button v-else size="small" type="primary" plain @click="openSwitch(row)">
             <el-icon style="margin-right:4px"><SwitchButton /></el-icon>切换
           </el-button>
         </template>
@@ -114,12 +121,14 @@
         <el-form-item label="mmproj">
           <el-input v-model="switchForm.mmproj" placeholder="留空则移除 --mmproj 参数" clearable />
         </el-form-item>
-        <el-alert type="warning" :closable="false" show-icon
+        <el-alert v-if="switchUnsupported" type="error" :closable="false" show-icon
+          title="该服务的命令行里没有 -m/--model（NInfer / sglang 用位置参数或其它写法），自动切换只支持 llama.cpp 风格，已禁用。" />
+        <el-alert v-else type="warning" :closable="false" show-icon
           title="切换将备份原配置、修改 ExecStart 的 -m/--mmproj 并重启服务，期间推理中断。" />
       </el-form>
       <template #footer>
         <el-button size="small" @click="switchVisible = false">取消</el-button>
-        <el-button size="small" type="primary" :loading="switchLoading" @click="doSwitch">确认切换</el-button>
+        <el-button size="small" type="primary" :disabled="switchUnsupported" :loading="switchLoading" @click="doSwitch">确认切换</el-button>
       </template>
     </el-dialog>
   </div>
@@ -137,10 +146,25 @@ const props = defineProps({
   hostId: { type: String, required: true },
   active: { type: Boolean, default: false },
   hostLabel: { type: String, default: '' },
+  // 引擎块语义（快照 capabilities 派生）：非 .gguf 清单型引擎（Strata/Basalt/SGLang/vLLM）
+  // 的模型由服务自身的 pack/config 启动参数决定，浏览路径扫不到也换不了。
+  engineDisplay: { type: String, default: '' },
+  inventory: { type: Boolean, default: true },
+  currentModel: { type: String, default: '' },
 })
 
 const ctlDbId = ref(0)
 const models = ref([])
+
+// 空态文案按引擎能力区分：清单型引擎（llama.cpp / NInfer）扫不到 .gguf 是「浏览路径不对」，
+// 值得提示去改路径；pack/config 型引擎（Strata / Basalt / SGLang / vLLM）本来就扫不到、
+// 也不在本页切换，提示改路径等于把人往死胡同里指。
+const emptyText = computed(() => {
+  if (props.inventory) return '浏览路径下未扫描到 .gguf 模型文件（可在【主机管理】调整浏览路径）'
+  const engName = props.engineDisplay || '该引擎'
+  const cur = props.currentModel ? `；当前加载：${props.currentModel}` : ''
+  return `${engName} 的模型由服务自身的 pack / config 启动参数决定，浏览路径扫描只列 .gguf 文件，本页不提供切换${cur}`
+})
 // 搜索：draft=输入框草稿，applied=点“搜索”后生效（回车同效）
 const emptyFilter = () => ({ name: '', path: '', minGb: 0, maxGb: 0, days: 0 })
 const draft = ref(emptyFilter())
@@ -210,6 +234,9 @@ const currentModel = computed(() => {
   const s = services.value.find((x) => x.name === switchForm.value.service)
   return s ? currentModelOf(s) : ''
 })
+// 命令行里没有 -m/--model 的服务（NInfer 位置参数、sglang 其它写法）：
+// 后端会拒绝切换（否则会往命令行尾巴上追加无效参数，把正在服务的主机改死）
+const switchUnsupported = computed(() => !!switchForm.value.service && !currentModel.value)
 
 async function loadModels() {
   if (!ctlDbId.value) return
