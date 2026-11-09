@@ -368,7 +368,7 @@ function switchTab(t) {
 
 // ---------------- 自动浏览条 sticky 定位（顶栏 56px + tabs 实测高度） ----------------
 const tabsRef = ref(null)
-const tabsH = ref(48)
+const tabsH = ref(28)  // 实测值兜底，挂载后由 offsetHeight 覆盖
 function measureTabs() {
   if (tabsRef.value) tabsH.value = tabsRef.value.offsetHeight
 }
@@ -902,32 +902,36 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .content {
-  padding: 18px 24px 40px;
+  padding: 10px 24px 40px;
   display: flex;
   flex-direction: column;
   gap: 22px;
 }
-/* 文件 Tab：与终端 Tab 同一档高度，内部自己滚 */
-.files-body { height: calc(100vh - 190px); min-height: 420px; }
+/* 文件 Tab：与终端 Tab 同一档高度，内部自己滚。160 = 顶栏 56 + Tab 条 28 + content 上内边距 10
+   + 工具栏/标签条约 66（Tab 条压紧凑后由 190 降到 160；改 Tab 条高度要同步 TerminalTab 的 .term-body） */
+.files-body { height: calc(100vh - 160px); min-height: 420px; }
+/* 顶部 Tab 条：紧凑档。实测整条 48 → 28px（1920 宽下 navBottom 106 → 84），八个 Tab 单行排开
+   （缩到 1024 宽仍单行，最右只到 x=430）；sticky 偏移不变，监控页滚动锚点/自动浏览不用改 */
 .tabs {
   position: sticky;
   top: calc(var(--chrome-top, 0px) + 56px);
   z-index: 19;
   display: flex;
-  gap: 6px;
-  padding: 14px 24px 0;
+  gap: 2px;
+  padding: 4px 16px 0;
   background: color-mix(in srgb, var(--bg) 85%, transparent);
   backdrop-filter: blur(12px);
 }
 .tabs button {
-  padding: 8px 20px;
-  font-size: 13px;
-  font-weight: 600;
+  padding: 3px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
   color: var(--text-dim);
   background: transparent;
   border: 1px solid transparent;
   border-bottom: none;
-  border-radius: 8px 8px 0 0;
+  border-radius: 6px 6px 0 0;
   cursor: pointer;
   transition: color .15s, background .15s;
 }
