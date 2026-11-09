@@ -77,93 +77,158 @@
           <label>WOL 广播地址<input type="text" class="mono" v-model="cfg.broadcast" /></label>
         </div>
         <div class="cfg-foot">
-          <label class="pf-check">
-            <input type="checkbox" v-model="cfg.actions_allowed" />
-            <span><b>允许自动动作</b><em class="dim">未勾选：suspend/poweroff 自动降级为 log（只记审计），手动按钮同样不可用</em></span>
+          <label class="sw-row auth-sw">
+            <el-switch v-model="cfg.actions_allowed" size="large" />
+            <span class="s-txt">
+              <b>允许自动动作</b>
+              <em class="dim">{{ cfg.actions_allowed
+                ? '开着：窗口内达标会真的挂起 / 关机，下方手动按钮也可用'
+                : '关着：suspend / poweroff 自动降级为 log（只记审计），下方手动按钮同样不可用' }}</em>
+            </span>
+            <span class="sw-state" :class="{ ok: !!cfg.actions_allowed }">{{ cfg.actions_allowed ? '已放行' : '未放行' }}</span>
           </label>
           <div class="cfg-foot-btns">
-            <button class="btn" :disabled="cfgSaving" @click="saveCfg">{{ cfgSaving ? '保存中…' : '保存主机配置' }}</button>
+            <span class="dirty-dot" v-if="cfgDirty">● 有改动未保存</span>
+            <button class="btn" :disabled="!cfgDirty" @click="discardCfg">放弃修改</button>
+            <button class="btn" :class="{ primary: cfgDirty }" :disabled="cfgSaving || !cfgDirty" @click="saveCfg">
+              {{ cfgSaving ? '保存中…' : (cfgDirty ? '保存主机配置' : '已保存') }}
+            </button>
           </div>
         </div>
       </details>
     </section>
 
-    <!-- ============ 空闲策略：时间表 + 是否生效 + 表单 ============ -->
-    <section class="glass card">
+    <!-- ============ 空闲策略：先回答"现在到底会不会动手"，再谈参数 ============ -->
+    <section class="glass card policy" :class="'st-' + verdict.key">
       <div class="card-head">
         <h2>空闲策略</h2>
         <div class="hhead">
-          <span class="badge" :class="policyStatus.cls">{{ policyStatus.text }}</span>
-          <button class="btn" :disabled="policySaving" @click="savePolicy">{{ policySaving ? '保存中…' : '保存策略' }}</button>
+          <span class="dirty-dot" v-if="policyDirty">● 有改动未保存</span>
+          <span class="dim mono saved-at" v-if="savedAt">本机最后保存 {{ savedAt }}</span>
+          <button class="btn" :disabled="!policyDirty" @click="discardPolicy">放弃修改</button>
+          <button class="btn" :class="{ primary: policyDirty }" :disabled="policySaving || !policyDirty" @click="savePolicy">
+            {{ policySaving ? '保存中…' : (policyDirty ? '保存策略' : '已保存') }}
+          </button>
         </div>
       </div>
 
-      <!-- 一句话回答"现在到底生效没"：服务器时间 + 窗口/动作 + 本主机待遇 -->
-      <p class="sum">
-        <span class="mono">{{ nowLocal }}</span>
-        <span>{{ policyStatus.why }}</span>
-        <span class="dim" v-if="policy.enabled && inWin && nextFire">预计 <b class="mono">{{ nextFire }}</b></span>
-      </p>
+      <!-- 判决条：一句话 + 原因 + 下一个时间点；颜色就是"会不会真动手" -->
+      <div class="verdict" :class="verdict.key">
+        <span class="v-led"></span>
+        <div class="v-main">
+          <b>{{ verdict.text }}</b>
+          <em>{{ verdict.why }}</em>
+        </div>
+        <div class="v-side" v-if="verdict.when">
+          <span class="v-k">{{ verdict.whenLabel }}</span>
+          <b class="mono">{{ verdict.when }}</b>
+        </div>
+      </div>
 
-      <!-- 24 小时生效时间轴：一眼看出哪几个小时会检测、会挂起 -->
-      <div class="tl-wrap">
+      <!-- 总开关：它决定整张卡有没有颜色，所以最大、离标题最近、绝不跟着变灰 -->
+      <label class="master" :class="{ on: !!policy.enabled }">
+        <el-switch v-model="policy.enabled" :active-value="1" :inactive-value="0" size="large" />
+        <span class="m-txt">
+          <b>启用自动动作</b>
+          <em class="dim">{{ policy.enabled
+            ? '开着：窗口内累计空闲达标，就执行下面「达标后做什么」里的动作'
+            : '关着：只观察和统计，不会挂起、不会关机 —— 下面所有设置都不生效' }}</em>
+        </span>
+        <span class="m-state">{{ policy.enabled ? '开关 · 开' : '开关 · 关' }}</span>
+      </label>
+
+      <!-- 24 小时时间表：停用了就全灰，只有"真会动手"才上色 -->
+      <div class="tl-wrap" :class="{ dimmed: !policy.enabled }">
         <div class="tl-title">
-          <span>24 小时检测窗口：蓝=会检测并按策略动作 · 灰=不检测（累计清零） · 黄=窗口内但策略未启用</span>
+          <span class="dim">24 小时检测窗口（鼠标悬停看每个小时）</span>
           <span class="dim mono">{{ winText() }}</span>
         </div>
-        <div class="tl" :class="{ paused: !policy.enabled }">
-          <div v-for="i in 24" :key="i" class="cell" :class="{ on: hourOn(i - 1) }" :title="hourTip(i - 1)"></div>
+        <div class="tl">
+          <div class="now-lab mono" :style="{ left: `calc(3px + (100% - 6px) * ${nowFrac / 100})` }">现在 {{ nowHM }}</div>
+          <div v-for="i in 24" :key="i" class="cell" :class="cellClass(i - 1)" :title="hourTip(i - 1)"></div>
           <div class="now" :style="{ left: `calc(3px + (100% - 6px) * ${nowFrac / 100})` }" :title="'现在 ' + nowHM"></div>
         </div>
         <div class="tl-x">
           <span v-for="t in ['00', '03', '06', '09', '12', '15', '18', '21', '24']" :key="t">{{ t }}</span>
         </div>
         <div class="tl-legend">
-          <span class="dim">黄线 = 现在 {{ nowHM }}</span>
-          <span class="dim" v-if="policy.enabled && inWin && !h.idle_since && policy.action !== 'log'">本机当前不空闲，空闲计时未启动</span>
+          <span class="lg" v-for="l in legend" :key="l.k"><i :class="'lg-' + l.k"></i>{{ l.t }}</span>
+        </div>
+        <!-- 现在离触发还有多远：只有策略启用才有意义 -->
+        <div class="idle-bar" :class="{ none: !h.idle_since }" v-if="policy.enabled">
+          <span class="dim">本机空闲累计</span>
+          <div class="ib-track"><div class="ib-fill" :class="{ hit: idlePct >= 100 }" :style="{ width: idlePct + '%' }"></div></div>
+          <span class="mono" :class="{ 'warn-text': idlePct >= 100 }">{{ idleText }}</span>
         </div>
       </div>
 
-      <!-- 预设：常见需求一键到位（含"全天"）-->
-      <div class="presets">
-        <span class="dim">窗口预设</span>
-        <button v-for="p in WIN_PRESETS" :key="p.label" :class="{ on: isPreset(p) }" @click="applyWinPreset(p)">{{ p.label }}</button>
-        <span class="dim sep">空闲时长</span>
-        <button v-for="m in IDLE_PRESETS" :key="m" :class="{ on: policy.idle_minutes === m }" @click="policy.idle_minutes = m">{{ m }} 分</button>
+      <!-- 三个问题分组：什么时候查 / 多久算空闲 / 查到后干什么 -->
+      <div class="pform" :class="{ dimmed: !policy.enabled }">
+        <div class="pgroup">
+          <div class="pg-head"><b>1 · 什么时候检测</b><em class="dim">窗口之外空闲累计清零，进窗口重新计时</em></div>
+          <div class="pg-body">
+            <label class="sw-row">
+              <el-switch v-model="allDay" size="large" />
+              <span class="s-txt"><b>全天检测</b><em class="dim">不设窗口（00:00 → 24:00）</em></span>
+            </label>
+            <label :class="{ off: allDay }">窗口起
+              <el-time-select v-model="policy.window_start" :disabled="allDay" start="00:00" step="00:15"
+                              end="23:45" placeholder="00:00" arrow-control style="width: 100%" />
+            </label>
+            <label :class="{ off: allDay }">窗口止
+              <el-time-select v-model="policy.window_end" :disabled="allDay" start="00:15" step="00:15"
+                              end="23:45" placeholder="09:00" arrow-control style="width: 100%" />
+            </label>
+            <div class="presets">
+              <span class="dim">窗口预设</span>
+              <button v-for="p in WIN_PRESETS" :key="p.label" :class="{ on: isPreset(p) }" @click="applyWinPreset(p)">{{ p.label }}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pgroup">
+          <div class="pg-head"><b>2 · 多久算空闲</b><em class="dim">窗口内连续空闲；有负载或退出窗口就清零</em></div>
+          <div class="pg-body">
+            <label>连续空闲（分钟）
+              <input type="number" min="1" max="1440" v-model.number="policy.idle_minutes" />
+            </label>
+            <div class="presets">
+              <span class="dim">时长预设</span>
+              <button v-for="m in IDLE_PRESETS" :key="m" :class="{ on: policy.idle_minutes === m }" @click="policy.idle_minutes = m">{{ m }} 分</button>
+            </div>
+            <label class="sw-row">
+              <el-switch v-model="policy.check_sessions" :active-value="1" :inactive-value="0" size="large" />
+              <span class="s-txt"><b>有真人会话就不算空闲</b><em class="dim">检测到登录 / SSH 会话时不判空闲</em></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="pgroup">
+          <div class="pg-head"><b>3 · 达标后做什么</b><em class="dim">真动手还要主机级【允许自动动作】放行</em></div>
+          <div class="pg-body">
+            <label>空闲动作
+              <el-select v-model="policy.action" style="width: 100%">
+                <el-option label="仅记录 log（不动手）" value="log" />
+                <el-option label="挂起 suspend" value="suspend" />
+                <el-option label="关机 poweroff" value="poweroff" />
+              </el-select>
+            </label>
+            <div class="auth-line" :class="cfg.actions_allowed ? 'ok' : 'no'">
+              <b>{{ cfg.actions_allowed ? '✓ 本机允许自动动作' : '✕ 本机未允许自动动作' }}</b>
+              <em>{{ cfg.actions_allowed
+                ? '达标会真的 ' + actionText(policy.action) + '（恢复用 WOL / 电源键）'
+                : '达标只写审计（自动降级 log）。要真动手，去上方【主机级配置】勾选「允许自动动作」' }}</em>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div class="pform">
-        <div class="pf-grid">
-          <label class="pf-check-inline">
-            <input type="checkbox" v-model="policy.enabled" />
-            <span><b>启用自动动作</b><em class="dim">停用＝只观察统计，不动手</em></span>
-          </label>
-          <label>检测窗口起
-            <el-time-select v-model="policy.window_start" :disabled="allDay" start="00:00" step="00:15"
-                            end="23:45" placeholder="00:00" arrow-control style="width: 100%" />
-          </label>
-          <label>检测窗口止
-            <el-time-select v-model="policy.window_end" :disabled="allDay" start="00:15" step="00:15"
-                            end="23:45" placeholder="09:00" arrow-control style="width: 100%" />
-          </label>
-          <label class="pf-check-inline">
-            <input type="checkbox" v-model="allDay" />
-            <span><b>全天检测</b><em class="dim">00:00 → 24:00</em></span>
-          </label>
-          <label>连续空闲（分钟）
-            <input type="number" min="1" max="1440" v-model.number="policy.idle_minutes" />
-          </label>
-          <label>空闲动作
-            <el-select v-model="policy.action" style="width: 100%">
-              <el-option label="仅记录 log（不动手）" value="log" />
-              <el-option label="挂起 suspend" value="suspend" />
-              <el-option label="关机 poweroff" value="poweroff" />
-            </el-select>
-          </label>
-        </div>
-        <p class="pf-note warn-text" v-if="windowInvalid">{{ windowInvalid }}</p>
-        <p class="pf-note dim" v-if="sch && sch.last_error">调度器异常：{{ sch.last_error }}</p>
-      </div>
+      <p class="pf-note warn-text" v-if="windowInvalid">{{ windowInvalid }}</p>
+      <p class="pf-note warn-text" v-if="policyDirty">
+        上面是预览：改动还没保存，服务器仍按上次保存的策略执行（按服务器口径，现在{{ inWin ? '在' : '不在' }}检测窗口）。
+        15 秒一次的自动刷新不会覆盖你没保存的改动，但刷新页面会丢 —— 改完请点【保存策略】。
+      </p>
+      <p class="pf-note dim" v-if="sch && sch.last_error">调度器异常：{{ sch.last_error }}</p>
 
       <!-- 手动操作：与时间表无关，立刻执行；仍受主机级【允许自动动作】约束 -->
       <div class="manual">
@@ -186,13 +251,9 @@
       </div>
 
       <details class="cfg adv">
-        <summary>判定口径与高级项（活跃会话 / 夜间报告时刻）</summary>
+        <summary>判定口径与高级项（夜间报告时刻 / 完整判定条件）</summary>
         <div class="pf-grid adv-grid">
-          <label class="pf-check-inline">
-            <input type="checkbox" v-model="policy.check_sessions" />
-            <span><b>检查活跃会话</b><em class="dim">有真人登录/SSH 会话时不判空闲</em></span>
-          </label>
-          <label>报告时刻
+          <label>夜间报告时刻
             <el-time-select v-model="policy.report_at" start="00:00" step="00:05" end="23:55"
                             placeholder="09:05" arrow-control style="width: 100%" />
           </label>
@@ -307,6 +368,28 @@ const policy = reactive({
   idle_minutes: 180, action: 'log', check_sessions: 1, report_at: '09:05'
 })
 const inWin = ref(false)
+// 表单是否偏离「服务端已保存值」：驱动【保存策略】的可用/高亮，也挡住 15 秒轮询把没保存的编辑抹掉
+// （旧版 loadAll 每 15 秒无条件 Object.assign(policy, p)，改一半就被还原 —— 「到底生效没有」看不清的元凶之一）。
+const savedSnap = ref('')
+const savedAt = ref('')
+function normPolicy(p) {
+  return JSON.stringify({
+    enabled: p.enabled ? 1 : 0, window_start: p.window_start || '', window_end: p.window_end || '',
+    idle_minutes: Number(p.idle_minutes) || 0, action: p.action || 'log',
+    check_sessions: p.check_sessions ? 1 : 0, report_at: p.report_at || ''
+  })
+}
+const policyDirty = computed(() => savedSnap.value !== '' && normPolicy(policy) !== savedSnap.value)
+function applyPolicy(p) {
+  const n = { ...p, enabled: p.enabled ? 1 : 0, check_sessions: p.check_sessions ? 1 : 0 }
+  if (policyDirty.value) return          // 正在编辑：服务端值不覆盖未保存改动
+  Object.assign(policy, n)
+  savedSnap.value = normPolicy(n)
+}
+function discardPolicy() {
+  if (!savedSnap.value) return
+  Object.assign(policy, JSON.parse(savedSnap.value))
+}
 const nowHM = ref('')
 const nowLocal = ref('—')
 const nowFrac = ref(0)          // 当前时刻在 24 小时轴上的位置
@@ -388,6 +471,16 @@ function hourOn(hour) {
   return m >= s || m < e
 }
 
+// 当前时刻是否落在窗口内：按「表单里的窗口」实时算。
+// 服务端的 in_window 只反映已保存的策略 —— 刚把窗口改成全天，结论还写「不在窗口」，就是以前直接读它造成的。
+const inWinNow = computed(() => {
+  void nowFrac.value                      // 跟 15 秒轮询的时钟走，保证跨点会翻转
+  const s = hmMin(policy.window_start), e = winEndMin()
+  if (s == null || e == null || s === e) return false
+  const d = new Date(), m = d.getHours() * 60 + d.getMinutes()
+  return s < e ? (m >= s && m < e) : (m >= s || m < e)
+})
+
 function hourTip(hour) {
   const lbl = `${String(hour).padStart(2, '0')}:00–${String((hour + 1) % 24).padStart(2, '0')}:00`
   if (!policy.enabled) return `${lbl}：窗口时段，但策略未启用 → 不会动作`
@@ -416,29 +509,83 @@ const suspendDisabledTip = computed(() => {
   return ''
 })
 
-const policyStatus = computed(() => {
-  if (!policy.enabled) {
-    return { cls: 'dim', text: '未启用', why: '策略未启用：只观察与统计，不会挂起/关机' }
-  }
-  if (!inWin.value) {
-    return { cls: 'dim', text: '现在不检测', why: `不在检测窗口（${winText()}）：空闲累计清零，进入窗口后重新计时` }
-  }
-  if (policy.action === 'log') {
-    return { cls: 'warn', text: '窗口内 · 只记录', why: '在窗口内，但空闲动作设为 log：达标只写审计，不动手' }
-  }
-  if (!cfg.actions_allowed) {
-    return { cls: 'warn', text: '窗口内 · 本机不会动', why: '在窗口内，但本机未勾选【允许自动动作】：达标只写审计（降级 log）' }
-  }
-  return { cls: 'ok', text: '窗口内 · 生效中', why: `在窗口内：本机连续空闲 ≥ ${policy.idle_minutes} 分钟 → ${actionText(policy.action)}` }
-})
+// 一张卡只给一个结论：会不会动手 / 为什么 / 下一次是什么时候。颜色分档：
+// armed=会真动手 · wait=已启用但当前不在窗口 · tooth=在窗口但不动手 · off=停用（全灰） · bad=参数非法（永不生效）
+
+function fmtDur(m) {
+  if (m == null) return ''
+  return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${m} 分`
+}
+function minsToWindow() {
+  const s = hmMin(policy.window_start), e = winEndMin()
+  if (s == null || e == null) return null
+  const d = new Date(), cur = d.getHours() * 60 + d.getMinutes()
+  if (s <= e) return cur < s ? s - cur : (1440 - cur + s)
+  return cur < e ? e - cur : s - cur     // 跨午夜窗口：窗口外只可能落在 [e, s)
+}
+function winEnter() {
+  const m = minsToWindow()
+  if (m == null || m <= 0) return ''
+  const t = new Date(Date.now() + m * 60000)
+  return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}（还 ${fmtDur(m)}）`
+}
 
 const nextFire = computed(() => {
-  if (!policy.enabled || !inWin.value || !cfg.actions_allowed || policy.action === 'log') return ''
+  if (!policy.enabled || !inWinNow.value || !cfg.actions_allowed || policy.action === 'log') return ''
   if (!h.idle_since) return ''
   const left = policy.idle_minutes * 60 - (h.idle_sec || 0)
   if (left <= 0) return '条件已满足（下一个 tick 执行）'
   const t = new Date(Date.now() + left * 1000)
   return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')} 左右`
+})
+const nextFireText = computed(() => (h.idle_since ? nextFire.value || '—' : '本机当前不空闲，计时未启动'))
+
+const verdict = computed(() => {
+  if (windowInvalid.value) {
+    return { key: 'bad', text: '参数非法 · 永远不会生效', why: windowInvalid.value, whenLabel: '', when: '' }
+  }
+  if (!policy.enabled) {
+    return { key: 'off', text: '已停用 · 什么都不会做', why: '【启用自动动作】关着：只统计空闲，不挂起、不关机', whenLabel: '窗口', when: winText() }
+  }
+  if (!inWinNow.value) {
+    return { key: 'wait', text: '已启用 · 但现在不在窗口', why: `窗口 ${winText()} 之外：空闲累计清零，进窗口后重新计时`, whenLabel: '下次进窗口', when: winEnter() }
+  }
+  if (policy.action === 'log') {
+    return { key: 'tooth', text: '在窗口 · 但只记录，不动手', why: `空闲动作设为「仅记录 log」：连续空闲满 ${policy.idle_minutes} 分只写审计日志`, whenLabel: '动作', when: '仅记录，不动手' }
+  }
+  if (!cfg.actions_allowed) {
+    return { key: 'tooth', text: '在窗口 · 但本机不放行自动动作', why: `本机未勾选【允许自动动作】：连续空闲满 ${policy.idle_minutes} 分只写审计（自动降级 log）`, whenLabel: '放行', when: '去上方【主机级配置】勾选' }
+  }
+  return { key: 'armed', text: '生效中 · 现在会检测并按策略动手', why: `窗口内连续空闲 ≥ ${policy.idle_minutes} 分钟 → ${actionText(policy.action)}`, whenLabel: '预计执行', when: nextFireText.value }
+})
+
+// 时间表格子颜色 = 这一小时会不会真动手；停用就一律灰，绝不给"看起来像开着"的颜色
+function cellClass(hour) {
+  if (!hourOn(hour)) return ''
+  if (!policy.enabled || windowInvalid.value) return 'off'
+  if (policy.action === 'log' || !cfg.actions_allowed) return 'tooth'
+  return inWinNow.value ? 'on' : 'wait'
+}
+
+const legend = computed(() => {
+  const base = [{ k: 'no', t: '不检测（空闲累计清零）' }]
+  if (windowInvalid.value || !policy.enabled) return [{ k: 'off', t: '窗口时段（策略已停用 → 不会动手）' }, ...base]
+  if (policy.action === 'log' || !cfg.actions_allowed) return [{ k: 'tooth', t: '窗口内（只记录，不动手）' }, ...base]
+  const head = [{ k: 'on', t: '会检测并按策略动手' }]
+  if (!inWinNow.value) head.push({ k: 'wait', t: '窗口时段（当前时刻不在窗口内）' })
+  return [...head, ...base]
+})
+
+// 现在离触发还有多远：进度条比任何一句说明都直白
+const idlePct = computed(() => {
+  const need = Math.max(1, (Number(policy.idle_minutes) || 1) * 60)
+  return Math.max(0, Math.min(100, Math.round(((h.idle_sec || 0) / need) * 100)))
+})
+const idleText = computed(() => {
+  const need = Number(policy.idle_minutes) || 0
+  if (!h.idle_since) return '当前不空闲 · 未起算'
+  const m = Math.floor((h.idle_sec || 0) / 60)
+  return m >= need ? `已达标 ${m} 分 ≥ ${need} 分` : `${m} / ${need} 分 · 还差 ${need - m} 分`
 })
 
 function isPreset(p) {
@@ -513,7 +660,7 @@ async function loadAll() {
       api.powerOverview(), api.powerPolicy(), api.powerReports()
     ])
     bindOverview(o)
-    Object.assign(policy, p)
+    applyPolicy(p)
     reports.value = rp
   } catch (e) { console.error('[power] 加载失败', e) }
   loadActions()
@@ -539,15 +686,40 @@ async function loadHistory(w) {
 async function loadCfg() {
   try {
     const c = await api.powerHostConfig(props.hostId)
-    Object.assign(cfg, c)
+    applyCfg(c)
   } catch (e) { console.error('[power] 主机配置加载失败', props.hostId, e) }
 }
+
+// 主机级配置同样有「改了但没保存 = 什么都没改」的问题：给它同一套快照 / 脏标记 / 放弃修改
+const cfgSnap = ref('')
+function normCfg(c) {
+  return JSON.stringify({
+    base_w: Number(c.base_w) || 0, cpu_idle_w: Number(c.cpu_idle_w) || 0, cpu_max_w: Number(c.cpu_max_w) || 0,
+    gpu_power_w: Number(c.gpu_power_w) || 0, gpu_util_pct: Number(c.gpu_util_pct) || 0, cpu_pct: Number(c.cpu_pct) || 0,
+    mac: String(c.mac || '').trim(), broadcast: String(c.broadcast || '').trim(), actions_allowed: !!c.actions_allowed
+  })
+}
+const cfgDirty = computed(() => cfgSnap.value !== '' && normCfg(cfg) !== cfgSnap.value)
+function applyCfg(c) {
+  if (cfgDirty.value) return               // 正在编辑：服务端值不覆盖未保存改动
+  // actions_allowed 在库里是 0/1，EP 开关认的是 true/false：不转换就会「实际已放行、开关显示成关」
+  Object.assign(cfg, { ...c, actions_allowed: !!c.actions_allowed })
+  cfgSnap.value = normCfg(cfg)
+}
+function discardCfg() {
+  if (!cfgSnap.value) return
+  Object.assign(cfg, JSON.parse(cfgSnap.value))
+}
+
+// 换主机时清掉上一台的快照：未保存的编辑属于上一台，留着会把它的值串到新主机上
+watch(() => props.hostId, () => { savedSnap.value = ''; cfgSnap.value = '' })
 
 async function savePolicy() {
   if (windowInvalid.value) { alert(windowInvalid.value); return }
   policySaving.value = true
   try {
     await api.powerSavePolicy({ ...policy })
+    savedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     await loadAll()
   } catch (e) { alert('策略保存失败：' + e.message) } finally { policySaving.value = false }
 }
@@ -566,8 +738,8 @@ async function wake() {
   try {
     const r = await api.powerWake(props.hostId)
     alert(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标）`)
-    cfg.mac = r.mac
-    await loadAll()
+    // MAC 可能已被服务端探测纠正：回读而不是本地赋值（本地赋值会凭空出现「有改动未保存」）
+    await Promise.all([loadAll(), loadCfg()])
   } catch (e) { alert('WOL 失败：' + e.message) } finally { waking.value = false }
 }
 
@@ -686,31 +858,97 @@ onBeforeUnmount(stopPolling)
 .wbtns button:hover { color: var(--text); }
 .wbtns button.on { color: var(--cyan); border-color: var(--card-border); background: rgba(0, 229, 255, 0.08); }
 
-/* 一句话生效说明 */
-.sum {
-  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
-  margin: 0 0 12px; font-size: 13px; color: var(--text-dim);
+/* 判决条：整张卡的颜色由它决定（生效有色 / 停用全灰） */
+.verdict {
+  display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 11px 14px;
+  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
 }
-.sum .mono { color: var(--text); }
-.sum b { color: var(--amber); }
+.verdict .v-led { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--text-faint); }
+.verdict .v-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.verdict .v-main b { font-size: 15px; }
+.verdict .v-main em { font-style: normal; font-size: 12px; line-height: 1.6; color: var(--text-dim); }
+.verdict .v-side { margin-left: auto; flex: none; display: flex; flex-direction: column; gap: 2px; text-align: right; }
+.verdict .v-k { font-size: 11px; color: var(--text-faint); }
+.verdict .v-side b { font-size: 13px; color: var(--text); }
+.verdict.armed { border-color: rgba(0, 229, 255, 0.45); background: rgba(0, 229, 255, 0.08); }
+.verdict.armed .v-led { background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
+.verdict.armed .v-main b, .verdict.armed .v-side b { color: var(--cyan); }
+.verdict.wait { border-color: rgba(0, 229, 255, 0.22); background: rgba(0, 229, 255, 0.04); }
+.verdict.wait .v-led { background: rgba(0, 229, 255, 0.55); }
+.verdict.tooth { border-color: rgba(255, 197, 61, 0.4); background: rgba(255, 197, 61, 0.07); }
+.verdict.tooth .v-led { background: var(--amber); box-shadow: 0 0 8px rgba(255, 197, 61, 0.6); }
+.verdict.tooth .v-main b, .verdict.tooth .v-side b { color: var(--amber); }
+.verdict.off .v-main b, .verdict.off .v-main em, .verdict.off .v-side b { color: var(--text-faint); }
+.verdict.bad { border-color: rgba(255, 93, 93, 0.45); background: rgba(255, 93, 93, 0.07); }
+.verdict.bad .v-led { background: #ff5d5d; box-shadow: 0 0 8px rgba(255, 93, 93, 0.6); }
+.verdict.bad .v-main b { color: #ff8585; }
+.policy { border-left: 3px solid var(--card-border); }
+.policy.st-armed { border-left-color: var(--cyan); }
+.policy.st-wait { border-left-color: rgba(0, 229, 255, 0.45); }
+.policy.st-tooth { border-left-color: var(--amber); }
+.policy.st-bad { border-left-color: #ff5d5d; }
+.dirty-dot { color: var(--amber); font-size: 12px; }
+.saved-at { font-size: 11px; }
+.btn.primary { background: rgba(0, 229, 255, 0.16); color: var(--cyan); border-color: rgba(0, 229, 255, 0.45); }
+.btn.primary:hover:not(:disabled) { background: rgba(0, 229, 255, 0.26); }
+
+/* 停用 = 全灰：时间表与表单一起失去颜色，只有总开关保持有色（它是唯一能翻盘的控件） */
+.tl-wrap.dimmed, .pform.dimmed { filter: grayscale(1); opacity: 0.5; }
+
+/* 总开关：整张卡最大的一颗 */
+.master {
+  display: flex; align-items: center; gap: 14px; margin: 0 0 16px; padding: 12px 14px;
+  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg); cursor: pointer;
+}
+.master.on { border-color: rgba(0, 229, 255, 0.4); }
+.master .m-txt { display: flex; flex-direction: column; gap: 3px; }
+.master .m-txt b { font-size: 14px; color: var(--text); }
+.master .m-txt em { font-style: normal; font-size: 12px; line-height: 1.6; }
+.master .m-state {
+  margin-left: auto; flex: none; font-size: 11px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid var(--card-border); color: var(--text-faint);
+}
+.master.on .m-state { color: var(--cyan); border-color: rgba(0, 229, 255, 0.45); background: rgba(0, 229, 255, 0.1); }
+/* 用 scale 放大，不去改 EP 内部几何（版本稳、点击热区同步放大） */
+.master :deep(.el-switch) { transform: scale(1.35); transform-origin: left center; margin: 0 8px 0 2px; }
+.master :deep(.el-switch), .sw-row :deep(.el-switch) { --el-switch-on-color: var(--cyan); --el-switch-off-color: rgba(143, 163, 200, 0.28); }
+.sw-row :deep(.el-switch) { transform: scale(1.15); transform-origin: left center; }
 
 /* 24 小时生效时间轴 */
-.tl-wrap { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+.tl-wrap { display: flex; flex-direction: column; gap: 5px; margin-bottom: 16px; }
 .tl-title { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--text-dim); flex-wrap: wrap; }
 .tl {
-  display: flex; gap: 2px; height: 30px; padding: 3px; position: relative;
+  display: flex; gap: 2px; height: 30px; padding: 3px; position: relative; margin-top: 16px;
   background: var(--inset-bg); border: 1px solid var(--card-border); border-radius: 7px;
 }
 .tl .cell { flex: 1; border-radius: 3px; background: rgba(143, 163, 200, 0.10); }
-.tl .cell.on { background: rgba(0, 229, 255, 0.30); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.5); }
-.tl.paused .cell.on { background: rgba(255, 197, 61, 0.22); box-shadow: inset 0 0 0 1px rgba(255, 197, 61, 0.4); }
+.tl .cell.on { background: rgba(0, 229, 255, 0.34); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.65); }
+.tl .cell.wait { background: rgba(0, 229, 255, 0.10); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.30); }
+.tl .cell.tooth { background: rgba(255, 197, 61, 0.22); box-shadow: inset 0 0 0 1px rgba(255, 197, 61, 0.45); }
+.tl .cell.off { background: rgba(143, 163, 200, 0.10); box-shadow: inset 0 0 0 1px rgba(143, 163, 200, 0.25); }
 .tl .now {
   position: absolute; top: 1px; bottom: 1px; width: 2px;
   background: var(--amber); box-shadow: 0 0 7px var(--amber); pointer-events: none;
 }
+.tl .now-lab {
+  position: absolute; top: -15px; transform: translateX(-50%);
+  font-size: 10px; color: var(--amber); white-space: nowrap; pointer-events: none;
+}
 .tl-x { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-faint); }
 .tl-legend { display: flex; gap: 14px; flex-wrap: wrap; }
 .tl-legend b { color: var(--amber); }
+.lg { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim); }
+.lg i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.lg-on { background: rgba(0, 229, 255, 0.34); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.65); }
+.lg-wait { background: rgba(0, 229, 255, 0.10); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.30); }
+.lg-tooth { background: rgba(255, 197, 61, 0.22); box-shadow: inset 0 0 0 1px rgba(255, 197, 61, 0.45); }
+.lg-off { background: rgba(143, 163, 200, 0.10); box-shadow: inset 0 0 0 1px rgba(143, 163, 200, 0.25); }
+.lg-no { background: rgba(143, 163, 200, 0.10); }
+.idle-bar { display: flex; align-items: center; gap: 10px; margin-top: 4px; font-size: 11px; color: var(--text-dim); }
+.ib-track { flex: 1; max-width: 520px; height: 6px; border-radius: 999px; background: var(--inset-bg); border: 1px solid var(--card-border); overflow: hidden; }
+.idle-bar.none .ib-track { opacity: .45; }
+.ib-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, rgba(0, 229, 255, 0.45), var(--cyan)); transition: width .4s; }
+.ib-fill.hit { background: var(--amber); }
 
 /* 预设 */
 .presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -722,15 +960,35 @@ onBeforeUnmount(stopPolling)
 .presets button.on { color: var(--cyan); border-color: rgba(0, 229, 255, 0.5); background: rgba(0, 229, 255, 0.1); }
 .presets .sep { margin-left: 10px; }
 
-/* 策略表单 */
-.pform { display: flex; flex-direction: column; gap: 12px; }
-.pf-check { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: 13px; color: var(--text); }
-.pf-check input { margin-top: 2px; }
-.pf-check em { display: block; font-style: normal; font-size: 11px; margin-top: 2px; }
-.pf-check-inline em { display: block; font-style: normal; font-size: 11px; margin-top: 2px; }
+/* 策略表单：三个问题 = 三个分组，不再是一排 auto-fill 的字段汤 */
+.pform { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+.pgroup {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
+  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
+}
+.pg-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--card-border); }
+.pg-head b { font-size: 13px; color: var(--text); }
+.pg-head em { font-style: normal; font-size: 11px; }
+.pg-body { display: flex; flex-direction: column; gap: 10px; }
+.pg-body label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+.pg-body label.off { opacity: 0.45; }
+.pg-body label.sw-row, .cfg-foot label.sw-row { display: flex; flex-direction: row; align-items: center; gap: 12px; cursor: pointer; }
+.pg-body .s-txt, .cfg-foot .s-txt { display: flex; flex-direction: column; gap: 2px; max-width: 620px; }
+.pg-body .s-txt b, .cfg-foot .s-txt b { font-size: 13px; color: var(--text); }
+.pg-body .s-txt em, .cfg-foot .s-txt em { font-style: normal; font-size: 11px; line-height: 1.5; }
+.auth-line { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--card-border); }
+.auth-line b { font-size: 12px; }
+.auth-line em { font-style: normal; font-size: 11px; line-height: 1.6; color: var(--text-dim); }
+.auth-line.ok { border-color: rgba(0, 255, 157, 0.3); background: rgba(0, 255, 157, 0.06); }
+.auth-line.ok b { color: var(--green); }
+.auth-line.no { border-color: rgba(255, 197, 61, 0.35); background: rgba(255, 197, 61, 0.06); }
+.auth-line.no b { color: var(--amber); }
+.presets { margin-bottom: 0; }
+/* 授权状态胶囊：把「有没有放行自动动作」写成可读结论，而不是一个 13px 的原生勾 */
+.sw-state { flex: none; font-size: 11px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--card-border); color: var(--text-faint); }
+.sw-state.ok { color: var(--green); border-color: rgba(0, 255, 157, 0.35); background: rgba(0, 255, 157, 0.08); }
 .pf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 16px; }
 .pf-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
-.pf-grid label.pf-check-inline { justify-content: center; }
 input[type='number'], input[type='text'] {
   background: var(--inset-bg); border: 1px solid var(--card-border); border-radius: 6px;
   padding: 6px 8px; font-size: 13px; color: var(--text); font-family: inherit;
@@ -742,6 +1000,16 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 /* EP 控件在本主题下的贴合（EP 变量已由 ctl-theme.css 统一，这里只调尺寸） */
 .pf-grid :deep(.el-select), .pf-grid :deep(.el-time-select) { width: 100%; }
 .pf-grid :deep(.el-input__wrapper) { background: var(--inset-bg); box-shadow: 0 0 0 1px var(--card-border) inset; }
+.pg-body :deep(.el-select), .pg-body :deep(.el-time-select) { width: 100%; }
+/* EP 2.9 的 select 外壳是 .el-select__wrapper（旧规则只写 .el-input__wrapper，一直没命中，
+   导致这几个下拉在暗色主题下发灰、跟卡片不是一个底色） */
+.pform :deep(.el-select__wrapper), .pf-grid :deep(.el-select__wrapper) {
+  background: var(--inset-bg); box-shadow: 0 0 0 1px var(--card-border) inset; min-height: 32px; border-radius: 6px;
+}
+.pform :deep(.el-select__wrapper.is-focused), .pf-grid :deep(.el-select__wrapper.is-focused) { box-shadow: 0 0 0 1px var(--cyan) inset; }
+.pform :deep(.el-select__wrapper.is-disabled), .pf-grid :deep(.el-select__wrapper.is-disabled) { background: transparent; box-shadow: 0 0 0 1px var(--card-border) inset; }
+.pform :deep(.el-select__selected-item), .pf-grid :deep(.el-select__selected-item) { color: var(--text); font-size: 13px; }
+.pform :deep(.el-select__placeholder), .pf-grid :deep(.el-select__placeholder) { color: var(--text-faint); }
 
 /* 手动操作：紧贴策略卡，避免"按钮在哪"的寻宝游戏 */
 .manual {
