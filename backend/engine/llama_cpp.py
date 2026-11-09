@@ -76,6 +76,11 @@ class LlamaCppEngine(EngineAdapter):
                 source = "log"
         return gen, prompt, source
 
+    def task_history(self) -> Tuple[list, bool]:
+        """LogPoller 解析出的已完成任务明细（旧→新）+ 日志是否可用。"""
+        st = self.log_poller.state
+        return list(st.get("task_history") or []), bool(st.get("available"))
+
     def build_block(self, host_metrics: Dict[str, Any], gen: float,
                     prompt: float, source: str) -> Dict[str, Any]:
         llama = self.llama.state

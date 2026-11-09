@@ -7,6 +7,7 @@ HostMonitor 只消费这里的统一接口：
 - build_block(host_metrics, gen, prompt, source) → 快照 engine/llama 块（统一 dict）
 - ring_extras() → 引擎专属时序项，如 {"accept_length": 3.5}
 - portal_extra(block) → 门户卡片附加字段
+- task_history() → (请求明细列表, 日志可用)；仅日志解析引擎有数据
 - process_flags → 进程命令行解析结果（注入 host_metrics.process.flags）
 
 兼容 Python 3.9。
@@ -58,6 +59,14 @@ class EngineAdapter:
     def portal_extra(self, block: Dict[str, Any]) -> Dict[str, Any]:
         """门户摘要（portal_summary）的附加字段。"""
         return {}
+
+    def task_history(self) -> Tuple[list, bool]:
+        """已完成请求明细（旧→新）+ 日志是否可用。
+
+        只有解析引擎日志的适配器（llama.cpp）有明细；其余引擎返回 ([], False)。
+        上层按能力判断，不看引擎名（API /hosts/{id}/tasks 走这里）。
+        """
+        return [], False
 
     @property
     def process_flags(self) -> Dict[str, Any]:

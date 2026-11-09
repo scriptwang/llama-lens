@@ -1,6 +1,7 @@
 """WebSocket 路由（架构文档 §6.2）。
 
-- /ws/hosts/{id}：每 push_interval（默认 1s）推送快照；ping/pong 心跳；30s 无心跳断开。
+- /ws/hosts/{id}：每 push_interval（默认 1s）推送快照；ping/pong 心跳；120s 无心跳断开
+  （放宽到 120s 的原因见 PING_TIMEOUT 注释：后台标签页定时器会被浏览器节流）。
 - /ws/portal：每 push_interval 推送 /api/hosts 数据；单生产者多消费者广播
   （每间隔只计算/序列化一次，扇出给所有客户端）。
 """
@@ -19,7 +20,11 @@ log = logging.getLogger("llmlens.ws")
 
 router = APIRouter()
 
-PING_TIMEOUT = 30.0
+PING_TIMEOUT = 120.0
+# 为什么是 120s：浏览器把后台标签页的定时器节流（Chrome 5 分钟后约 1 次/分钟），
+# 30s 会把「页面开着但人在别的标签」的连接判成僵尸并反复断开重连（日志里每 30s 一次
+# 「WS 心跳超时」+ 重连）。推送方向本身每 1s 一次，链路真断了 uvicorn 会立即感知，
+# 所以放宽心跳只会推迟极少数僵尸连接的回收，换来的是后台标签不再反复掉线。
 
 
 def _ws_auth(ws: WebSocket) -> bool:
@@ -96,6 +101,11 @@ async def _recv_loop(ws: WebSocket) -> None:
     while True:
         try:
             msg = await asyncio.wait_for(ws.receive_text(), timeout=5.0)
+        except RuntimeError:
+            # 广播侧已把该连接判死（send 失败会把 starlette 的 application_state 置为
+            # DISCONNECTED），此后 receive_* 一律抛 RuntimeError —— 与断线同义，安静退出，
+            # 不要把它冒泡成 "Exception in ASGI application" 整屏 traceback
+            return
         except asyncio.TimeoutError:
             if time.time() - last_ping > PING_TIMEOUT:
                 log.info("WS 心跳超时（%.0fs 无 ping），断开", PING_TIMEOUT)

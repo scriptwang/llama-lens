@@ -98,6 +98,30 @@ METRICS_READING = {
     "requests": list(METRICS_BUSY["requests"]),
 }
 
+# 2026-11-10 复核 0.1.58：live 里已经没有 slots / running / parallel，engine 里也没有
+# batch_slots，槽位明细只有 /slots（30s 慢采）有。以下按当时真实键名录入。
+METRICS_0158 = {
+    "engine": {k: v for k, v in METRICS_IDLE["engine"].items() if k != "batch_slots"},
+    "live": {"elapsed_s": 4.2, "generated": 120, "max_tokens": 4096, "phase": "decode",
+             "prefill_tok_s_mean": None, "prompt_read": 107984, "prompt_tokens": 107984,
+             "prompt_total": 107984, "queued": 0, "state": "generating", "tok_s": 95.6,
+             "tok_s_mean": 92.4, "tok_s_window_s": 2.0},
+    "totals": dict(METRICS_BUSY["totals"]),
+    "requests": list(METRICS_BUSY["requests"]),
+}
+METRICS_0158_IDLE = {
+    "engine": dict(METRICS_0158["engine"]),
+    "live": {"elapsed_s": None, "generated": None, "max_tokens": None, "phase": None,
+             "prefill_tok_s_mean": None, "prompt_read": None, "prompt_tokens": None,
+             "prompt_total": None, "queued": 0, "state": "idle", "tok_s": None,
+             "tok_s_mean": None, "tok_s_window_s": None},
+    "totals": dict(METRICS_0158["totals"]),
+    "requests": list(METRICS_0158["requests"]),
+}
+SLOTS_BUSY = [{"id": 0, "n_ctx": 262144, "is_processing": True, "n_prompt_tokens": 107984}]
+# 空闲槽照样报 n_prompt_tokens：实测 state=idle 时仍是上一段对话的 126812，不是当前占用
+SLOTS_IDLE_STALE = [{"id": 0, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 126812}]
+
 
 class FakeEvents:
     def __init__(self):
@@ -307,6 +331,35 @@ def test_ctx_does_not_drop_when_a_slot_goes_busy():
     idle_used = e.state["ctx"]["used"]
     e._apply_metrics(METRICS_BUSY, 2.0)
     assert e.state["ctx"]["used"] > idle_used
+
+
+def test_0158_metrics_without_live_slots_backfills_from_slow_slots():
+    """0.1.58 的 /metrics 不给槽位汇总 → 用 /slots 的活跃槽补上，别再显示「—」。"""
+    http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158, slots=SLOTS_BUSY)
+    e = _engine(http)
+    asyncio.run(e._fast_cycle())
+    assert e.state["ctx"]["used"] is None          # /slots 还没采到，此时确实不知道
+    asyncio.run(e._slow_cycle())
+    ctx = e.state["ctx"]
+    assert ctx["used"] == 107984
+    assert ctx["total"] == 262144
+    assert ctx["pct"] == 41.2
+    assert ctx["remaining"] == 154160
+    assert e.state["requests"]["running"] == 1
+    assert e.state["requests"]["prefilling"] is None   # /slots 无 state 字段 → 不猜
+    blk = e.snapshot_block({}, 95.6, 0.0, "metrics")
+    assert blk["kv"]["used"] == 107984                 # SglangStateCard 那张条也得有数
+    assert blk["queue"]["running"] == 1
+
+
+def test_idle_engine_does_not_invent_ctx_from_stale_slot_row():
+    """空闲槽的 n_prompt_tokens 是对话残留：只能报 running=0，不能画出 48% 幽灵占用。"""
+    http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158_IDLE, slots=SLOTS_IDLE_STALE)
+    e = _engine(http)
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    assert e.state["ctx"]["used"] is None
+    assert e.state["requests"]["running"] == 0
 
 
 def test_speculative_accept_rate_window_then_cumulative():

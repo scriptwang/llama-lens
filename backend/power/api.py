@@ -162,6 +162,11 @@ async def put_host_config(request: Request, mid: str,
                 raise HTTPException(status_code=400, detail="%s 必须为数值" % k)
             if fv < 0:
                 raise HTTPException(status_code=400, detail="%s 不能为负" % k)
+            # 空闲判定阈值 >100% 等价于"永远空闲"：策略会在机器满负荷时也满足条件，
+            # 开了 actions_allowed 就是忙时被挂起。这种配置不该静默入库。
+            if k in ("cpu_pct", "gpu_util_pct") and fv > 100:
+                raise HTTPException(status_code=400,
+                                    detail="%s 不能超过 100（这是空闲判定上限，不是功耗值）" % k)
             updates[k] = fv
     if not updates:
         raise HTTPException(status_code=400, detail="无可更新字段")
@@ -413,6 +418,13 @@ async def regen_report(request: Request, date: str,
     store = request.app.state.history
     if store is None:
         raise HTTPException(status_code=400, detail="历史存储未启用，无法生成报告")
+    # 日期必须先校验：否则 report_window() 的 ValueError 会走 except Exception → 500，
+    # 而且任意字符串会被 save_report 原样入库，在【夜间报告】列表里长出幽灵行。
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400,
+                            detail="报告日期格式应为 YYYY-MM-DD，当前: %r" % date)
     pstore = _pstore(request)
     hosts = []
     for mid, mon in list(request.app.state.registry.monitors.items()):

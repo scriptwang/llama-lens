@@ -89,10 +89,16 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
     input_q: "queue.Queue" = queue.Queue()
 
     async def send(obj: dict):
+        # send 失败 = 连接已断。starlette 此时把 application_state 置为 DISCONNECTED，
+        # 之后任何 receive_* 都会抛 RuntimeError("WebSocket is not connected")。
+        # 所以这里除了吞异常，还必须 stop.set()：让 reader/writer 线程和主接收循环一起收摊，
+        # 否则主循环下一次 receive_text() 就变成整屏 ASGI traceback
+        # （实测触发路径：前端关标签 → 发 kill → 立即断开 → tmux 会话被杀 → reader 读到 EOF
+        #   → 这里 send({"state":"closed"}) 失败 → 主循环 receive_text() 抛错）。
         try:
             await ws.send_text(json.dumps(obj, ensure_ascii=False))
         except Exception:
-            pass
+            stop.set()
 
     async def safe_close():
         # 客户端可能已经先断开（浏览器关标签/前端主动重连）。此时再 close() 会抛
@@ -174,7 +180,7 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
     await send({"type": "status", "state": "ready", "persist": persist})
 
     try:
-        while True:
+        while not stop.is_set():
             msg = await ws.receive_text()
             try:
                 m = json.loads(msg)
@@ -193,7 +199,9 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
             elif mtype == "kill" and tmux_name:
                 # 前端关闭标签时显式杀 tmux 会话；WS 断开本身不杀（刷新后要重连恢复）
                 await asyncio.to_thread(_tmux_exec, client, f"tmux kill-session -t {tmux_name}")
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
+        # RuntimeError：连接在 await 期间被对端关掉（starlette 状态检查），与断线同义，
+        # 走 finally 释放 SSH，不需要 traceback。
         pass
     finally:
         stop.set()

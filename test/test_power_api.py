@@ -178,6 +178,13 @@ def test_host_config_invalid(client):
     assert client.put("/api/power/hosts/ai/config",
                       json={"base_w": "abc"}).status_code == 400
     assert client.put("/api/power/hosts/ai/config", json={}).status_code == 400
+    # 空闲判定阈值 >100% = 永远空闲（忙时也会被策略挂起），必须拒绝
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"cpu_pct": 1000}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"gpu_util_pct": 101}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"cpu_pct": 500}).status_code == 400
     assert client.get("/api/power/hosts/nope/config").status_code == 404
 
 
@@ -347,6 +354,11 @@ def test_reports_flow(client):
     assert r.status_code == 200
     assert r.json()["total_wh"] > 0
     assert client.get("/api/power/reports/2026-11-03").status_code == 200
+    # 非法日期：400 而不是 500，且不往 power_reports 里种幽灵行
+    for bad in ("2026-13-45", "yesterday", "2026-11-03-11"):
+        assert client.post("/api/power/reports/%s/regenerate" % bad).status_code == 400
+    dates = [r["date"] for r in client.get("/api/power/reports").json()]
+    assert all(d in ("2026-11-04", "2026-11-03") for d in dates), dates
 
 
 def test_actions_endpoint(client):

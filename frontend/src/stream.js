@@ -66,6 +66,15 @@ export function useHostStream(hostId) {
     }, 10000)
   }
 
+  // 后台标签页的定时器会被浏览器节流（Chrome 约 5 分钟后 1 次/分钟）。
+  // 切回前台时立刻补一次心跳，链路状态马上恢复正常节奏，不用等节流的定时器。
+  function onVisible() {
+    if (document.hidden) return
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ type: 'ping' })) } catch (e) { /* ignore */ }
+    }
+  }
+
   function scheduleReconnect() {
     connected.value = false
     failCount += 1
@@ -124,8 +133,14 @@ export function useHostStream(hostId) {
     // paused：停止一切请求，保留最后数据
   }
 
-  onMounted(() => connectWs())
-  onBeforeUnmount(() => { closeWs(); stopTimers() })
+  onMounted(() => {
+    connectWs()
+    document.addEventListener('visibilitychange', onVisible)
+  })
+  onBeforeUnmount(() => {
+    document.removeEventListener('visibilitychange', onVisible)
+    closeWs(); stopTimers()
+  })
 
   return { snapshot, connected, degraded, mode, setMode }
 }
@@ -166,6 +181,14 @@ export function usePortalStream() {
     }, 10000)
   }
 
+  // 同 useHostStream：切回前台立刻补一次心跳，绕开后台标签页的定时器节流
+  function onVisible() {
+    if (document.hidden) return
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ type: 'ping' })) } catch (e) { /* ignore */ }
+    }
+  }
+
   function connect() {
     closedByUser = false
     let sock
@@ -201,8 +224,12 @@ export function usePortalStream() {
     ws.onerror = () => { try { ws.close() } catch (e) { /* ignore */ } }
   }
 
-  onMounted(() => connect())
+  onMounted(() => {
+    connect()
+    document.addEventListener('visibilitychange', onVisible)
+  })
   onBeforeUnmount(() => {
+    document.removeEventListener('visibilitychange', onVisible)
     closedByUser = true
     if (pollTimer) clearInterval(pollTimer)
     if (pingTimer) clearInterval(pingTimer)

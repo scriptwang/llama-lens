@@ -6,7 +6,8 @@
   自动降级为 log + 事件，防误挂起的安全底线）；
 - asyncio 单任务调度（20s tick）。tick 异常只记 last_error + 日志，
   任务绝不死亡（idlehub 教训：裸 except: pass 曾致调度静默死亡）；
-- report_at 时刻自动生成夜间报告（窗口 D-1 21:00 → D 09:30）。
+- report_at 起自动生成夜间报告（窗口 D-1 21:00 → D 09:30；当天错过
+  report_at 那一分钟会在后续 tick 补生成，不再要求面板正好活着）。
 
 两道防抖闸门（2026-11-08）：判定侧 idle.py 的进入-idle 迟滞（连续 3 tick），
 审计侧 SPELL_LOG_DELAY_S（空闲段满 5 分钟才写 idle_start/idle_break）。
@@ -165,7 +166,11 @@ class PowerScheduler:
         report_at_min = parse_hhmm(policy["report_at"])
         cur_min = now_local.hour * 60 + now_local.minute
         today = now_local.strftime("%Y-%m-%d")
-        if cur_min == report_at_min and self._last_report_date != today:
+        # >= 而不是 ==：报告窗口（D-1 21:00 → D 09:30）在 report_at 之前就已闭合，
+        # 所以 report_at 之后任何时刻补生成都是正确的。用 == 等于把当天的报告
+        # 押在"面板正好活着且正好跑过那一分钟"上——09:05 前后重启一次，那天就永远没报告。
+        # 同日重复生成由 save_report 的 ON CONFLICT(date) upsert 兜底，不会堆重复行。
+        if cur_min >= report_at_min and self._last_report_date != today:
             self._last_report_date = today
             try:
                 await self._generate_report(today)
@@ -288,7 +293,7 @@ class PowerScheduler:
                     dur_h, policy["idle_minutes"] / 60.0, note)
             self._emit(mid, "info", "power_action", detail)
             self.pstore.record_action(mid, "action_log", detail)
-            return
+            return True
 
         # suspend / poweroff：复用监控器 SSH 连接执行
         if d is not None:

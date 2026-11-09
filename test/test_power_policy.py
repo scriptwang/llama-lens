@@ -365,6 +365,49 @@ def test_report_generation_trigger(pstore, monkeypatch):
     assert pstore.list_reports()[0]["generated_at"] == rep["generated_at"]
 
 
+def test_report_backfill_when_minute_missed(pstore, monkeypatch):
+    """错过 report_at 那一分钟也要补生成当天报告。
+
+    旧写法 cur_min == report_at_min 等于把当天报告押在"面板正好在 09:05 那一分钟
+    活着并且跑了一次 tick"上：09:05 前后重启/宕机，那天就永远没有夜间报告。
+    报告窗口（D-1 21:00 → D 09:30）在 report_at 前已闭合，所以之后补算内容不变。
+    """
+    from datetime import datetime
+
+    class FakeHistory:
+        def query_host_1m(self, mid, a, b, stride=1):
+            return []
+
+        def query_events_range(self, mid, a, b, limit=500):
+            return []
+
+    def run_first_tick_at(hh, mm):
+        fixed_ts = datetime(2026, 11, 4, hh, mm, 0).timestamp()
+
+        class FakeTime:
+            @staticmethod
+            def time():
+                return fixed_ts
+
+        class FakeDatetime:
+            @staticmethod
+            def fromtimestamp(ts):
+                return datetime.fromtimestamp(ts)
+
+        monkeypatch.setattr("backend.power.policy.time", FakeTime)
+        monkeypatch.setattr("backend.power.policy.datetime", FakeDatetime)
+        _set_policy(pstore, action="log", idle_minutes=60, report_at="09:05")
+        mon = FakeMon("ai", "AI主机", _idle_metrics())
+        ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, FakeHistory())
+        asyncio.run(ps.tick_once())
+        return pstore.get_report("2026-11-04")
+
+    assert run_first_tick_at(8, 59) is None      # 窗口未闭合：不该生成
+    rep = run_first_tick_at(14, 30)              # 错过 09:05：当天补生成
+    assert rep is not None
+    assert "夜间功耗报告 2026-11-04" in rep["content"]
+
+
 # ---------------- 手动动作（功耗页「立即挂起/关机」按钮，2026-11-08）----------------
 
 def test_manual_action_blocked_without_actions_allowed(pstore, in_window):
