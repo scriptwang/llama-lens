@@ -1,8 +1,8 @@
 # LLMLens（llama灵境）
 
-推理引擎多主机**监控 + 管理**综合面板（英文名：LLMLens）。支持 llama.cpp llama-server、SGLang、NInfer、vLLM，通过引擎规格表（EngineSpec）+ 能力声明 + 统一采集接口（EngineAdapter）屏蔽底层差异；新增引擎只需登记规格 + 写 adapter + 注册一行。
+推理引擎多主机**监控 + 管理**综合面板（英文名：LLMLens）。支持 llama.cpp llama-server、SGLang、NInfer、vLLM、Strata、Basalt，通过引擎规格表（EngineSpec）+ 能力声明 + 统一采集接口（EngineAdapter）屏蔽底层差异；新增引擎只需登记规格 + 写 adapter + 注册一行 + 加扫描关键词。
 
-- **多引擎**：主机管理按主机声明推理引擎（llama_cpp / sglang / ninfer / vllm，下拉项来自后端规格表）；界面区块按引擎**能力**自动显隐（队列 / 上下文口径 / 投机解码形态 / slots / 任务日志），纯只读
+- **多引擎**：主机管理按主机声明推理引擎（llama_cpp / sglang / ninfer / vllm / strata / basalt，下拉项来自后端规格表）；界面区块按引擎**能力**自动显隐（队列 / 上下文口径 / 投机解码形态 / slots / 任务日志），纯只读
 - **门户页**：所有主机状态一览（状态/模型/token 速度/GPU/CPU/内存）
 - **单主机详情**：token 速度 / GPU 按卡聚合 / CPU（每核）/ 内存 / 磁盘 / 网络 / 进程 / 模型 / Slot / 事件流，80+ 数据项
 - **实时**：WebSocket 1s 推送（可配置 1s/2s/5s/暂停），断线自动降级轮询
@@ -29,6 +29,13 @@
 新增 NInfer（`/health` + Prometheus `ninfer_*`）与 vLLM（`vllm:*`，候选名兼容 v0/v1）适配器；
 命名债清理：事件 `engine_up/engine_down`、历史表 `ts_engine`（自动 `ALTER TABLE RENAME` 迁移）、`engine_points`（旧键兼容）；
 后端 pytest 302 用例（+71），`backend/`（`engine/` 外）与 `frontend/src` 引擎名分支 0 处。
+
+⏳ **未发版（2026-11-09 工作区）**—— 新增 **Strata / Basalt** 支持（`engine/strata.py` 一套适配器两种类型；
+2080ai.lan 实机验证 Strata 0.1.58：`/health` 免鉴权自报 `service`、`/metrics` 是 JSON 不是 Prometheus、
+`/slots` 合并、`ctx.used = Σ slot 持有 token`、prefill 取 60s 窗口内 `prompt_read / prompt_ms`；
+Basalt 按上游源码登记，无实机）；`/api/power/actions` 改分页（`mid/limit/offset`）；文件 Tab 行密度 +
+图标操作列；测试 Tab 宽度分段（窄/标准/宽/满）+ 实测聊天高度 + 复制按钮 + 指标 chips；终端【⤢ 撑满】；
+顶栏芯片精简为 decode / prefill / 上下文。后端 pytest 473 用例。
 
 ✅ **v2.0.1**（2026-09-07）—— 安全与性能加固：主机配置字段白名单校验 + 命令参数 shlex 转义（防注入）；
 界面添加的密钥认证主机监控侧 SSH 修复（私钥内容直连）；GPU 历史序列降采样 + 长窗口 SQL 步长下推（24h 查询 8.6 万行 → 600 行）；
@@ -183,9 +190,9 @@ v2.0 主机数据统一存数据库（`data/llama_ctl.db`），在界面【主�
 |---|---|---|
 | `id` | 是 | 唯一标识，用于 URL `/host/<id>` |
 | `name` | 是 | 显示名称 |
-| `engine.type` | 否 | 推理引擎：`llama_cpp`（默认）或 `sglang` |
-| `engine.host` / `engine.port` | 否 | 引擎地址；缺省回退 `llama.host`，端口缺省 llama_cpp=8080 / sglang=30000 |
-| `engine.api_key` | 条件 | SGLang Bearer 认证（支持 `${ENV_VAR}`）；llama_cpp 不需要 |
+| `engine.type` | 否 | 推理引擎：`llama_cpp`（默认）/ `sglang` / `ninfer` / `vllm` / `strata` / `basalt`（未知类型在配置校验阶段直接报错） |
+| `engine.host` / `engine.port` | 否 | 引擎地址；缺省回退 `llama.host`，端口缺省按规格表：llama_cpp/ninfer/strata/basalt=8080、sglang=30000、vllm=8000（`port: 0` = 沿用引擎规格默认端口，不是沿用 llama 端口） |
+| `engine.api_key` | 条件 | 引擎 Bearer 认证（支持 `${ENV_VAR}`）：sglang / ninfer / strata / basalt 需要，llama_cpp 不需要；库里字段 `engine_api_key_enc`（Fernet 加密） |
 | `process.cmdline` | 否 | cmdline 固定串进程识别（comm 名对不上时用，如 sglang 主进程是 python3） |
 | `llama.host` / `llama.port` | 是 | llama-server 地址（支持 IPv6 字面量）；sglang 主机不使用该块 |
 | `llama.interval` | 否 | /health + /slots 轮询间隔（秒），默认 1.0 |
@@ -225,7 +232,7 @@ hosts:
 #### 1.3 增删主机（界面）
 
 - 门户页顶部【主机管理】→ 添加 / 编辑 / 删除主机：名称、llama-server 地址、SSH 凭证（密码/密钥，Fernet 加密入库）
-- 编辑对话框含【推理引擎】段：引擎类型（llama_cpp/sglang）、引擎地址/端口（0=沿用 llama 端口）、快/慢采样间隔、进程匹配串、SGLang API Key（Fernet 加密入库）
+- 编辑对话框含【推理引擎】段：引擎类型（llama_cpp / sglang / ninfer / vllm / strata / basalt）、引擎地址/端口（0=按该引擎规格的默认端口）、快/慢采样间隔、进程匹配串、引擎 API Key（Fernet 加密入库）
 - 改动即时生效，无需重启（监控任务动态增删）
 - 每台主机独立监控：一台故障不影响其他主机与面板自身
 
@@ -372,7 +379,11 @@ cd frontend && npm install && npm run build && cd ..
 ./run.sh                                          # http://<本机>:8000
 ```
 
-- `run.sh` 在 `frontend/dist` 缺失时会自动构建前端
+- `run.sh` = 生产/日常启动：单进程 :8000 托管 `frontend/dist`；`dist` 缺失时自动构建，
+  已存在但比 `frontend/src` 旧时只告警、不自动构建（需要新界面请手动 `npm run build`）
+- 开发模式：`./run-dev.sh` 同时起后端 :8000 与 Vite :5173（HMR，前端代理到 8000），不改仓库状态。
+  代理两条：`/ws`（监控/门户推送）与 `/api`（含【终端】WebSocket `/api/hosts/{db_id}/terminal/ws`）；
+  **两条都必须带 `ws: true`**，否则开发模式下终端一直卡在「正在连接」（HTTP 走代理正常，WS 升级请求被 Vite 吞掉）
 - 换端口：`PORT=9000 ./run.sh`
 - 日志：stdout + `logs/llamalens.log`
 - 数据：`data/`（主机库 + 监控历史 + 密钥），自动创建
@@ -450,13 +461,15 @@ docker ps                            # 查看 (healthy) 状态
 
 #### 4.2 详情页（/host/:id）
 
-两个平级 Tab：**监控**（默认）与**服务**（`?tab=service`，可深链，滚动时吸顶）。
+平级 Tab（可深链 `?tab=`，滚动时吸顶，显隐由 `config.yaml` 的 `ui.tabs` 控制）：**监控**（默认）、**服务**、**终端**、**文件**、**模型**、**测试**、**网关**、**功耗**。
+
+模型 Tab 的清单会把 `.gguf` 目录里的**附属件**（`mmproj*` / `*vocab*` / `*projector*` / `*tokenizer*` / `*chat_template*` / `*imatrix*`）标成「附属」并禁用【切换】：它们不是可加载主模型，写进 `ExecStart -m` 会让服务起不来；后端 `switch-model` 同样会拒（视觉投影应填在 `--mmproj` 位置）。
 
 监控 Tab，自上而下 8 个分区：
 
 | 分区 | 内容 |
 |---|---|
-| TopBar | 主机名、状态徽章（llama 离线 / SSH 断开）、刷新控制、主题切换 |
+| TopBar | 主机名、状态徽章（llama 离线 / SSH 断开）、电源三键（唤醒 / 挂起 / 关机，灰掉时 title 写明原因）、刷新控制、主题切换 |
 | 实时总览 | 4 卡：Token 生成速度 / Prompt 处理速度 / 上下文占用（大数字 = 原始 token 数，百分比在右上角）/ MTP 接受率仪表 |
 | GPU 区 | 每卡一个面板：利用率仪表、显存 used/free/total、温度、功耗、风扇、频率、PCIe、P-state、驱动、占用该卡的进程 |
 | 实时生成任务 | 左：状态卡（prompt 处理（带进度）/ 生成中（带已解码数与速度）/ 空闲，任务 ID、剩余 token、已运行时长等）；右：事件流 |
@@ -495,6 +508,8 @@ TopBar 下拉：**实时 (WS) / 1s / 2s / 5s / 暂停**
 右上角下拉，9 套主题：Aurora 极光（默认）/ Terminal 终端 / Light 浅色 / Monokai / Nord /
 Dracula / Synthwave '84 / Tokyo Night / Matrix。选择保存在浏览器（localStorage），即时生效。
 
+【终端】Tab 另有自己的显示设置（工具栏【Aa 显示】）：字号 10–28px（`A−`/`A＋`，对所有已开终端即时生效并向远端 pty 同步尺寸）+ 10 套配色（跟随面板主题 / Tokyo Night / One Dark / Dracula / Monokai / Nord / Solarized Dark / Synthwave '84 / Matrix 荧光绿 / 浅色）。同样只存浏览器（`llamalens.termFont` / `llamalens.termPalette`），不入库。
+
 #### 4.5 阈值飘红
 
 - 两级色阶：黄（warn）/ 红（danger），后端评估、前端按级别渲染
@@ -520,6 +535,25 @@ Dracula / Synthwave '84 / Tokyo Night / Matrix。选择保存在浏览器（loca
 - 增删改即时生效（监控任务动态增删），无需重启
 - 详情页【服务】Tab（与监控 Tab 平级）：主机 systemd unit 扫描、新建/复制/编辑 unit 文件（Monaco 编辑器）、
   启停/重启、查看日志、参数解析与生成
+
+#### 4.8 终端全屏与文件管理（v2.1）
+
+【终端】Tab：
+
+- 【⛶ 全屏】把终端工作区（不含文件面板）切到浏览器全屏，Esc 或再点一次退出；全屏内右上角有【退出全屏】按钮。
+  尺寸由 `ResizeObserver` → `fit()` → 向远端 pty 发 `resize`，vim/top 不会错位；浏览器策略拒绝全屏时给明确报错，不静默。
+- 【文件】按钮在右侧开 SFTP 文件面板，可拖宽（宽度记忆在浏览器）。
+
+【文件】Tab（`?tab=files`，可在 `config.yaml` 的 `ui.tabs.files: false` 隐藏）与终端侧栏共用同一组件：
+
+- 浏览/排序（名称·大小·时间，目录优先）/当前目录搜索/分页/隐藏文件/详细列（权限·属主）
+- 右键菜单（行、空白区、行尾 `⋯` 同一菜单）：进入 · 下载 · 打包下载 (.tar.gz) · 上传到此目录 · 计算目录大小 · 重命名/移动 · 属性 · 复制路径 · 删除
+- 属性对话框：类型与软链目标、权限（可就地 chmod，只接受 3–4 位八进制）、属主属组、大小与占用、inode、mtime/atime/ctime
+- 目录大小**按需**计算（远端 `du -sk`，60s 超时，按路径缓存），列表不自动扫描大目录
+- 破坏性操作保留二次确认；重命名不会覆盖已存在目标；下载目录会被明确拒绝并提示改用【打包下载】
+- 软链接显示为「链接」而非链接字符串长度（列目录走 lstat，`bin→usr/bin` 会显示 7 B）
+
+接口与连接策略见 `docs/02-架构设计文档.md` §15，交互规格见 `docs/03-UI与交互设计文档.md` §3.14–3.15。
 
 ### 5. 运维
 
@@ -559,8 +593,10 @@ CI（`.github/workflows/ci.yml`）在 push/PR 时自动跑以上三项（Python 
 | llama 离线（红色徽章） | llama-server 是否运行、端口是否正确、面板到主机 8080 是否可达 |
 | 日志不可用 / 速度数据来源 API | `log.source=journal` 需 unit 名与 systemd 一致；`source=file` 需填 `log.path` 且文件存在 |
 | 端口被占用 | 换端口：`PORT=9000 ./run.sh` 或 `-p 9000:9000 -e PORT=9000` |
-| 前端 404 / "前端尚未构建" | `cd frontend && npm install && npm run build`（run.sh 会自动构建） |
+| 前端 404 / "前端尚未构建" | `cd frontend && npm install && npm run build`（dist 缺失时 run.sh 会自动构建） |
+| 改了前端代码界面没变化 | 单进程模式服务的是 `frontend/dist` 旧包：`cd frontend && npm run build` 后刷新；开发期用 `./run-dev.sh`（Vite HMR） |
 | 修改配置不生效 | 配置在启动时加载，需重启：重跑 `./run.sh` 或 `docker compose restart` |
+| 开发模式（:5173）【终端】一直「正在连接」 | 终端 WS 在 `/api/hosts/{db_id}/terminal/ws`（不是 `/ws/…`），需 `vite.config.js` 的 `/api` 代理带 `ws: true`；验证：`curl -s -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" "http://127.0.0.1:5173/api/hosts/1/terminal/ws?token=<真实token>"` —— 拿到 `101 Switching Protocols`（或带无效 token 时拿到 4xx 状态行）= 代理已转发；**连接超时 / 0 bytes received = 代理缺 `ws: true`**（同一请求直连 :8000 正常即坐实） |
 
 ### 6. API 参考
 

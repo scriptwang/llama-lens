@@ -31,15 +31,17 @@ global:
   thresholds:               # 全局阈值覆盖（可选，默认见 backend/config.py）
     gpu_util: {warn: 80, danger: 95}
     ctx: {warn: 80, danger: 90}
-    queue: {warn: 8, danger: 16}   # SGLang 排队请求数（waiting），仅 sglang 主机生效
+    queue: {warn: 8, danger: 16}   # 排队请求数（engine.queue.waiting）：只对「有队列」的引擎生效（sglang / ninfer / strata / basalt）
 ui:
   tabs:                        # 顶部 TAB 页显隐（功能开关，false = 隐藏）
     monitor: true              # 监控
     service: true              # 服务
     terminal: true             # 终端
+    files: true                # 文件（主机详情里的 SFTP 文件管理 Tab）
     model: true                # 模型
     playground: true           # 试玩
     gateway: true              # 网关（主机详情里的网关 Tab）
+    power: true                # 功耗（主机详情里的功耗 Tab）
 
 gateway:
   enabled: true
