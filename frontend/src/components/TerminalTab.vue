@@ -18,9 +18,49 @@
         </el-button>
       </div>
       <span class="toolbar-spacer" />
+      <!-- 显示设置：字号 + 配色主题（localStorage，按浏览器各自记忆，对所有终端即时生效） -->
+      <el-popover trigger="click" placement="bottom-end" :width="300">
+        <template #reference>
+          <el-button size="small" plain
+                     title="终端字号与配色主题（即时生效，记在本浏览器）">Aa 显示</el-button>
+        </template>
+        <div class="tdp">
+          <div class="tdp-row">
+            <span class="tdp-label">字号</span>
+            <div class="tdp-fs">
+              <button :disabled="termDisplay.fontSize <= FONT_MIN" @click="bumpFont(-1)">A−</button>
+              <b class="mono">{{ termDisplay.fontSize }}px</b>
+              <button :disabled="termDisplay.fontSize >= FONT_MAX" @click="bumpFont(1)">A＋</button>
+            </div>
+          </div>
+          <div class="tdp-label tdp-sub">配色主题</div>
+          <div class="tdp-list">
+            <button v-for="p in TERM_PALETTES" :key="p.id" class="tdp-item"
+                    :class="{ on: termDisplay.palette === p.id }" @click="setTermPalette(p.id)">
+              <i class="tdp-sw"
+                 :style="{ background: p.swatch.background, color: p.swatch.foreground, borderColor: p.swatch.cursor }">Aa</i>
+              <span>{{ p.label }}</span>
+            </button>
+          </div>
+          <p class="tdp-note">
+            「跟随面板主题」= 面板换肤时终端跟着换（浅色面板 → 浅色终端）；选固定配色则与面板无关。
+          </p>
+        </div>
+      </el-popover>
       <el-button size="small" :disabled="!activeSession" @click="activeSession?.clear()">清屏</el-button>
       <el-button size="small" type="warning" plain :disabled="activeStatus !== 'connected'" @click="activeSession?.reconnect()">重连</el-button>
       <el-button size="small" :disabled="!activeSession" @click="activeSession?.paste()">粘贴</el-button>
+      <el-button size="small" :type="isFs ? 'primary' : 'default'" :plain="!isFs" @click="toggleFullscreen"
+                 :title="isFs ? '退出全屏（或按 Esc）' : '终端区全屏（Esc 或再点一次退出）'">
+        <el-icon style="margin-right:3px"><FullScreen /></el-icon>{{ isFs ? '退出全屏' : '全屏' }}
+      </el-button>
+      <!-- 撑满：不是浏览器全屏，只是把终端区高度算准（顶栏/Tab 栏以下一直到视口底），
+           顺带去掉 .content 左右留白。旧写法 calc(100vh - 190px) 是拍脑袋常数，
+           顶栏换行或 Tab 栏变高就会在底下留一条空白 -->
+      <el-button size="small" :type="fill ? 'primary' : 'default'" :plain="!fill" @click="toggleFill"
+                 :title="fill ? '恢复默认高度（视口内固定档）' : '把终端区撑满到视口底部（并贴满左右）'">
+        <el-icon style="margin-right:3px"><Rank /></el-icon>{{ fill ? '还原' : '撑满' }}
+      </el-button>
       <el-button size="small" :type="filePanel ? 'primary' : 'default'" :plain="!filePanel" @click="filePanel = !filePanel">
         <el-icon style="margin-right:3px"><FolderOpened /></el-icon>文件
       </el-button>
@@ -29,8 +69,9 @@
       <el-button size="small" plain :disabled="!dbId"
                  title="清理远端主机上不在当前标签里的孤儿终端会话（tmux），释放残留资源" @click="cleanupOrphans">清理孤儿</el-button>
     </div>
-    <div class="term-body">
-      <div class="term-sessions">
+    <div ref="bodyEl" class="term-body" :class="{ fill }" :style="fill ? { height: fillH + 'px' } : null">
+      <div ref="termArea" class="term-sessions">
+        <button v-if="isFs" class="term-fs-exit" @click="toggleFullscreen" title="退出全屏（Esc 同样有效）">退出全屏</button>
         <SplitPane v-if="activeTab && activeTab.layout" :node="activeTab.layout" :sessions="activeTab.sessions"
                    :db-id="dbId" :active="active" :host-label="hostLabel" :active-id="activeTab.activeId"
                    :max-sessions="maxSessions"
@@ -41,78 +82,27 @@
           <el-button size="small" type="primary" @click="addTab">新建标签</el-button>
         </div>
       </div>
-      <aside v-if="filePanel" class="file-panel">
-        <div class="fp-bar">
-          <el-input v-model="fpPath" size="small" placeholder="/root" @keyup.enter="fpLoad" />
-          <el-button size="small" @click="fpUp">上级</el-button>
-          <el-button size="small" @click="fpLoad">进入</el-button>
-          <el-button size="small" :type="fpIsFav ? 'warning' : 'default'" :plain="!fpIsFav" @click="fpToggleFav"
-                     :title="fpIsFav ? '取消收藏当前目录' : '收藏当前目录'">
-            <el-icon><Star /></el-icon>
-          </el-button>
-        </div>
-        <div class="fp-search">
-          <el-input v-model="fpQuery" size="small" clearable :prefix-icon="Search" placeholder="搜索当前目录文件名…" />
-        </div>
-        <div class="fp-actions">
-          <el-dropdown trigger="click" @command="fpGoFav">
-            <el-button size="small"><el-icon style="margin-right:3px"><Star /></el-icon>收藏</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item v-if="!fpFavs.length" disabled>暂无收藏目录</el-dropdown-item>
-                <el-dropdown-item v-for="p in fpFavs" :key="p" :command="p" class="fav-item">
-                  <span class="fav-path" :title="p">{{ p }}</span>
-                  <el-icon class="fav-del" @click.stop="fpRemoveFav(p)"><Close /></el-icon>
-                </el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
-          <el-button size="small" type="primary" plain :loading="fpUploading > 0" @click="pickFiles">
-            上传{{ fpUploading ? `（${fpUploading}）` : '' }}
-          </el-button>
-          <el-button size="small" @click="fpMkdir">新建目录</el-button>
-          <el-button size="small" @click="fpLoad">刷新</el-button>
-          <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
-        </div>
-        <div v-if="fpUploading > 0" class="fp-up-progress">
-          <span class="fp-up-label" :title="fpUploadName">{{ fpUploadPos ? `${fpUploadPos} · ` : '' }}{{ fpUploadName }}</span>
-          <el-progress :percentage="fpUploadProgress" :stroke-width="8" class="fp-up-bar" />
-        </div>
-        <div v-loading="fpLoading" class="fp-list">
-          <div v-for="e in fpPageEntries" :key="e.name" class="fp-row" :class="{ dir: e.is_dir }"
-               :title="e.name" @click="fpOpen(e)">
-            <el-icon class="fp-ico"><Folder v-if="e.is_dir" /><Document v-else /></el-icon>
-            <span class="fp-name">{{ e.name }}</span>
-            <span class="fp-meta">{{ e.is_dir ? '—' : fmtSize(e.size) }}</span>
-            <span class="fp-meta">{{ fmtTime(e.mtime) }}</span>
-            <span class="fp-ops">
-              <el-button v-if="!e.is_dir" link size="small" @click.stop="fpDownload(e)">下载</el-button>
-              <el-button link size="small" type="danger" @click.stop="fpDelete(e)">删除</el-button>
-            </span>
-          </div>
-          <div v-if="!fpFilteredEntries.length && !fpLoading" class="fp-empty">{{ fpQuery ? '无匹配文件' : '空目录' }}</div>
-        </div>
-        <div class="fp-pager">
-          <span class="fp-pager-info">
-            {{ fpQuery ? `匹配 ${fpFilteredEntries.length}/${fpEntries.length} 项` : `共 ${fpEntries.length} 项` }}
-            <template v-if="fpPageCount > 1"> · 第 {{ fpPage }}/{{ fpPageCount }} 页</template>
-          </span>
-          <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage <= 1" @click="fpPage--">上一页</el-button>
-          <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage >= fpPageCount" @click="fpPage++">下一页</el-button>
-        </div>
+      <div v-if="filePanel" class="fp-resizer" @mousedown="startFpDrag" title="拖动调整文件面板宽度" />
+      <aside v-if="filePanel" class="file-panel" :style="{ width: fpWidth + 'px' }">
+        <FilePanel ref="filePanelRef" :db-id="dbId" :active="active && filePanel" :wide="false" />
       </aside>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, provide, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
-import { Search, Star } from '@element-plus/icons-vue'
+import { FullScreen, Rank } from '@element-plus/icons-vue'
 import http from '../api/client'
 import { api } from '../api'
 import SplitPane from './SplitPane.vue'
+import FilePanel from './FilePanel.vue'
+import { termDisplay, setTermFontSize, setTermPalette, TERM_PALETTES, FONT_MIN, FONT_MAX } from '../termTheme'
+
+// 终端字号 / 配色主题：见 src/termTheme.js（localStorage 持久化，TermSession 实时读取）
+function bumpFont(delta) { setTermFontSize(termDisplay.fontSize + delta) }
 
 const props = defineProps({
   hostId: String,
@@ -135,6 +125,7 @@ const sessStatus = ref({})
 const sessPersist = ref({})
 const dbId = ref(null)
 const filePanel = ref(false)
+const filePanelRef = ref(null)   // FilePanel 实例（reload / reset 由这里驱动）
 
 provide('termRegistry', sessionRefs)
 
@@ -408,182 +399,94 @@ async function resolveDbId() {
     const hosts = await api.hosts()
     const h = hosts.find((x) => x.id === props.hostId)
     dbId.value = h?.db_id || null
-    if (dbId.value) fpLoadFavs()
   } catch { dbId.value = null }
 }
 
-// ---------------- 文件管理（所有标签共享，属主机级） ----------------
-const fpPath = ref('/')
-const fpEntries = ref([])
-const fpLoading = ref(false)
-const fpUploading = ref(0)
-const fileInput = ref(null)
-const fpUploadName = ref('')
-const fpUploadProgress = ref(0)
-const fpUploadPos = ref('')
-const FAVS_KEY = 'llama_favs'
-const fpFavs = ref([])
-const fpIsFav = computed(() => fpFavs.value.includes(fpPath.value || '/'))
-const FP_PAGE_SIZE = 100
-const fpPage = ref(1)
-const fpQuery = ref('')
-// 搜索：客户端按文件名过滤（大小写不敏感）；分页基于过滤结果
-const fpFilteredEntries = computed(() => {
-  const q = fpQuery.value.trim().toLowerCase()
-  if (!q) return fpEntries.value
-  return fpEntries.value.filter((e) => e.name.toLowerCase().includes(q))
-})
-const fpPageCount = computed(() => Math.max(1, Math.ceil(fpFilteredEntries.value.length / FP_PAGE_SIZE)))
-const fpPageEntries = computed(() =>
-  fpFilteredEntries.value.slice((fpPage.value - 1) * FP_PAGE_SIZE, fpPage.value * FP_PAGE_SIZE))
-watch(fpQuery, () => { fpPage.value = 1 })
+// ---------------- 终端区全屏 + 文件面板宽度 ----------------
+const termArea = ref(null)
+// ---------- 撑满模式：终端区高度按实测位置算，不再用 100vh - 常数值 ----------
+const FILL_KEY = 'llmlens.term.fill'
+const fill = ref(localStorage.getItem(FILL_KEY) === '1')
+const bodyEl = ref(null)
+const fillH = ref(0)
 
-function fpJoin(base, name) {
-  return base === '/' ? `/${name}` : `${base}/${name}`
+function measureFill() {
+  if (!fill.value || !bodyEl.value) return
+  const top = bodyEl.value.getBoundingClientRect().top
+  // 底下留 12px，别让光标贴着浏览器视口边缘
+  fillH.value = Math.max(420, Math.floor(window.innerHeight - top - 12))
 }
-async function fpLoad() {
-  if (!dbId.value) return
-  fpLoading.value = true
-  fpQuery.value = ''
-  try {
-    const data = await http.get(`/hosts/${dbId.value}/files`, { params: { path: fpPath.value || '/' } })
-    fpEntries.value = data.entries || []
-    fpPage.value = 1
-  } catch { /* client 已提示 */ }
-  finally { fpLoading.value = false }
+
+function toggleFill() {
+  fill.value = !fill.value
+  localStorage.setItem(FILL_KEY, fill.value ? '1' : '0')
+  // 等 DOM 上 class 生效再量，否则量到的是旧布局
+  requestAnimationFrame(() => measureFill())
 }
-function fpOpen(e) {
-  if (e.is_dir) fpPath.value = fpJoin(fpPath.value, e.name)
-  else fpDownload(e)
-  if (e.is_dir) fpLoad()
-}
-function fpUp() {
-  if (fpPath.value === '/') return
-  const i = fpPath.value.lastIndexOf('/')
-  fpPath.value = i <= 0 ? '/' : fpPath.value.slice(0, i)
-  fpLoad()
-}
-// 收藏目录：按主机存 localStorage（个人收藏，不入库）
-function fpLoadFavs() {
-  try {
-    const all = JSON.parse(localStorage.getItem(FAVS_KEY) || '{}')
-    fpFavs.value = Array.isArray(all[dbId.value]) ? all[dbId.value] : []
-  } catch { fpFavs.value = [] }
-}
-function fpSaveFavs() {
-  try {
-    const all = JSON.parse(localStorage.getItem(FAVS_KEY) || '{}')
-    all[dbId.value] = fpFavs.value
-    localStorage.setItem(FAVS_KEY, JSON.stringify(all))
-  } catch { /* 忽略存储失败 */ }
-}
-function fpToggleFav() {
-  const p = fpPath.value || '/'
-  const i = fpFavs.value.indexOf(p)
-  if (i >= 0) { fpFavs.value.splice(i, 1); ElMessage.success(`已取消收藏 ${p}`) }
-  else { fpFavs.value.unshift(p); ElMessage.success(`已收藏 ${p}`) }
-  fpSaveFavs()
-}
-function fpGoFav(p) {
-  fpPath.value = p
-  fpLoad()
-}
-function fpRemoveFav(p) {
-  const i = fpFavs.value.indexOf(p)
-  if (i >= 0) fpFavs.value.splice(i, 1)
-  fpSaveFavs()
-}
-function pickFiles() { fileInput.value?.click() }
-async function onFilesPicked(ev) {
-  const files = [...(ev.target.files || [])]
-  ev.target.value = ''
-  if (!files.length) return
-  let okCount = 0
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i]
-    fpUploading.value++
-    fpUploadName.value = f.name
-    fpUploadPos.value = files.length > 1 ? `${i + 1}/${files.length}` : ''
-    fpUploadProgress.value = 0
-    try {
-      const fd = new FormData()
-      fd.append('path', fpPath.value || '/')
-      fd.append('file', f)
-      // timeout:0 —— 大文件上传可能超过默认 120s，不能中途掐断
-      await http.post(`/hosts/${dbId.value}/files/upload`, fd, {
-        timeout: 0,
-        onUploadProgress: (e) => {
-          if (e.total) fpUploadProgress.value = Math.min(100, Math.round((e.loaded / e.total) * 100))
-        },
-      })
-      fpUploadProgress.value = 100
-      okCount++
-    } catch { /* client 已提示 */ }
-    finally { fpUploading.value-- }
+
+watch([fill, () => props.active, () => props.hostId], () => requestAnimationFrame(measureFill))
+onMounted(() => {
+  window.addEventListener('resize', measureFill)
+  requestAnimationFrame(measureFill)
+})
+onBeforeUnmount(() => window.removeEventListener('resize', measureFill))
+
+const isFs = ref(false)
+async function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    try { await document.exitFullscreen() } catch { /* 浏览器可能已自行退出 */ }
+    return
   }
-  if (okCount === files.length) ElMessage.success(`已上传 ${okCount} 个文件到 ${fpPath.value}`)
-  else if (okCount > 0) ElMessage.warning(`成功 ${okCount}/${files.length} 个文件，其余失败`)
-  if (okCount > 0) fpLoad()
-}
-async function fpMkdir() {
-  let name
+  const el = termArea.value
+  if (!el) return
   try {
-    const { value } = await ElMessageBox.prompt(`在 ${fpPath.value} 下新建目录`, '新建目录', {
-      confirmButtonText: '创建', cancelButtonText: '取消',
-      inputValidator: (v) => (!v || !v.trim() ? '请输入目录名' : true),
-    })
-    name = value.trim()
-  } catch { return }
-  try {
-    await http.post(`/hosts/${dbId.value}/files/mkdir`, { path: fpJoin(fpPath.value, name) })
-    fpLoad()
-  } catch { /* client 已提示 */ }
+    await el.requestFullscreen({ navigationUI: 'hide' })
+  } catch (e) {
+    ElMessage.warning(`全屏失败：${e && e.message ? e.message : e}（浏览器策略或 iframe 限制）`)
+  }
 }
-async function fpDelete(e) {
-  const p = fpJoin(fpPath.value, e.name)
-  try {
-    await ElMessageBox.confirm(`将永久删除 ${p}${e.is_dir ? '（含其中所有内容）' : ''}，此操作不可撤销。`, '删除', {
-      type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消',
-    })
-  } catch { return }
-  try {
-    await http.delete(`/hosts/${dbId.value}/files`, { params: { path: p } })
-    ElMessage.success(`已删除 ${e.name}`)
-    fpLoad()
-  } catch { /* client 已提示 */ }
+function onFsChange() {
+  isFs.value = !!document.fullscreenElement
+  // 全屏/退出后终端容器尺寸变了：ResizeObserver 会重排 xterm，这里只负责按钮态
 }
-function fpDownload(e) {
-  // 直链 + token：浏览器原生下载管理器流式写盘（大文件不占内存、不阻塞页面）
-  const p = fpJoin(fpPath.value, e.name)
-  const token = encodeURIComponent(localStorage.getItem('llama_token') || '')
-  const a = document.createElement('a')
-  a.href = `/api/hosts/${dbId.value}/files/download?path=${encodeURIComponent(p)}&token=${token}`
-  a.download = e.name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
+
+// 文件面板宽度：按浏览器记忆，可拖
+const FP_W_KEY = 'llamalens.fpWidth'
+const FP_W_MIN = 320
+const FP_W_MAX = 900
+const FP_W_DEFAULT = 460
+const fpWidth = ref(FP_W_DEFAULT)
+function loadFpWidth() {
+  const v = parseInt(localStorage.getItem(FP_W_KEY) || '', 10)
+  if (Number.isFinite(v) && v >= FP_W_MIN && v <= FP_W_MAX) fpWidth.value = v
 }
-function fmtSize(n) {
-  if (n == null) return ''
-  if (n < 1024) return `${n} B`
-  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`
-  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`
-  return `${(n / 1024 ** 3).toFixed(2)} GB`
-}
-function fmtTime(ts) {
-  if (!ts) return ''
-  const d = new Date(ts * 1000)
-  const p = (x) => String(x).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+function startFpDrag(ev) {
+  ev.preventDefault()
+  const startX = ev.clientX
+  const startW = fpWidth.value
+  const move = (e) => {
+    // 面板在右侧：往左拖 = 变宽
+    const w = Math.min(FP_W_MAX, Math.max(FP_W_MIN, startW + (startX - e.clientX)))
+    fpWidth.value = w
+  }
+  const up = () => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+    try { localStorage.setItem(FP_W_KEY, String(fpWidth.value)) } catch { /* 忽略 */ }
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
 }
 
 // ---------------- 生命周期 ----------------
+// 文件面板自己会按 dbId/active 重载（FilePanel 内部 watch），这里只补两下：
+// 面板刚打开时立刻刷一次 + 换主机时把路径与缓存整体作废。
 onMounted(() => {
   resolveDbId()
   if (props.active) {
     load()
     if (!tabs.value.length) addTab()
-    if (filePanel.value) fpLoad()
+    if (filePanel.value) filePanelRef.value?.reload()
   }
 })
 watch(() => props.active, (a) => {
@@ -592,26 +495,23 @@ watch(() => props.active, (a) => {
       load()
       if (!tabs.value.length) addTab()
     }
-    if (filePanel.value && !fpEntries.value.length) fpLoad()
+    if (filePanel.value) filePanelRef.value?.reload()
   }
 })
-watch(filePanel, (v) => { if (v && dbId.value) fpLoad() })
 watch(() => props.hostId, () => {
-  // 切换主机：重建标签 + 重置文件面板
+  // 切换主机：重建标签 + 重置文件面板（路径/列表/du 缓存全部作废）
   tabs.value = []
   activeTabId.value = null
   sessStatus.value = {}
   sessPersist.value = {}
   for (const k in sessionRefs) delete sessionRefs[k]
   dbId.value = null
-  fpPath.value = '/'
-  fpEntries.value = []
-  fpFavs.value = []
+  filePanelRef.value?.reset()
   resolveDbId().then(() => {
     if (props.active) {
       load()
       if (!tabs.value.length) addTab()
-      if (filePanel.value) fpLoad()
+      if (filePanel.value) filePanelRef.value?.reload()
     }
   })
 })
@@ -636,6 +536,8 @@ watch(() => props.hostId, () => {
 .tt-close:hover { color: #ef4444; }
 .toolbar-spacer { flex: 1; }
 .term-body { display: flex; gap: 12px; align-items: stretch; height: calc(100vh - 190px); min-height: 420px; }
+/* 撑满模式：贴到视口左右（抵掉 .content 的 24px 内边距），高度由 JS 实测写入 */
+.term-body.fill { margin-left: -24px; margin-right: -24px; }
 .term-sessions { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .term-empty { position: relative; flex: 1; display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; border-radius: 10px; border: 1px solid var(--lc-border, #333); background: #161822; color: #aab; font-size: 13px; }
 .file-panel { width: 400px; flex-shrink: 0; display: flex; flex-direction: column; height: 100%; border: 1px solid var(--lc-border, #333); border-radius: 10px; overflow: hidden; background: var(--lc-bg, #fff); }
@@ -662,4 +564,32 @@ watch(() => props.hostId, () => {
 .fp-up-progress { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--lc-border, #eee); background: color-mix(in srgb, var(--lc-primary, #409eff) 6%, transparent); }
 .fp-up-label { font-size: 12px; color: var(--lc-text-muted, #666); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fp-up-bar { flex: 1; }
+
+/* ---------------- 显示设置浮层（字号 + 配色主题） ---------------- */
+.tdp { display: flex; flex-direction: column; gap: 8px; }
+.tdp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.tdp-label { font-size: 12px; color: var(--lc-text-muted, #888); }
+.tdp-sub { margin-top: 2px; }
+.tdp-fs { display: flex; align-items: center; gap: 6px; }
+.tdp-fs button {
+  background: transparent; color: var(--lc-text, #ddd); border: 1px solid var(--lc-border, #444);
+  border-radius: 5px; font-size: 12px; padding: 2px 8px; cursor: pointer; font-family: inherit;
+}
+.tdp-fs button:hover:not(:disabled) { color: var(--lc-primary, #409eff); border-color: var(--lc-primary, #409eff); }
+.tdp-fs button:disabled { opacity: .45; cursor: default; }
+.tdp-fs b { font-size: 12px; min-width: 44px; text-align: center; }
+.tdp-list { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; max-height: 250px; overflow-y: auto; }
+.tdp-item {
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid transparent;
+  border-radius: 5px; background: transparent; color: var(--lc-text, #ddd); font-size: 12px;
+  cursor: pointer; text-align: left; font-family: inherit;
+}
+.tdp-item:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 10%, transparent); }
+.tdp-item.on { border-color: var(--lc-primary, #409eff); background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
+.tdp-item span { white-space: nowrap; }
+.tdp-sw {
+  flex: none; width: 28px; height: 16px; border-radius: 3px; border: 1px solid;
+  font-size: 9px; line-height: 14px; text-align: center; font-style: normal;
+}
+.tdp-note { margin: 2px 0 0; font-size: 11px; line-height: 1.6; color: var(--lc-text-muted, #888); }
 </style>

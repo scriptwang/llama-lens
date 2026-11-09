@@ -1,14 +1,16 @@
 <template>
-  <div class="term-host-wrap">
+  <div class="term-host-wrap" :style="{ background: termBg, borderColor: termBorder }">
     <div ref="termHost" class="term-host" @contextmenu.prevent="onContextMenu" />
-    <div v-if="status === 'idle' || status === 'connecting'" class="term-overlay">
+    <div v-if="status === 'idle' || status === 'connecting'" class="term-overlay"
+         :style="{ background: overlayBg, color: termFg }">
       <span v-if="status === 'connecting'">正在连接 {{ hostLabel || '服务器' }} …</span>
       <template v-else>
         <span>终端未连接</span>
         <el-button size="small" type="primary" @click="connect">连接</el-button>
       </template>
     </div>
-    <div v-else-if="status === 'error' || status === 'closed'" class="term-overlay">
+    <div v-else-if="status === 'error' || status === 'closed'" class="term-overlay"
+         :style="{ background: overlayBg, color: termFg }">
       <span>{{ status === 'error' ? (errMsg || '连接失败') : '会话已结束' }}</span>
       <el-button size="small" type="primary" @click="reconnect">重新连接</el-button>
     </div>
@@ -16,31 +18,25 @@
 </template>
 
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { ClipboardAddon } from '@xterm/addon-clipboard'
 import '@xterm/xterm/css/xterm.css'
-import { themeState, isDarkTheme } from '../theme'
+import { termDisplay, resolveTermTheme } from '../termTheme'
 
-// xterm 配色随明暗主题切换（浅色主题下终端不再是黑块，与整体浅色一致）
-const XTERM_DARK = {
-  background: '#161822',
-  foreground: '#d8dce8',
-  cursor: '#7aa2f7',
-  selectionBackground: '#3d4466',
-}
-const XTERM_LIGHT = {
-  background: '#f6f8fa',
-  foreground: '#24292f',
-  cursor: '#0969da',
-  selectionBackground: 'rgba(9, 105, 218, 0.22)',
-}
-function xtermTheme() {
-  return isDarkTheme(themeState.id) ? XTERM_DARK : XTERM_LIGHT
-}
+// 配色与字号来自【终端 · Aa 显示】设置（termTheme.js）：
+// palette=auto 时跟随面板主题（含明暗），否则用用户选的固定配色。
+// computed 自动跟踪 themeState.id 与 termDisplay.palette，改哪边都会实时重绘。
+const termTheme = computed(() => resolveTermTheme())
+const termBg = computed(() => termTheme.value.background || '#161822')
+const termFg = computed(() => termTheme.value.foreground || '#d8dce8')
+const termBorder = computed(() => termTheme.value.selectionBackground || '#333')
+// 浮层用主题背景 + 不透明度（hex 直接加 d9 = 85% 不透明；非 hex 原样透传）
+const overlayBg = computed(() =>
+  /^#[0-9a-fA-F]{6}$/.test(termBg.value) ? `${termBg.value}d9` : termBg.value)
 
 // 单个终端会话：独立 xterm + 独立 WS（后端每个连接开独立 SSH shell，互不干扰）
 const props = defineProps({
@@ -73,9 +69,9 @@ function initTerm() {
   if (term || !termHost.value) return
   term = new Terminal({
     cursorBlink: true,
-    fontSize: 14,
+    fontSize: termDisplay.fontSize,
     fontFamily: 'ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace',
-    theme: xtermTheme(),
+    theme: termTheme.value,
     scrollback: 5000,
     allowProposedApi: true,
   })
@@ -142,6 +138,15 @@ function connect() {
 }
 
 function reconnect() { connect() }
+// 重新计算尺寸并把 cols/rows 同步给远端 pty（字号变化、标签切回可见时都要）
+function refit() {
+  try {
+    fit?.fit()
+    if (ws && ws.readyState === WebSocket.OPEN && term) {
+      ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
+    }
+  } catch { /* 隐藏/未连接时忽略 */ }
+}
 function clearTerm() { term?.clear() }
 // 关闭标签时通知后端杀 tmux 会话（WS 断开本身不杀，刷新后要重连恢复）
 function kill() {
@@ -251,19 +256,18 @@ watch(() => props.dbId, (v) => {
   if (v && (status.value === 'idle' || status.value === 'error' || status.value === 'closed')) connect()
 })
 // 主题切换时实时更新 xterm 配色（无需重建终端）
-watch(() => themeState.version, () => {
-  if (term) term.options.theme = xtermTheme()
+watch(termTheme, (t) => { if (term) term.options.theme = t })
+// 字号实时生效：换完必须重新 fit，并把新的 cols/rows 告诉远端 pty（否则 vim/top 排版错位）
+watch(() => termDisplay.fontSize, (n) => {
+  if (!term) return
+  term.options.fontSize = n
+  refit()
 })
 watch(() => props.active, (a) => {
   if (a) {
     nextTick(() => {
       initTerm()
-      try {
-        fit?.fit()
-        if (ws && ws.readyState === WebSocket.OPEN && term) {
-          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
-        }
-      } catch { /* 忽略 */ }
+      refit()
     })
   } else {
     closePasteBox()
