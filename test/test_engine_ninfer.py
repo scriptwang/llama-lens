@@ -47,6 +47,8 @@ llamacpp:tokens_predicted_total 403397
 ninfer:draft_accepted_tokens_total 289837
 ninfer:draft_tokens_total 489625
 ninfer:requests_total 523
+ninfer:reused_prompt_tokens_total 28544346
+ninfer:context_cache_exhausted_requests_total 0
 ninfer:uptime_seconds 24201.941349416
 """
 
@@ -67,6 +69,8 @@ llamacpp:tokens_predicted_total 403697
 ninfer:draft_accepted_tokens_total 290037
 ninfer:draft_tokens_total 490125
 ninfer:requests_total 524
+ninfer:reused_prompt_tokens_total 28546346
+ninfer:context_cache_exhausted_requests_total 0
 ninfer:uptime_seconds 24203.941349416
 """
 
@@ -87,6 +91,8 @@ llamacpp:tokens_predicted_total 403397
 ninfer:draft_accepted_tokens_total 289837
 ninfer:draft_tokens_total 489625
 ninfer:requests_total 523
+ninfer:reused_prompt_tokens_total 28544346
+ninfer:context_cache_exhausted_requests_total 0
 ninfer:uptime_seconds 24204.941349416
 """
 
@@ -194,6 +200,56 @@ def test_counter_reset_does_not_produce_negative_speed():
     assert e.state["gen_speed_tps"] == 150.0
 
 
+# 空闲快照（2026-10-09 tvai 空闲态实抓形态）：running/waiting 均为 0，
+# 完成型计数器与 METRICS_1 完全一致（窗口内无新完成），但 gauge 仍是
+# 开机以来的累计平均值（永不衰减）。必须写 0，不能把历史平均冒充当前速度。
+METRICS_IDLE = """\
+llamacpp:kv_cache_tokens 124544
+llamacpp:kv_cache_usage_ratio 0.973
+llamacpp:n_decode_total 111032
+llamacpp:predicted_tokens_seconds 123.76860051160294
+llamacpp:prompt_seconds_total 984.76458320200015
+llamacpp:prompt_tokens_seconds 1417.0391825654822
+llamacpp:prompt_tokens_total 1395450
+llamacpp:requests_deferred 0
+llamacpp:requests_processing 0
+llamacpp:tokens_predicted_seconds_total 3259.2838436609995
+llamacpp:tokens_predicted_total 403397
+ninfer:draft_accepted_tokens_total 289837
+ninfer:draft_tokens_total 489625
+ninfer:requests_total 523
+ninfer:uptime_seconds 24300.0
+"""
+
+
+def test_idle_engine_reports_zero_not_lifetime_average():
+    """空闲（队列空 + 窗口无完成）→ 速度写 0；gauge 是累计平均，永不衰减。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))          # 基线（processing=1）
+    e._apply_metrics(parse(METRICS_IDLE))       # 队列清空，完成型计数器原地不动
+    assert e.state["gen_speed_tps"] == 0.0
+    assert e.state["prompt_speed_tps"] == 0.0
+
+
+def test_idle_without_baseline_is_zero():
+    """首轮就空闲：没有基线也不得退回累计平均 gauge。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_IDLE))
+    assert e.state["gen_speed_tps"] == 0.0
+    assert e.state["prompt_speed_tps"] == 0.0
+
+
+def test_completion_wins_over_idle_gate():
+    """完成瞬间（Δ>0）优先于空闲门控：刚完成请求的窗口吞吐不被写 0 吞掉。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))
+    done = (METRICS_2.replace("llamacpp:requests_deferred 3", "llamacpp:requests_deferred 0")
+                    .replace("llamacpp:requests_processing 2", "llamacpp:requests_processing 0"))
+    e._apply_metrics(parse(done))               # 请求刚完成，队列已排空
+    assert e.state["gen_speed_tps"] == 150.0    # 300 tok / 2.0 计算秒
+    assert e.state["prompt_speed_tps"] == 1000.0
+
+
 # ---------------------------------------------------------------- 队列 / KV / 投机
 def test_queue_kv_and_speculative_parsed():
     e = _engine()
@@ -227,6 +283,71 @@ def test_kv_capacity_unknown_when_ratio_zero():
     e._apply_metrics(parse("llamacpp:kv_cache_tokens 0\nllamacpp:kv_cache_usage_ratio 0\n"))
     kv = e.state["kv"]
     assert kv["used"] == 0 and kv["total"] is None and kv["pct"] == 0.0
+
+
+# ---------------------------------------------------------------- 缓存命中率 / 准入压力
+def test_cache_hit_rate_window_then_cumulative():
+    """命中率 = reused/(reused+evaluated)；窗口差分优先，无新完成退回累计比值。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))
+    e._apply_metrics(parse(METRICS_2))
+    # Δreused 2000 / (Δreused 2000 + Δevaluated 2000)
+    assert e.state["cache_hit_rate"] == 0.5
+    e._apply_metrics(parse(METRICS_3))          # 无新完成 → 累计比值
+    # 28544346 / (28544346 + 1395450)
+    assert e.state["cache_hit_rate"] == 0.9534
+
+
+def test_kv_exhausted_delta_is_admission_harm_signal():
+    """exhausted 计数器增量 = 因池内放不下面失败的请求数（KV 池告警的权威依据）。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))                       # 基线 exhausted=0
+    m2 = METRICS_1.replace("ninfer:context_cache_exhausted_requests_total 0",
+                           "ninfer:context_cache_exhausted_requests_total 2")
+    e._apply_metrics(parse(m2))
+    assert e.state["kv"]["exhausted_delta"] == 2
+    e._apply_metrics(parse(m2))                                # 计数器原地不动 → 无新增失败
+    assert e.state["kv"]["exhausted_delta"] == 0
+
+
+def test_snapshot_block_exposes_cache_fields():
+    """cache_hit_rate 在引擎块顶层（与 sglang 同键），exhausted_delta 在 ctx/kv 块内。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))
+    e._apply_metrics(parse(METRICS_2))
+    b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
+    assert b["cache_hit_rate"] == 0.5
+    assert b["ctx"]["exhausted_delta"] == 0 and b["kv"]["exhausted_delta"] == 0
+
+
+# ---------------------------------------------------------------- 进程参数补充（仿 free 展示的数据源）
+NINFER_CMDLINE = ("/root/ninfer-gsq/build/apps/ninfer-serve /share/models/x.ninfer "
+                  "--max-context 128000 --kv-capacity 128000 --max-concurrency 2 "
+                  "--prefill-chunk 1024 --kv-dtype rk4v4 --spec mtp --draft-tokens 4")
+
+
+def test_parse_proc_flags():
+    from backend.engine.ninfer import parse_proc_flags
+    pf = parse_proc_flags(NINFER_CMDLINE)
+    assert pf == {"max-context": 128000, "kv-capacity": 128000, "max-concurrency": 2}
+    assert parse_proc_flags("") == {}
+
+
+def test_build_block_enriches_from_cmdline():
+    """--max-concurrency → queue.max_running（任务卡「0 / 2」）；
+    --kv-capacity → 池精确容量（优先于 used/ratio 反推）；exhausted_total 累计展示。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))     # ratio=1 → used/ratio 反推 total=128000
+    hm = {"process": {"cmdline": NINFER_CMDLINE}}
+    b = e.snapshot_block(hm, 150.0, 1000.0, "metrics")
+    assert b["queue"]["max_running"] == 2
+    assert b["ctx"]["total"] == 128000
+    # ratio 精度有限（0.973）：cmdline 容量下 pct/remaining 按精确值重算
+    e._apply_metrics(parse(METRICS_IDLE))  # kv 124544 / ratio 0.973
+    b2 = e.snapshot_block(hm, 0.0, 0.0, "metrics")
+    assert b2["ctx"]["total"] == 128000
+    assert b2["ctx"]["remaining"] == 128000 - 124544
+    assert b2["ctx"]["pct"] == 97.3
 
 
 def test_no_max_context_metric_and_no_fabricated_field():
@@ -276,7 +397,7 @@ def test_ring_extras_use_persisted_series_names():
     e._apply_metrics(parse(METRICS_2))
     extras = e.ring_extras()
     assert extras and set(extras) <= set(ENGINE_SERIES)
-    assert extras["mtp_acceptance"] == 40.0     # 窗口 accept_rate 0.4 → 百分比
+    assert extras["mtp_acceptance"] == 0.4      # 窗口 accept_rate；序列口径是 0–1 比值（前端 ×100）
     assert extras["accept_length"] == 3.0
 
 
