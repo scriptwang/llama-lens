@@ -18,7 +18,8 @@ const props = defineProps({
   activeId: Number,
   maxSessions: Number,
 })
-const emit = defineEmits(['split', 'close', 'pick', 'status', 'persist', 'focus'])
+// layout：分屏比例变了（拖完分隔条）。必须往上传，TerminalTab 才会写 localStorage
+const emit = defineEmits(['split', 'close', 'pick', 'status', 'persist', 'focus', 'layout'])
 
 // 会话实例注册表（TerminalTab provide）：供关闭杀会话 / 清屏 / 重连 / 粘贴调用
 const registry = inject('termRegistry', null)
@@ -36,7 +37,7 @@ function tmuxNameOf(id) {
 let drag = null
 function startDrag(e) {
   const container = e.currentTarget.parentElement
-  drag = { node: props.node, dir: props.node.dir, rect: container.getBoundingClientRect() }
+  drag = { node: props.node, dir: props.node.dir, rect: container.getBoundingClientRect(), moved: false }
   try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
   e.preventDefault()
 }
@@ -45,11 +46,16 @@ function onDrag(e) {
   const r = drag.rect
   let ratio = drag.dir === 'h' ? (e.clientX - r.left) / r.width : (e.clientY - r.top) / r.height
   ratio = Math.min(0.85, Math.max(0.15, ratio))
+  if (Math.abs(ratio - drag.node.ratio) > 1e-4) drag.moved = true
   drag.node.ratio = ratio
 }
 function endDrag(e) {
+  // 关键：比例是就地改的响应式对象，光改不存 → 刷新后 load() 又把旧比例读回来
+  //（2026-11-09 实测：分隔条拖到 6:4，刷新打回 5:5）。松手时往上传一层让父级落盘。
+  const moved = drag && drag.moved
   if (drag && e.currentTarget) { try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* ignore */ } }
   drag = null
+  if (moved) emit('layout')
 }
 </script>
 
@@ -61,7 +67,8 @@ function endDrag(e) {
                  :host-label="hostLabel" :active-id="activeId" :max-sessions="maxSessions"
                  @split="(n, d) => emit('split', n, d)" @close="(n) => emit('close', n)"
                  @pick="(n, v) => emit('pick', n, v)" @status="(e) => emit('status', e)"
-                 @persist="(e) => emit('persist', e)" @focus="(id) => emit('focus', id)" />
+                 @persist="(e) => emit('persist', e)" @focus="(id) => emit('focus', id)"
+                 @layout="() => emit('layout')" />
     </div>
     <div class="sp-divider" :class="node.dir === 'h' ? 'div-h' : 'div-v'"
          :title="node.dir === 'h' ? '拖动调整左右宽度' : '拖动调整上下高度'"
@@ -71,7 +78,8 @@ function endDrag(e) {
                  :host-label="hostLabel" :active-id="activeId" :max-sessions="maxSessions"
                  @split="(n, d) => emit('split', n, d)" @close="(n) => emit('close', n)"
                  @pick="(n, v) => emit('pick', n, v)" @status="(e) => emit('status', e)"
-                 @persist="(e) => emit('persist', e)" @focus="(id) => emit('focus', id)" />
+                 @persist="(e) => emit('persist', e)" @focus="(id) => emit('focus', id)"
+                 @layout="() => emit('layout')" />
     </div>
   </div>
   <!-- 终端面板节点 -->
