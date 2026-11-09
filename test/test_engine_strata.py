@@ -362,6 +362,43 @@ def test_idle_engine_does_not_invent_ctx_from_stale_slot_row():
     assert e.state["requests"]["running"] == 0
 
 
+def test_backfilled_values_follow_slots_instead_of_freezing():
+    """兜底值每轮重算：第一版用 `is None` 守卫，空闲时写死的 running=0 会永久冻结，
+    槽位开跑后「运行中」还是 0，ctx 也一直挂着上次忙时的旧值。"""
+    http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158_IDLE, slots=SLOTS_IDLE_STALE)
+    e = _engine(http)
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    assert e.state["requests"]["running"] == 0
+    assert e.state["ctx"]["used"] is None
+
+    http.metrics = METRICS_0158                 # 引擎开跑（/slots 只有慢采会更新，30s 一次）
+    http.slots = SLOTS_BUSY
+    asyncio.run(e._fast_cycle())
+    assert e.state["requests"]["running"] == 0  # 槽位表还是上一轮的慢采结果
+    asyncio.run(e._slow_cycle())
+    assert e.state["requests"]["running"] == 1
+    assert e.state["ctx"]["used"] == 107984
+
+    http.metrics = METRICS_0158_IDLE            # 又空了
+    http.slots = SLOTS_IDLE_STALE
+    asyncio.run(e._slow_cycle())
+    assert e.state["requests"]["running"] == 0
+    assert e.state["ctx"]["used"] is None
+    assert e.state["ctx"]["pct"] is None
+
+
+def test_engine_reported_summary_is_never_overridden():
+    """老形状（live 自带 slots/running）时兜底必须闭嘴，别把引擎自报值改掉。"""
+    http = FakeHttp(health=HEALTH_OK, metrics=METRICS_BUSY,
+                    slots=[{"id": 0, "n_ctx": 262144, "is_processing": False,
+                            "n_prompt_tokens": 1}])
+    e = _engine(http)
+    asyncio.run(e._fast_cycle())
+    assert e.state["requests"]["running"] == 1          # live.running，不是槽位计数
+    assert e.state["ctx"]["used"] == 67453 + 900 + 130602
+
+
 def test_speculative_accept_rate_window_then_cumulative():
     e = _engine()
     e._apply_metrics(METRICS_IDLE, 0.0)

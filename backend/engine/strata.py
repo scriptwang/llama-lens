@@ -156,27 +156,36 @@ def merge_slot_rows(metrics_slots: List[Dict[str, Any]],
     return [rows[i] for i in sorted(order)]
 
 
-def fill_from_slot_rows(st: Dict[str, Any]) -> None:
+def fill_from_slot_rows(st: Dict[str, Any], has_running: bool = False,
+                        has_ctx: bool = False) -> None:
     """Strata 0.1.58 兜底：用合并后的槽位表补上 /metrics 没给的汇总值。
 
     2026-11-10 全键名核对：0.1.58 的 /metrics 里 live 已经没有 slots / running / parallel，
     engine 里也没有 batch_slots，只剩当前请求的聚合（state/queued/tok_s/prompt_total…）。
     老写法遇到缺失键一律留 None，结果是活跃槽明明在跑，面板上「上下文占用」「运行中」显示「—」。
 
-    只补 None，不覆盖引擎自己报的值；并且只信 is_processing 的槽：
-    空闲槽照样报 n_prompt_tokens（实测 state=idle 时仍是 126812），那是上一段对话的残留，
-    拿它累加会在机器空闲时画出 48% 的幽灵占用。
+    has_running / has_ctx 表示「本轮 /metrics 自己给了这个值」，给了就不越权（见调用处）。
+    没给就必须每轮按当前槽位重算，不能只补一次：实测第一版用 `is None` 当守卫，结果
+    空闲时写入的 running=0 会永久冻结，槽位开跑后「运行中」还是 0；ctx 则会一直挂着
+    上一次忙时的旧值。所以这里既写也清。
+
+    只信 is_processing 的槽：空闲槽照样报 n_prompt_tokens（实测 state=idle 时仍是 126812），
+    那是上一段对话的残留，拿它累加会在机器空闲时画出 48% 的幽灵占用。
     prefilling 需要 reading/decoding 状态，/slots 没有该字段，所以继续不猜（保持 None）。
+    忙时只拿到 prompt 部分（/slots 不报已生成的 output），占用因此略低——宁缺不假。
     """
     rows = [s for s in (st.get("slots") or []) if isinstance(s, dict)]
-    if not rows:
-        return
     active = [s for s in rows if s.get("is_processing")]
     req = st["requests"]
-    if req.get("running") is None:
+    if not has_running:
         req["running"] = len(active)
     ctx = st["ctx"]
-    if ctx.get("used") is not None or not active:
+    if has_ctx:
+        return
+    if not active:
+        ctx["used"] = None
+        ctx["pct"] = None
+        ctx["remaining"] = None
         return
     used = 0
     counted = False
@@ -190,11 +199,17 @@ def fill_from_slot_rows(st: Dict[str, Any]) -> None:
             used += held
             counted = True
     if not counted:
+        ctx["used"] = None
+        ctx["pct"] = None
+        ctx["remaining"] = None
         return
     ctx["used"] = used
     if ctx.get("total"):
         ctx["pct"] = round(ctx["used"] / ctx["total"] * 100.0, 1)
         ctx["remaining"] = max(0, ctx["total"] - ctx["used"])
+    else:
+        ctx["pct"] = None
+        ctx["remaining"] = None
 
 
 class StrataEngine(EngineAdapter):
@@ -229,6 +244,9 @@ class StrataEngine(EngineAdapter):
         # totals 基线（开机累计，进程重启 → 归零 → counter_delta 返回 None → 换基线）
         self._totals_base: Dict[str, float] = {}
         self._slot_api: List[Dict[str, Any]] = []      # /slots 慢采结果
+        # 最近一轮 /metrics 是否自带汇总值（0.1.58 起都是 False，兜底才接管）
+        self._metrics_has_running: bool = False
+        self._metrics_has_slots: bool = False
         self._model_name: str = ""
         self._warned: set = set()
 
@@ -375,7 +393,10 @@ class StrataEngine(EngineAdapter):
 
         # --- 槽位明细：/metrics 快采 + /slots 慢采合并 ---
         st["slots"] = merge_slot_rows(slots_view, self._slot_api)
-        fill_from_slot_rows(st)
+        # 本轮引擎自己给了哪些汇总值，决定了 /slots 兜底能不能越权（见 fill_from_slot_rows）
+        self._metrics_has_running = live.get("running") is not None
+        self._metrics_has_slots = bool(slots_view)
+        fill_from_slot_rows(st, self._metrics_has_running, self._metrics_has_slots)
 
         # --- 累计计数器窗口差分（totals 缺失时整体跳过，不做半套推断）---
         d_out = counter_delta(self._totals_base.get("output_tokens"), _as_float(totals.get("output_tokens")))
@@ -505,7 +526,8 @@ class StrataEngine(EngineAdapter):
             # 快采可能先跑过一轮：立刻并入，不必等下一个 1s 周期
             live_slots = [s for s in self.state["slots"] if isinstance(s, dict)]
             self.state["slots"] = merge_slot_rows(live_slots, self._slot_api)
-            fill_from_slot_rows(self.state)
+            fill_from_slot_rows(self.state, self._metrics_has_running,
+                                self._metrics_has_slots)
 
     # ------------------------------------------------------------------
     def speeds(self) -> Tuple[float, float, str]:

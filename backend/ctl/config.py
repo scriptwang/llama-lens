@@ -59,8 +59,8 @@ def _ui_config() -> dict:
             "playground": _bool(tabs.get("playground"), True),
             "terminal": _bool(tabs.get("terminal"), True),
             "files": _bool(tabs.get("files"), True),
-            "requests": _bool(tabs.get("requests"), True),
-            "api": _bool(tabs.get("api"), True),
+            # 不再有 requests / api 两个键：请求历史与接入/API Keys 已并入主机详情
+            # 与集群视角，前端 TAB_DEFS 里也没有这两个 key（写了也不会被读）。
             "gateway": _bool(tabs.get("gateway"), True),
             "power": _bool(tabs.get("power"), True),
         },
