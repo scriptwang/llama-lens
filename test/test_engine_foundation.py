@@ -11,10 +11,12 @@ from backend.engine import spec as spec_mod
 from backend.engine import prom
 from backend.engine.caps import (
     ALL_CAPS, CAP_CHAT_PROXY, CAP_CONTEXT, CAP_METRICS_SCRAPE, CAP_MODEL_INVENTORY,
-    CAP_ONLINE, CAP_QUEUE, CAP_SLOTS, CAP_SPEED, CAP_TASK_LOG, validate_caps,
+    CAP_ONLINE, CAP_QUEUE, CAP_SLOTS, CAP_SPEED, CAP_SPECULATIVE, CAP_TASK_LOG, validate_caps,
 )
-from backend.engine.httpbase import PollRunner, auth_headers, base_url
-from backend.engine.spec import SPECS, default_port, get_spec, known_types
+from backend.engine.httpbase import (
+    PollRunner, auth_headers, backoff_delay, base_url, is_permanent_status,
+)
+from backend.engine.spec import SPECS, SRC_JSON, default_port, get_spec, known_types
 
 
 # ---------- 规格注册表 ----------
@@ -72,6 +74,7 @@ def test_capability_matrix_key_differences():
     ninfer = get_spec("ninfer").capabilities
     vllm = get_spec("vllm").capabilities
     strata = get_spec("strata").capabilities
+    basalt = get_spec("basalt").capabilities
 
     assert CAP_SLOTS in llama and CAP_SLOTS not in sglang      # 只有 llama 有槽位明细
     assert CAP_TASK_LOG in llama and CAP_TASK_LOG not in sglang
@@ -80,11 +83,19 @@ def test_capability_matrix_key_differences():
     assert CAP_METRICS_SCRAPE not in llama and CAP_METRICS_SCRAPE not in sglang
     assert CAP_MODEL_INVENTORY in llama and CAP_MODEL_INVENTORY in ninfer
     assert CAP_MODEL_INVENTORY not in sglang and CAP_MODEL_INVENTORY not in vllm
-    # 5 类引擎都能做 OpenAI 兼容试玩
-    for caps in (llama, sglang, ninfer, vllm, strata):
+    # 全部引擎都能做 OpenAI 兼容试玩
+    for caps in (llama, sglang, ninfer, vllm, strata, basalt):
         assert CAP_CHAT_PROXY in caps
-    # strata 观测面未探明 → 能力集保守（不猜数据）
-    assert CAP_SPEED not in strata and CAP_CONTEXT not in strata
+    # strata/basalt 的观测面 2026-11-09 在 2080ai 实抓确认（/metrics JSON + /slots）
+    # → 速度/上下文/槽位/队列/投机都声明；任务级日志是 [server] key=value 行，
+    #   无解析器 → 不声明 task_log；/metrics 是 JSON 不是 Prometheus → 不声明 metrics_scrape
+    assert CAP_SPEED in strata and CAP_CONTEXT in strata
+    assert CAP_SLOTS in strata and CAP_QUEUE in strata and CAP_SPECULATIVE in strata
+    assert CAP_TASK_LOG not in strata and CAP_METRICS_SCRAPE not in strata
+    assert basalt == strata
+    assert get_spec("strata").metrics_source == SRC_JSON
+    assert get_spec("strata").probe.path == "/health"      # 免 key 在线判据
+    assert get_spec("strata").model_switchable is False    # pack+config，改 -m 不适用
 
 
 def test_model_switch_only_where_safe():
@@ -187,6 +198,55 @@ def test_poll_runner_backoff_is_bounded_exponential():
     assert seq == [2, 4, 8, 16, 30, 30, 30, 30]
     r._fails = 0
     assert r.backoff() == 1.0
+
+
+def test_backoff_delay_never_faster_than_interval():
+    """退避只能拉长、不能缩短节奏：慢循环 interval 可大于 30s cap。
+
+    2026-11-08 实测：SGLang 端口拒连时按 1s 猛撞 4.4 万次，等于把"重连"做成了
+    DDoS 自己。修好后同一故障最多 30s 一次探测。
+    """
+    assert backoff_delay(1.0, 0) == 1.0
+    assert backoff_delay(1.0, 1) == 2.0
+    assert backoff_delay(1.0, 5) == 30.0      # 1*32 → 被 cap 30 夹住
+    assert backoff_delay(1.0, 500) == 30.0    # 计数再大也不无限翻倍
+    assert backoff_delay(20.0, 1) == 30.0     # 20*2=40 → cap 30
+    assert backoff_delay(60.0, 3) == 60.0     # interval 60 > cap：保持 60，不加速
+    assert backoff_delay(60.0, 0) == 60.0
+    assert backoff_delay(1.0, 2, cap=10.0) == 4.0
+
+
+def test_permanent_status_only_auth():
+    """401/403 = 改配置才会好；5xx/连接错误 = 瞬态，需退避重试。"""
+    assert is_permanent_status(401)
+    assert is_permanent_status(403)
+    assert not is_permanent_status(500)
+    assert not is_permanent_status(404)
+    assert not is_permanent_status(None)
+
+
+def test_poll_runner_backs_off_on_false_and_keeps_loops_independent():
+    """回调返回 False 也要退避；慢循环的成功不得清零快循环的退避计数。
+
+    旧实现里两循环共用 _fails，30s 一次的慢循环成功会把快循环累积的退避打回
+    1s，等于永远退不起来（2026-11-08 复查发现）。
+    """
+    async def fast():
+        return False
+
+    async def slow():
+        return True
+
+    async def main():
+        r = PollRunner(fast, slow, fast_interval=0.01, slow_interval=5.0, label="t")
+        await r.start()
+        await asyncio.sleep(0.15)
+        await r.stop()
+        return r
+
+    r = asyncio.run(main())
+    assert r._fails >= 3          # False 被计为失败并累积
+    assert r._fails_slow == 0     # 慢循环成功不受快循环牵连
 
 
 def test_poll_runner_survives_raising_cycle():

@@ -10,7 +10,10 @@
   GET /v1/models；进程 ninfer-serve；默认端口 8080；制品 .ninfer；Chat 响应带 llama.cpp 兼容 timings
 - vLLM：/v1/models、/metrics（vllm:* 指标族）
 - Strata（Niko1221/Strata）：默认端口 8080、/v1 + /v1/messages + /v1/responses、日志 strata-<model>.log；
-  观测端点面未公开确认 → 能力集保守，待实机探测后扩充（不猜）
+  2026-11-09 2080ai 实抓：/health 免 key（含 service 自证）、/metrics 是 JSON（engine/live/requests/totals）、
+  /slots /props /v1/models 需 Bearer key、进程 strata-host
+- Basalt（jesdga95/basalt，fork 自 Strata）：同一 serve 层（源码 handler.py/service.py 与 Strata 同形），
+  /health 的 service=basalt；需 Blackwell(sm_120)，本仓库未实机验证
 兼容 Python 3.9。
 """
 from dataclasses import dataclass, field
@@ -27,7 +30,7 @@ SRC_JSON = "json"              # 引擎专属 JSON 端点（llama /slots、sglan
 SRC_PROMETHEUS = "prometheus"  # GET /metrics 计数器/仪表
 SRC_LOG = "log"                # 日志解析（journal 或文件）
 SRC_RESPONSE = "response"      # 响应内 timings 扩展（ninfer/llama.cpp）
-SRC_UNKNOWN = "unknown"        # 未探明（strata 当前状态）
+SRC_UNKNOWN = "unknown"        # 未探明（新接入引擎的初始状态，探测后改 SRC_JSON 等）
 
 
 @dataclass(frozen=True)
@@ -147,17 +150,48 @@ SPECS: Dict[str, EngineSpec] = {
         type="strata",
         display="Strata",
         default_port=8080,
-        # 观测端点面未公开确认；/v1/models 是最保守的可达性判据（OpenAI 兼容一定在）
-        probe=Probe(path="/v1/models"),
+        # 2026-11-09 2080ai.lan:8080（Strata 0.1.58）实抓：/health 免 key 返回
+        # {"status":"ok",…,"service":"strata"}；/v1/models /slots /props /metrics 均需 Bearer key
+        probe=Probe(path="/health", json_field="status", json_equals="ok"),
         info=Probe(path="/v1/models"),
-        process=ProcessSpec(cmdline="strata"),
+        ctx_kind=CTX_KIND_CTX,
+        process=ProcessSpec(comm="strata-host", cmdline="strata"),
         unit_hint="strata.service",
-        metrics_source=SRC_UNKNOWN,
-        capabilities=frozenset({CAP_ONLINE, CAP_MODEL_INFO, CAP_CHAT_PROXY}),
-        model_globs=(".gguf",),
+        metrics_source=SRC_JSON,
+        capabilities=frozenset({
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_SLOTS, CAP_QUEUE,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY,
+        }),
+        # 模型是「pack 目录 + GGUF 分片」，没有可改写 -m 的单文件（切换 = 改 Strata config）
+        model_globs=(),
         model_switchable=False,
         log_glob="strata-*.log",
-        notes="能力集保守：需实机探测 /slots /metrics 是否存在后再扩充（不猜）",
+        notes="实机验证（2026-11-09 2080ai，unit strata-iq3-2p，--parallel 2）：/metrics 是 JSON"
+              "（engine/live/requests/totals），非 Prometheus；任务级日志是 [server] key=value 行，"
+              "无对应解析器 → 不声明 task_log",
+    ),
+    "basalt": EngineSpec(
+        type="basalt",
+        display="Basalt",
+        default_port=8080,
+        # 依据 jesdga95/basalt@main 源码（README 明说 fork 自 Strata）：serve/handler.py 路由 =
+        # /health /api/health /metrics /slots /props /status /v1/models /models /v1/status；
+        # serve/service.py::metrics 形态同 Strata。/health 的 service=basalt 为免凭据自证。
+        probe=Probe(path="/health", json_field="status", json_equals="ok"),
+        info=Probe(path="/v1/models"),
+        ctx_kind=CTX_KIND_CTX,
+        process=ProcessSpec(comm="basalt-host", cmdline="basalt serve"),
+        unit_hint="basalt.service",
+        metrics_source=SRC_JSON,
+        capabilities=frozenset({
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_SLOTS, CAP_QUEUE,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY,
+        }),
+        model_globs=(".basalt",),
+        model_switchable=False,
+        log_glob="basalt*.log",
+        notes="fork 自 Strata，HTTP 面同源（2026-11-09 读源码 serve/handler.py + service.py）；"
+              "需 Blackwell(sm_120)+CUDA13，本仓库未实机验证 → 字段缺失一律按 None 处理（不猜）",
     ),
 }
 

@@ -3,6 +3,7 @@ queue 告警、DB 行→HostConfig 映射、引擎字段校验、/health engine 
 history accept_length 持久化与迁移。全部 mock HTTP/SSH，无真实网络。
 """
 import asyncio
+import logging
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from backend.alerts import evaluate_alerts
 from backend.config import (DEFAULT_THRESHOLDS, EngineCfg, HostConfig, LlamaCfg,
                             LogCfg, SshCfg)
 from backend.engine import create_engine
+from backend.engine.httpbase import AUTH_RETRY_S
 from backend.engine.llama_cpp import LlamaCppEngine
 from backend.engine.sglang import SglangEngine
 from backend.history import HistoryStore
@@ -297,6 +299,45 @@ def test_sglang_offline_and_recovery():
         assert (True, "SGLang") in eng.events.calls
 
     asyncio.run(scenario())
+
+
+def test_sglang_auth_failure_backs_off_and_logs_once(caplog):
+    """401：只报一次 + 立刻降到 AUTH_RETRY_S 复查；连接类失败走指数退避。
+
+    2026-11-08 实测：ai 的 SGLang 端口拒连，按 1s 连撞 4.4 万次；缺 Engine API Key
+    时同样按 interval 猛撞。永久性错误的正确节奏是"慢复查"，因为唯一能修好它的是人。
+    """
+    eng = create_engine(_cfg(), _Events(), None, None)
+    eng._interval = 0.01
+    eng._slow_interval = 3600.0
+
+    async def run_with(client, secs):
+        eng._client = client
+        task = asyncio.create_task(eng._fast_loop())
+        await asyncio.sleep(secs)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    with caplog.at_level(logging.WARNING, logger="llmlens.sglang"):
+        asyncio.run(run_with(_FakeClient(lambda p: _FakeResp(401)), 0.05))
+    assert eng._auth_blocked is True
+    assert eng._fails == 1                       # 60s 复查 → 50ms 内只撞一次
+    assert eng._next_delay() == AUTH_RETRY_S
+    assert len([r for r in caplog.records if "鉴权失败" in r.getMessage()]) == 1
+
+    # 瞬态失败（5xx/连接异常）不锁鉴权闸门，退避逐轮拉长
+    eng2 = create_engine(_cfg(), _Events(), None, None)
+    eng2._interval = 0.01
+    eng2._client = _FakeClient(lambda p: _FakeResp(500))
+    prev = eng2._next_delay()
+    for _ in range(3):
+        eng2._fails += 1
+        assert eng2._next_delay() > prev
+        prev = eng2._next_delay()
+    assert eng2._auth_blocked is False
 
 
 # ---------------------------------------------------------------- 告警

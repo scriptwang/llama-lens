@@ -1,0 +1,507 @@
+"""Strata / Basalt 引擎适配器（P5）。
+
+接口面 2026-11-09 在 2080ai.lan:8080（Strata 0.1.58，unit strata-iq3-2p，--parallel 2）实抓验证：
+- GET /health    → 200 **不需要 API key**：
+                   {"status":"ok","max_context":262144,"model":"…","images":true,
+                    "api_key":true,"loaded":true,"service":"strata"}
+                   → 在线判据 + 引擎自证（service 字段）+ 是否要求鉴权（api_key 字段）
+- GET /metrics   → 无 key 401；带 Bearer 200，**JSON 而非 Prometheus**，顶层
+                   engine / live / requests / totals / conversation_cache / hardware / history
+- GET /slots     → [{"id":0,"n_ctx":262144,"is_processing":false,"n_prompt_tokens":26324}]
+- GET /props     → default_generation_settings / total_slots / model_alias / model_path / build_info
+- GET /v1/models → {"object":"list","data":[{"id":"…","status":{"value":"loaded"},
+                   "meta":{"n_ctx":262144},"architecture":{"input_modalities":["text","image"]}}]}
+- 不存在（404，勿照抄 sglang）：/v1/loads、/get_server_info
+- 鉴权：Authorization: Bearer <api_key>；401 体 {"error":{"type":"authentication_error",…}}
+
+Basalt（github.com/jesdga95/basalt）README 明说 fork 自 Strata（Niko1221/Strata），serve 层同源：
+路由与 /metrics 形态一致（读其 serve/handler.py GET 路由表 + serve/service.py::metrics，
+2026-11-09），差别是 /health 的 service=basalt、多 loading/percent/swap（模型热切换中）。
+故两型共用本适配器，差别只在规格（spec.SPECS）与显示名。
+
+速度口径（关键：别把缓存命中算成速度）：
+- totals = 开机以来累计（requests / prompt_tokens / reused / output_tokens /
+  prompt_ms / decode_ms / drafts_offered / drafts_accepted）。
+  生成速度 = Δoutput_tokens / (Δdecode_ms/1000)：跨 slot 聚合，实测
+  251549 / 3092953ms = 81.3 tok/s，与单请求 decode_tok_s 80.1 自洽。
+- 预填充**不能**用 Δprompt_tokens/Δprompt_ms：prompt_tokens 含 reused（实测 hit_rate 97.5%，
+  67453 个 prompt token 里 66410 是缓存复用），那样算出 26k tok/s 的假速度。
+  引擎计时只覆盖**新读**的 token（done 行的 pp=<read>/<total>c 与请求里的 prompt_read 同口径）
+  → 预填充用近 _PREFILL_WINDOW_S 秒内请求的 Σprompt_read / (Σprompt_ms/1000)；
+    正在读（state=reading）时优先用引擎自报的 live.prefill_tok_s_mean（当前 prefill 的即时值）。
+  窗口不能只有一两个请求：实测 hit=96.5% 的请求 234 tok / 1244 ms = 188 tok/s，
+  同机冷读 31795 tok / 19574 ms = 1624 tok/s——分子分母口径都对，但 prompt_ms 含 KV 恢复/排队，
+  命中率高的时段单请求会把数字压成假低值，必须跨请求聚合
+  （同机累计 (prompt_tokens−reused)=1489230 / prompt_ms=1520.08s → 979.7 tok/s）。
+- 引擎空闲（live.state=idle 且窗口内无完成请求）→ 写 0：tok_s_mean 是累计平均，永不衰减，
+  空闲时退回它等于把历史平均冒充当前速度（同 ninfer 的教训）。
+兼容 Python 3.9。
+"""
+import logging
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from .base import EngineAdapter
+from .httpbase import EngineHttp, PollRunner
+from .prom import counter_delta
+from .spec import get_spec
+
+log = logging.getLogger("llmlens.engine.strata")
+
+# /health 自报的 service 名 → 规格类型（无凭据即可校验「主机配的引擎类型 = 实际跑的引擎」）
+SERVICE_OF_TYPE = {"strata": "strata", "basalt": "basalt"}
+
+# 预填充聚合窗口（秒）：/metrics 的 requests[] 保留最近若干条，按时间取这段做跨请求聚合
+_PREFILL_WINDOW_S = 60.0
+
+
+def _as_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None      # NaN 过滤
+
+
+def slot_held_tokens(s: Dict[str, Any]) -> Optional[int]:
+    """槽位当前占用的上下文 token 数。
+
+    /metrics 的 slots_view 对 idle 槽给 held_tokens，对 reading/decoding 槽只给
+    prompt_tokens + generated（2026-11-09 实抓）。只取 held_tokens 会让「占用」在
+    请求开跑的瞬间掉到只剩其它空闲槽 —— 所以忙槽按 prompt+generated 计算。
+    """
+    held = _as_int(s.get("held_tokens"))
+    if held is not None:
+        return held
+    pt = _as_int(s.get("prompt_tokens")) or 0
+    gn = _as_int(s.get("generated")) or 0
+    return (pt + gn) if (pt or gn) else None
+
+
+def merge_slot_rows(metrics_slots: List[Dict[str, Any]],
+                    api_slots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把 /metrics 的 live.slots（{slot,state,held_tokens,prompt_tokens,generated,tok_s}）
+    与 /slots（llama.cpp 形状 {id,n_ctx,is_processing,n_prompt_tokens}）按槽位号合并，
+    输出前端 SlotTable 需要的形状（llama.cpp 口径字段名）。
+
+    两侧都可能缺：/metrics 是 1s 快采、/slots 是慢采（30s），任一先到就先行渲染，
+    不猜缺失值（缺失字段留空，前端按 '—' 渲染）。
+    """
+    rows: Dict[int, Dict[str, Any]] = {}
+    order: List[int] = []
+
+    def touch(idx: int) -> Dict[str, Any]:
+        row = rows.get(idx)
+        if row is None:
+            row = {"id": idx}
+            rows[idx] = row
+            order.append(idx)
+        return row
+
+    for s in api_slots or []:
+        if not isinstance(s, dict):
+            continue
+        idx = _as_int(s.get("id"))
+        if idx is None:
+            continue
+        row = touch(idx)
+        for key in ("n_ctx", "n_prompt_tokens"):
+            v = _as_int(s.get(key))
+            if v is not None:
+                row[key] = v
+        if s.get("is_processing") is not None:
+            row["is_processing"] = bool(s.get("is_processing"))
+
+    for s in metrics_slots or []:
+        if not isinstance(s, dict):
+            continue
+        idx = _as_int(s.get("slot", s.get("id")))
+        if idx is None:
+            continue
+        row = touch(idx)
+        state = s.get("state")
+        if state is not None:
+            row["state"] = state
+            row["is_processing"] = state != "idle"
+        held = slot_held_tokens(s)
+        if held is not None:
+            row["ctx_used"] = held
+        for key, dst in (("prompt_tokens", "n_prompt_tokens"), ("generated", "n_decoded"),
+                         ("prompt_read", "n_prompt_tokens_processed")):
+            v = _as_int(s.get(key))
+            if v is not None:
+                row[dst] = v
+        for key, dst in (("tok_s", "gen_speed_tps"),):
+            v = _as_float(s.get(key))
+            if v is not None:
+                row[dst] = v
+    return [rows[i] for i in sorted(order)]
+
+
+class StrataEngine(EngineAdapter):
+    """Strata 适配器（Basalt 复用同一实现，见模块 docstring）。"""
+
+    type_name = "strata"
+    display_name = "Strata"
+
+    def __init__(self, cfg, events, ssh, ring):
+        super().__init__(cfg, events, ssh, ring)
+        ecfg = cfg.engine
+        self._http = EngineHttp(ecfg.host, ecfg.port, timeout=ecfg.timeout,
+                                api_key=ecfg.api_key)
+        self._runner = PollRunner(self._fast_cycle, self._slow_cycle,
+                                  fast_interval=ecfg.interval,
+                                  slow_interval=ecfg.slow_interval,
+                                  label=cfg.id)
+        self.state: Dict[str, Any] = {
+            "online": False,
+            "model": {},
+            "gen_speed_tps": 0.0,
+            "prompt_speed_tps": 0.0,
+            "requests": {"running": None, "waiting": None,
+                         "prefilling": None, "paused": None, "max_running": None},
+            "ctx": {"used": None, "total": None, "pct": None, "remaining": None, "unit": "tokens"},
+            "cache_hit_rate": None,
+            "speculative": {"draft_tokens": None, "accepted_tokens": None,
+                            "accept_rate": None, "kind": None},
+            "server": {},
+            "slots": [],
+        }
+        # totals 基线（开机累计，进程重启 → 归零 → counter_delta 返回 None → 换基线）
+        self._totals_base: Dict[str, float] = {}
+        self._slot_api: List[Dict[str, Any]] = []      # /slots 慢采结果
+        self._model_name: str = ""
+        self._warned: set = set()
+
+    # ------------------------------------------------------------------
+    @property
+    def online(self) -> bool:
+        return bool(self.state["online"])
+
+    async def start(self) -> None:
+        ecfg = self.cfg.engine
+        log.info("[%s] %sEngine 启动 %s:%s（%.1fs / 慢 %.1fs）",
+                 self.cfg.id, self.display_name, ecfg.host, ecfg.port,
+                 ecfg.interval, ecfg.slow_interval)
+        await self._runner.start()
+
+    async def stop(self) -> None:
+        await self._runner.stop()
+        await self._http.close()
+
+    # ------------------------------------------------------------------
+    def _warn_once(self, key: str, msg: str, *args: Any) -> None:
+        """配置与实机不一致这类事只说一次，别在 1s 快采里刷日志。"""
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        log.warning("[%s] %s", self.cfg.id, msg % args if args else msg)
+
+    async def _fast_cycle(self) -> bool:
+        """返回本轮是否连通；False 时 PollRunner 指数退避（引擎不在时猛撞没意义）。"""
+        now = time.time()
+        probe = get_spec(self.type_name).probe
+        ok, status, data = await self._http.get(probe.path)
+        online = bool(ok) and status == probe.ok_status
+        if online and probe.json_field:
+            online = str((data or {}).get(probe.json_field)) == str(probe.json_equals)
+        if online and isinstance(data, dict):
+            self._apply_health(data)
+
+        _, _, mdata = await self._http.get("/metrics")
+        if isinstance(mdata, dict) and (mdata.get("live") or mdata.get("engine")):
+            online = True
+            self._apply_metrics(mdata, now)
+
+        if online != self.state["online"]:
+            self.events.set_engine_online(now, online, self._model_name,
+                                          engine_name=self.display_name)
+            self.state["online"] = online
+        if not online:
+            self._totals_base = {}
+            self.state["slots"] = []
+        return online
+
+    def _apply_health(self, h: Dict[str, Any]) -> None:
+        """GET /health（免鉴权）：模型名 / 上下文上限 / 是否要求 key / 引擎自证名。"""
+        st = self.state
+        name = h.get("model")
+        if isinstance(name, str) and name and not st["model"].get("name"):
+            st["model"]["name"] = name
+        max_ctx = _as_int(h.get("max_context"))
+        if max_ctx:
+            st["model"].setdefault("max_model_len", max_ctx)
+            ctx = st["ctx"]
+            if ctx["total"] is None:
+                ctx["total"] = max_ctx
+        svc = h.get("service")
+        if isinstance(svc, str) and svc:
+            st["server"]["service"] = svc
+            expect = SERVICE_OF_TYPE.get(svc.lower())
+            if expect and expect != self.type_name:
+                # 这是「2080ai 显示 llama-server」那类问题的机制级防线：
+                # 引擎 URL/端口/key 全都对，唯独引擎类型配错。
+                self._warn_once("svc", "实机 /health 报 service=%s，但主机引擎类型配的是 %s："
+                                           "请改引擎类型（观测端点按 %s 规格采集）",
+                                svc, self.type_name, svc)
+        if h.get("api_key") and not self.cfg.engine.api_key:
+            self._warn_once("key", "引擎要求 API key（/health.api_key=true），但主机未配置"
+                                   " engine_api_key：/metrics /slots /props 全部 401，"
+                                   "只能显示在线与 /health 字段")
+
+    def _apply_metrics(self, m: Dict[str, Any], now: float) -> None:
+        st = self.state
+        engine = m.get("engine") if isinstance(m.get("engine"), dict) else {}
+        live = m.get("live") if isinstance(m.get("live"), dict) else {}
+        totals = m.get("totals") if isinstance(m.get("totals"), dict) else {}
+        requests = m.get("requests") if isinstance(m.get("requests"), list) else []
+
+        # --- 引擎侧静态事实（版本 / KV 量化 / 投机形态 / 并发槽数）---
+        srv = st["server"]
+        for src, dst in (("version", "version"), ("kv", "kv"), ("drafting", "drafting"),
+                         ("engine", "engine"), ("lookup", "lookup")):
+            v = engine.get(src)
+            if v is not None:
+                srv[dst] = v
+        if engine.get("model"):
+            st["model"]["name"] = str(engine["model"])
+        spec_blk = st["speculative"]
+        if srv.get("drafting"):
+            spec_blk["kind"] = "mtp" if srv["drafting"] == "mtp" else str(srv["drafting"])
+        for src, dst in (("spec", "num_draft_tokens"), ("mtp_max", "mtp_max")):
+            v = _as_int(engine.get(src))
+            if v is not None:
+                spec_blk[dst] = v
+
+        # --- 上下文占用：各槽占用之和 vs 共享上限（实测 engine.context == max_context；
+        #     /slots 里每个槽的 n_ctx 都是 262144，是单槽上限而非配额，不能拿来算分母）---
+        ctx = st["ctx"]
+        slots_view = live.get("slots") if isinstance(live.get("slots"), list) else []
+        used = 0
+        counted = False
+        for s in slots_view:
+            if isinstance(s, dict):
+                held = slot_held_tokens(s)
+                if held is not None:
+                    used += held
+                    counted = True
+        if counted:
+            ctx["used"] = used
+        for key in ("max_context", "context"):
+            v = _as_int(engine.get(key))
+            if v:
+                ctx["total"] = v
+                break
+        if ctx["used"] is not None and ctx["total"]:
+            ctx["pct"] = round(ctx["used"] / ctx["total"] * 100.0, 1)
+            ctx["remaining"] = max(0, ctx["total"] - ctx["used"])
+
+        # --- 队列：running / queued（+ waiting/admitting 细分），分母 = 并行槽数 ---
+        req = st["requests"]
+        running = _as_int(live.get("running"))
+        queued = _as_int(live.get("queued"))
+        if running is not None:
+            req["running"] = running
+        if queued is not None:
+            req["waiting"] = queued
+        reading = 0
+        for s in slots_view:
+            if isinstance(s, dict) and s.get("state") == "reading":
+                reading += 1
+        if slots_view:
+            req["prefilling"] = reading
+        par = _as_int(live.get("parallel")) or _as_int(engine.get("batch_slots"))
+        if par:
+            req["max_running"] = par
+
+        # --- 槽位明细：/metrics 快采 + /slots 慢采合并 ---
+        st["slots"] = merge_slot_rows(slots_view, self._slot_api)
+
+        # --- 累计计数器窗口差分（totals 缺失时整体跳过，不做半套推断）---
+        d_out = counter_delta(self._totals_base.get("output_tokens"), _as_float(totals.get("output_tokens")))
+        d_dec_ms = counter_delta(self._totals_base.get("decode_ms"), _as_float(totals.get("decode_ms")))
+        d_pro_ms = counter_delta(self._totals_base.get("prompt_ms"), _as_float(totals.get("prompt_ms")))
+        d_reused = counter_delta(self._totals_base.get("reused"), _as_float(totals.get("reused")))
+        d_prompt = counter_delta(self._totals_base.get("prompt_tokens"), _as_float(totals.get("prompt_tokens")))
+        d_off = counter_delta(self._totals_base.get("drafts_offered"), _as_float(totals.get("drafts_offered")))
+        d_acc = counter_delta(self._totals_base.get("drafts_accepted"), _as_float(totals.get("drafts_accepted")))
+
+        state = str(live.get("state") or "")
+        busy = state in ("generating", "reading")
+
+        # --- 生成速度：跨槽聚合的 Δoutput / Δdecode ---
+        gen = None
+        if d_out and d_dec_ms:
+            gen = d_out / (d_dec_ms / 1000.0)
+        if gen is None and busy:
+            # 窗口内没有完成（长请求正在跑）→ 退回引擎自报的当前/均值，不写 0
+            gen = _as_float(live.get("tok_s")) or _as_float(live.get("tok_s_mean"))
+        if gen is None and not busy:
+            gen = 0.0
+        if gen is not None:
+            st["gen_speed_tps"] = round(gen, 2)
+
+        # --- 预填充速度：只算新读的 token（同口径），见模块 docstring ---
+        # 正在 prefill → 用引擎自报即时值；否则按"最近请求时间 − 窗口"跨请求聚合。
+        # 锚点取 newest（引擎自己的时钟），不用采集端 now：两边时钟差几分钟也不会把窗口清空。
+        prompt_rate = None
+        if busy:
+            if state == "reading":
+                prompt_rate = _as_float(live.get("prefill_tok_s_mean"))
+            if prompt_rate is None:
+                newest = None
+                for r in requests:
+                    if not isinstance(r, dict):
+                        continue
+                    ts = _as_float(r.get("time"))
+                    if ts is not None and (newest is None or ts > newest):
+                        newest = ts
+                if newest is not None:
+                    cutoff = newest - _PREFILL_WINDOW_S
+                    read_sum, ms_sum = 0, 0.0
+                    for r in requests:
+                        if not isinstance(r, dict):
+                            continue
+                        ts = _as_float(r.get("time"))
+                        if ts is None or ts < cutoff:
+                            continue
+                        read_sum += _as_int(r.get("prompt_read")) or 0
+                        ms_sum += _as_float(r.get("prompt_ms")) or 0.0
+                    if read_sum > 0 and ms_sum > 0:
+                        prompt_rate = read_sum / (ms_sum / 1000.0)
+        if prompt_rate is None and not busy:
+            prompt_rate = 0.0
+        if prompt_rate is not None:
+            st["prompt_speed_tps"] = round(prompt_rate, 2)
+
+        # --- 上下文缓存命中率：reused / prompt_tokens（窗口优先，退回累计）---
+        if d_reused is not None and d_prompt is not None and (d_reused + 0.0) > 0:
+            st["cache_hit_rate"] = round(d_reused / d_prompt, 4)
+        else:
+            tr = _as_float(totals.get("reused"))
+            tp = _as_float(totals.get("prompt_tokens"))
+            if tr is not None and tp and tp > 0:
+                st["cache_hit_rate"] = round(tr / tp, 4)
+
+        # --- 投机解码（MTP）：接受率 = accepted / offered ---
+        off = _as_float(totals.get("drafts_offered"))
+        acc = _as_float(totals.get("drafts_accepted"))
+        if off is not None:
+            spec_blk["draft_tokens"] = int(off)
+        if acc is not None:
+            spec_blk["accepted_tokens"] = int(acc)
+        if d_off and d_acc is not None:
+            spec_blk["accept_rate"] = round(d_acc / d_off, 4)
+        elif off and acc is not None:
+            spec_blk["accept_rate"] = round(acc / off, 4)
+
+        # 基线整体替换（缺项就不留半套，避免跨重启错差）
+        new_base = {}
+        for key in ("output_tokens", "decode_ms", "prompt_ms", "reused",
+                    "prompt_tokens", "drafts_offered", "drafts_accepted"):
+            v = _as_float(totals.get(key))
+            if v is not None:
+                new_base[key] = v
+        if new_base:
+            self._totals_base = new_base
+
+    async def _slow_cycle(self) -> None:
+        now = time.time()
+        ok, _, data = await self._http.get("/v1/models")
+        if ok and isinstance(data, dict):
+            items = data.get("data") or []
+            if items and isinstance(items[0], dict):
+                mid = str(items[0].get("id") or "")
+                m = self.state["model"]
+                if mid:
+                    m["name"] = mid
+                    meta = items[0].get("meta") if isinstance(items[0].get("meta"), dict) else {}
+                    n_ctx = _as_int(meta.get("n_ctx")) or _as_int(items[0].get("max_model_len"))
+                    if n_ctx:
+                        m["max_model_len"] = n_ctx
+                    arch = items[0].get("architecture") if isinstance(items[0].get("architecture"), dict) else {}
+                    mods = arch.get("input_modalities")
+                    if isinstance(mods, list) and mods:
+                        m["modalities"] = [str(x) for x in mods]
+                    status = items[0].get("status") if isinstance(items[0].get("status"), dict) else {}
+                    if status.get("value"):
+                        m["status"] = str(status["value"])
+                    if mid != self._model_name:
+                        self._model_name = mid
+                        self.events.set_model(now, mid)
+
+        ok, _, props = await self._http.get("/props")
+        if ok and isinstance(props, dict):
+            if props.get("model_path"):
+                self.state["model"]["path"] = str(props["model_path"])
+            if props.get("total_slots") is not None and self.state["requests"]["max_running"] is None:
+                self.state["requests"]["max_running"] = _as_int(props.get("total_slots"))
+            if props.get("build_info") and not self.state["server"].get("version"):
+                self.state["server"]["version"] = str(props["build_info"])
+
+        ok, _, slots = await self._http.get("/slots")
+        if ok and isinstance(slots, list):
+            self._slot_api = [s for s in slots if isinstance(s, dict)]
+            # 快采可能先跑过一轮：立刻并入，不必等下一个 1s 周期
+            live_slots = [s for s in self.state["slots"] if isinstance(s, dict)]
+            self.state["slots"] = merge_slot_rows(live_slots, self._slot_api)
+
+    # ------------------------------------------------------------------
+    def speeds(self) -> Tuple[float, float, str]:
+        return self.state["gen_speed_tps"], self.state["prompt_speed_tps"], "metrics"
+
+    def ring_extras(self) -> Optional[Dict[str, float]]:
+        spec = self.state["speculative"]
+        out = {}
+        if spec.get("accept_rate") is not None:
+            # 序列名必须是 history.ENGINE_SERIES 里的 mtp_acceptance，口径 0–1 比值
+            # （与 ninfer 同一约定，前端 spark/趋势图统一 ×100，这里不得再乘）
+            out["mtp_acceptance"] = spec["accept_rate"]
+        return out or None
+
+    def build_block(self, host_metrics: Dict[str, Any], gen: float,
+                    prompt: float, source: str) -> Dict[str, Any]:
+        st = self.state
+        ctx = dict(st["ctx"])
+        return {
+            "type": self.type_name,
+            "online": bool(st["online"]),
+            "model": dict(st["model"]),
+            "gen_speed_tps": round(gen, 2),
+            "prompt_speed_tps": round(prompt, 2),
+            "speed_source": source,
+            "log": None,
+            "slots": list(st["slots"]),
+            "ctx": ctx,
+            # 无 task_log 能力时前端落到 SglangStateCard，该卡读 engine.kv 画占用条；
+            # 与 ninfer 同一做法（同一份数据，ctx 口径仍由 spec.ctx_kind 决定标题）。
+            "kv": dict(ctx),
+            "cache_hit_rate": st.get("cache_hit_rate"),
+            "queue": dict(st["requests"]),
+            "speculative": dict(st["speculative"]),
+            "server": dict(st["server"]),
+        }
+
+    def portal_extra(self, block: Dict[str, Any]) -> Dict[str, Any]:
+        q = block.get("queue") or {}
+        if q.get("waiting") is None:
+            return {}
+        return {"queued": q["waiting"]}
+
+
+class BasaltEngine(StrataEngine):
+    """Basalt（jesdga95/basalt，fork 自 Strata）：HTTP 面同源，仅显示名/类型不同。"""
+
+    type_name = "basalt"
+    display_name = "Basalt"

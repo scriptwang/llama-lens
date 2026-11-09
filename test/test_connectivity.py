@@ -132,7 +132,7 @@ def test_connectivity_connect_error_no_key_leak(monkeypatch):
 
 # 引擎类型 → 服务扫描关键词（新增引擎时两处都要登记，测试会挡住漏登记）
 _SCAN_KEY = {"llama_cpp": "llama", "sglang": "sglang", "ninfer": "ninfer",
-             "vllm": "vllm", "strata": "strata"}
+             "vllm": "vllm", "strata": "strata", "basalt": "basalt"}
 
 
 def test_builtin_scan_rules_cover_all_engines():

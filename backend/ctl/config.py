@@ -58,9 +58,11 @@ def _ui_config() -> dict:
             "model": _bool(tabs.get("model"), True),
             "playground": _bool(tabs.get("playground"), True),
             "terminal": _bool(tabs.get("terminal"), True),
+            "files": _bool(tabs.get("files"), True),
             "requests": _bool(tabs.get("requests"), True),
             "api": _bool(tabs.get("api"), True),
             "gateway": _bool(tabs.get("gateway"), True),
+            "power": _bool(tabs.get("power"), True),
         },
         "auto_browse": {
             "enabled": _bool(ab.get("enabled"), False),
@@ -98,13 +100,15 @@ def _ensure_secret_file(name: str, gen) -> str:
 # 覆盖 backend/engine/spec.py 规格表登记的全部引擎；新增引擎时同步补关键词。
 # 注意：线上 DB settings.scan_rules 会覆盖本兜底，扩充引擎后需在界面【规则】里同步。
 BUILTIN_SCAN_RULES = {
-    "name_keywords": ["llama", "sglang", "ninfer", "vllm", "strata"],
+    "name_keywords": ["llama", "sglang", "ninfer", "vllm", "strata", "basalt"],
     "binary_names": [
         "llama-server", "llama-cli", "llama-bench", "llama-quantize",
         "llama-gguf", "llama-perplexity", "llama-tokenizer", "main",
-        "sglang", "ninfer-serve", "ninfer", "vllm", "strata",
+        "sglang", "ninfer-serve", "ninfer", "vllm", "strata", "strata-host",
+        "basalt", "basalt-host",
     ],
-    "content_markers": [".gguf", ".ninfer", "sglang", "ninfer", "vllm", "strata"],
+    "content_markers": [".gguf", ".ninfer", "sglang", "ninfer", "vllm", "strata",
+                        ".basalt", "basalt"],
 }
 
 

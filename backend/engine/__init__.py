@@ -17,6 +17,8 @@ _ADAPTERS: Dict[str, str] = {
     "sglang": ".sglang:SglangEngine",
     "ninfer": ".ninfer:NinferEngine",
     "vllm": ".vllm:VllmEngine",
+    "strata": ".strata:StrataEngine",
+    "basalt": ".strata:BasaltEngine",   # fork 自 Strata，HTTP 面同源 → 共用实现
 }
 
 _loaded: Dict[str, Type[EngineAdapter]] = {}

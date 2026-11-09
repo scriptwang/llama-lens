@@ -1,0 +1,394 @@
+"""Strata / Basalt 适配器（/health 免 key 在线判据 + /metrics JSON + /slots /props 慢采）。
+
+fixture 来自 **2026-11-09 2080ai.lan:8080 实抓**（Strata 0.1.58，unit strata-iq3-2p，
+--parallel 2，256K）：
+- /health（无 key）→ {"status":"ok","max_context":262144,"model":…,"api_key":true,"service":"strata"}
+- /metrics（Bearer）→ JSON：engine / live / requests / totals（**不是 Prometheus 文本**）
+- /slots → [{"id":0,"n_ctx":262144,"is_processing":false,"n_prompt_tokens":26324}]
+锁死三条口径（都是真机上会算错的地方）：
+1. 生成速度 = Δtotals.output_tokens / Δtotals.decode_ms（跨槽聚合），
+   实测 1070 tok / 13360.6 ms = 80.09 ≈ 该请求自报 decode_tok_s 80.1。
+2. 预填充速度只算**新读**的 token：prompt_tokens 含 reused（97.5% 命中），
+   用 Δprompt_tokens/Δprompt_ms 会得到 26322 tok/s 的假速度；正解是
+   本窗口完成请求的 Σprompt_read / Σprompt_ms = 1043/2.5626 = 407.01。
+3. 空闲（live.state=idle 且窗口无完成）→ 速度写 0，不退回 tok_s_mean（累计平均永不衰减）。
+兼容 Python 3.9。
+"""
+import asyncio
+import copy
+import types
+
+from backend.engine.spec import SRC_JSON, get_spec
+from backend.engine.strata import BasaltEngine, StrataEngine, merge_slot_rows, slot_held_tokens
+
+# 2026-11-09 2080ai /health 原样（免鉴权）
+HEALTH_OK = (True, 200, {
+    "status": "ok", "max_context": 262144,
+    "model": "2080TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S",
+    "images": True, "api_key": True, "image_generation": False,
+    "loaded": True, "service": "strata",
+})
+
+MODELS_OK = {"object": "list", "data": [{
+    "id": "2080TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S",
+    "status": {"value": "loaded"},
+    "meta": {"n_ctx": 262144},
+    "architecture": {"input_modalities": ["text", "image"]},
+}]}
+
+PROPS_OK = {"total_slots": 2, "model_alias": "2080TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S",
+            "model_path": "/share/AI/strata/data/packs/iq3_s",
+            "default_generation_settings": {"n_ctx": 262144, "params": {"temp": 0.6}}}
+
+SLOTS_OK = [{"id": 0, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 26324},
+            {"id": 1, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 130602}]
+
+# 空闲快照（原样，hardware/history 等无关块略去）
+METRICS_IDLE = {
+    "engine": {"model": "2080TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S", "max_context": 262144,
+               "context": 262144, "version": "0.1.58", "kv": "int8", "drafting": "mtp",
+               "spec": 6, "mtp_max": 4, "lookup": 3, "batch_slots": 2},
+    "live": {"state": "idle", "queued": 0, "phase": None, "prompt_tokens": None,
+             "generated": None, "tok_s": None, "tok_s_mean": None,
+             "prefill_tok_s_mean": None, "parallel": 2, "running": 0,
+             "slots": [{"slot": 0, "state": "idle", "held_tokens": 26324},
+                       {"slot": 1, "state": "idle", "held_tokens": 130602}],
+             "outside_slots": 0, "waiting": 0, "admitting": 0},
+    "totals": {"since": 1794151715.3, "requests": 661, "prompt_tokens": 62490571,
+               "reused": 61165863, "output_tokens": 251549, "prompt_ms": 1350572.8,
+               "decode_ms": 3092953.6, "drafts_offered": 255886, "drafts_accepted": 161121},
+    "requests": [{"id": "249622c2bfe0", "time": 1794200637.664, "duration_s": 15.9,
+                  "finish": "stop", "prompt_tokens": 67453, "reused": 66410,
+                  "output_tokens": 1070, "prompt_read": 1043, "prompt_ms": 2562.6,
+                  "decode_ms": 13360.6, "decode_tok_s": 80.1, "hit_rate": 0.975,
+                  "drafts_offered": 1125, "drafts_accepted": 641}],
+}
+
+# 同一台机器 2s 后的快照：一个槽在 decode、一个空闲；totals 前进一个请求的量
+METRICS_BUSY = {
+    "engine": dict(METRICS_IDLE["engine"]),
+    "live": {"state": "generating", "queued": 3, "phase": "decode", "prompt_tokens": 67453,
+             "generated": 900, "tok_s": 84.0, "tok_s_mean": 81.3,
+             "prefill_tok_s_mean": None, "parallel": 2, "running": 1,
+             "slots": [{"slot": 0, "state": "decoding", "prompt_tokens": 67453,
+                        "generated": 900, "tok_s": 84.0},
+                       {"slot": 1, "state": "idle", "held_tokens": 130602}],
+             "outside_slots": 0, "waiting": 3, "admitting": 0},
+    "totals": {"since": 1794151715.3, "requests": 662, "prompt_tokens": 62558024,
+               "reused": 61232273, "output_tokens": 252619, "prompt_ms": 1353135.4,
+               "decode_ms": 3106314.2, "drafts_offered": 257011, "drafts_accepted": 161762},
+    "requests": [{"id": "b71c0d4e2a11", "time": 1794200651.900, "duration_s": 15.4,
+                  "finish": "stop", "prompt_tokens": 67453, "reused": 66410,
+                  "output_tokens": 1070, "prompt_read": 1043, "prompt_ms": 2562.6,
+                  "decode_ms": 13360.6, "decode_tok_s": 80.1, "hit_rate": 0.975,
+                  "drafts_offered": 1125, "drafts_accepted": 641}] + METRICS_IDLE["requests"],
+}
+
+# 正在读 prompt（尚未生成）：live.prefill_tok_s_mean 才有值
+METRICS_READING = {
+    "engine": dict(METRICS_IDLE["engine"]),
+    "live": {"state": "reading", "queued": 0, "phase": "prefill", "prompt_tokens": 12000,
+             "prompt_read": 8000, "prompt_total": 12000, "generated": None, "tok_s": None,
+             "tok_s_mean": None, "prefill_tok_s_mean": 1180.5, "parallel": 2, "running": 1,
+             "slots": [{"slot": 0, "state": "reading", "prompt_tokens": 12000,
+                        "prompt_read": 8000, "generated": None, "tok_s": None},
+                       {"slot": 1, "state": "idle", "held_tokens": 130602}],
+             "outside_slots": 0, "waiting": 0, "admitting": 0},
+    "totals": dict(METRICS_BUSY["totals"]),      # 与上轮相同 → 窗口内无完成请求
+    "requests": list(METRICS_BUSY["requests"]),
+}
+
+
+class FakeEvents:
+    def __init__(self):
+        self.calls = []
+
+    def set_engine_online(self, ts, online, model_name="", engine_name=""):
+        self.calls.append(("online", online, engine_name))
+
+    def set_model(self, ts, name):
+        self.calls.append(("model", name))
+
+
+class FakeHttp:
+    """按路径回放；记录被请求过的路径，用于断言不存在的端点不会被瞎调。"""
+
+    def __init__(self, health=HEALTH_OK, metrics=None, models=None, props=None, slots=None):
+        self.health = health
+        self.metrics = metrics
+        self.models = models
+        self.props = props
+        self.slots = slots
+        self.paths = []
+        self.closed = False
+
+    async def get(self, path):
+        self.paths.append(path)
+        if path == "/health":
+            return self.health
+        if path == "/metrics" and self.metrics is not None:
+            return True, 200, self.metrics
+        if path == "/v1/models" and self.models is not None:
+            return True, 200, self.models
+        if path == "/props" and self.props is not None:
+            return True, 200, self.props
+        if path == "/slots" and self.slots is not None:
+            return True, 200, self.slots
+        return False, None, None
+
+    async def close(self):
+        self.closed = True
+
+
+def _cfg(etype="strata", api_key="k"):
+    eng = types.SimpleNamespace(type=etype, host="2080ai.lan", port=8080,
+                                timeout=3.0, interval=1.0, slow_interval=30.0,
+                                api_key=api_key)
+    return types.SimpleNamespace(id="s1", engine=eng)
+
+
+def _engine(http=None, etype="strata"):
+    cls = BasaltEngine if etype == "basalt" else StrataEngine
+    e = cls(_cfg(etype), FakeEvents(), None, None)
+    if http is not None:
+        e._http = http
+    return e
+
+
+# ---------------------------------------------------------------- 在线判据 / 规格
+def test_spec_probe_is_key_free_health_and_json_metrics():
+    spec = get_spec("strata")
+    assert spec.probe.path == "/health"
+    assert spec.probe.json_field == "status" and spec.probe.json_equals == "ok"
+    assert spec.metrics_source == SRC_JSON          # /metrics 是 JSON，不是 Prometheus
+    assert "slots" in spec.capabilities and "queue" in spec.capabilities
+    assert "task_log" not in spec.capabilities      # 无 [server] 日志解析器 → 不声明
+    assert get_spec("basalt").display == "Basalt"
+
+
+def test_online_from_health_without_key_and_metrics_adds_detail():
+    e = _engine(FakeHttp(health=HEALTH_OK, metrics=METRICS_IDLE))
+    assert asyncio.run(e._fast_cycle()) is True
+    assert e.online is True
+    assert e.state["server"]["service"] == "strata"
+    assert e.state["server"]["version"] == "0.1.58"
+    assert e.state["model"]["name"] == "2080TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S"
+    assert e.state["ctx"]["used"] == 26324 + 130602
+    assert e.state["ctx"]["total"] == 262144
+    assert e.state["ctx"]["pct"] == 59.9
+
+
+def test_metrics_401_still_online_from_health():
+    """没配 key 时 /metrics 401，但 /health 免 key → 仍判在线（只是细节缺失）。"""
+    e = _engine(FakeHttp(health=HEALTH_OK))
+    assert asyncio.run(e._fast_cycle()) is True
+    assert e.state["gen_speed_tps"] == 0.0
+
+
+def test_wrong_service_is_flagged_once_not_per_second():
+    """主机配成 Strata 但实机跑 Basalt：/health.service 自证 → 只告警一次。"""
+    http = FakeHttp(health=(True, 200, dict(HEALTH_OK[2], service="basalt")))
+    e = _engine(http)
+    for _ in range(5):
+        asyncio.run(e._fast_cycle())
+    assert "svc" in e._warned
+    assert len([c for c in e._warned if c == "svc"]) == 1
+
+
+def test_missing_api_key_is_warned_once():
+    e = _engine(FakeHttp(health=HEALTH_OK), )
+    e.cfg.engine.api_key = None
+    asyncio.run(e._fast_cycle())
+    assert "key" in e._warned
+
+
+# ---------------------------------------------------------------- 速度口径
+def test_gen_speed_is_aggregated_totals_window():
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)          # 首轮只建基线
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    # Δoutput 1070 / Δdecode_ms 13360.6 → 80.09（与该请求 decode_tok_s 80.1 一致）
+    assert e.state["gen_speed_tps"] == 80.09
+
+
+def test_prompt_speed_counts_only_newly_read_tokens():
+    """prompt_tokens 含 reused（97.5% 命中）→ 用 prompt_read 才不自欺（407 而非 26322）。"""
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    assert e.state["prompt_speed_tps"] == 407.01        # 1043 / 2.5626 s
+    # 若误用 Δprompt_tokens/Δprompt_ms 会得到 2.6 万 tok/s（2080Ti 不可能）→ 断言量级
+    assert e.state["prompt_speed_tps"] < 1000
+
+
+def test_reading_state_uses_engine_prefill_mean():
+    e = _engine()
+    e._apply_metrics(METRICS_BUSY, 0.0)
+    e._apply_metrics(METRICS_READING, 2.0)      # 正在 prefill → 用引擎自报即时值
+    assert e.state["prompt_speed_tps"] == 1180.5
+
+
+def test_prompt_speed_aggregates_cold_prefill_request():
+    """实抓证据（2026-11-09 13:20, 2080ai）：冷读 31795 tok / 19574.3 ms = 1624 tok/s。
+
+    同一批数据里 hit_rate 96% 的请求只有 188 tok/s（prompt_ms 含 KV 恢复/排队），
+    所以 prefill 必须跨请求聚合，而不是拿最后完成的那一条冒充当前速度。
+    """
+    busy = {
+        "engine": dict(METRICS_IDLE["engine"]),
+        "live": dict(METRICS_BUSY["live"]),
+        "totals": dict(METRICS_BUSY["totals"]),
+        "requests": [
+            {"id": "f16f9a99f8bf", "time": 1794201423.986, "finish": "stop",
+             "prompt_tokens": 48179, "reused": 16384, "prompt_read": 31795,
+             "prompt_ms": 19574.3, "decode_ms": 3017.2, "decode_tok_s": 76.6,
+             "hit_rate": 0.945},
+            {"id": "4a8b388ce29f", "time": 1794201459.434, "finish": "stop",
+             "prompt_tokens": 50218, "reused": 50179, "prompt_read": 39,
+             "prompt_ms": 315.4, "decode_ms": 2753.8, "decode_tok_s": 75.9,
+             "hit_rate": 0.96},
+        ],
+    }
+    e = _engine()
+    e._apply_metrics(busy, 0.0)
+    # (31795 + 39) / ((19574.3 + 315.4)/1000) = 1600.53
+    assert e.state["prompt_speed_tps"] == 1600.53
+    # 单独看那条命中请求只有 123.7 tok/s → 聚合值必须远高于它，否则等于没跨请求
+    assert e.state["prompt_speed_tps"] > 1000
+
+
+def test_prompt_speed_window_drops_stale_requests():
+    """超出 _PREFILL_WINDOW_S 的旧请求不能留在窗口里，否则 prefill 数字永远不衰减。"""
+    from backend.engine.strata import _PREFILL_WINDOW_S
+    base = copy.deepcopy(METRICS_BUSY)
+    base["requests"][0]["time"] -= (_PREFILL_WINDOW_S + 30.0)   # 旧到窗口外
+    e = _engine()
+    e._apply_metrics(base, 0.0)
+    assert e.state["prompt_speed_tps"] == 407.01                 # 只剩最近那条
+
+
+def test_idle_reports_zero_not_lifetime_mean():
+    e = _engine()
+    e._apply_metrics(METRICS_BUSY, 0.0)         # 先建基线（busy）
+    e._apply_metrics(METRICS_IDLE, 2.0)         # 排空且窗口无完成
+    assert e.state["gen_speed_tps"] == 0.0
+    assert e.state["prompt_speed_tps"] == 0.0
+
+
+def test_counter_reset_never_yields_negative_speed():
+    e = _engine()
+    e._apply_metrics(METRICS_BUSY, 0.0)
+    e._apply_metrics(METRICS_IDLE, 2.0)         # totals 倒退 = 引擎重启
+    assert e.state["gen_speed_tps"] >= 0.0
+    assert e.state["prompt_speed_tps"] >= 0.0
+    e._apply_metrics(METRICS_BUSY, 4.0)         # 基线重建 → 又能算
+    assert e.state["gen_speed_tps"] == 80.09
+
+
+# ---------------------------------------------------------------- 队列 / 上下文 / 投机
+def test_queue_and_slots_from_live_block():
+    e = _engine()
+    e._apply_metrics(METRICS_BUSY, 0.0)
+    q = e.state["requests"]
+    assert q["running"] == 1 and q["waiting"] == 3
+    assert q["max_running"] == 2                 # live.parallel
+    assert q["prefilling"] == 0                  # 没有 reading 槽
+    by_id = {s["id"]: s for s in e.state["slots"]}
+    assert by_id[0]["is_processing"] is True
+    assert by_id[0]["ctx_used"] == 67453 + 900   # 忙槽无 held_tokens → prompt+generated
+    assert by_id[1]["ctx_used"] == 130602
+    assert by_id[0]["gen_speed_tps"] == 84.0
+
+
+def test_ctx_does_not_drop_when_a_slot_goes_busy():
+    """空闲 156926 → 该槽开跑：占用不能掉到只剩另一空闲槽。"""
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    idle_used = e.state["ctx"]["used"]
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    assert e.state["ctx"]["used"] > idle_used
+
+
+def test_speculative_accept_rate_window_then_cumulative():
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    spec = e.state["speculative"]
+    assert spec["kind"] == "mtp"
+    assert spec["accept_rate"] == round(641 / 1125, 4)     # 窗口：Δaccepted/Δoffered
+    assert spec["draft_tokens"] == 257011
+    e2 = _engine()
+    e2._apply_metrics(METRICS_IDLE, 0.0)                   # 首轮无基线 → 累计比值
+    assert e2.state["speculative"]["accept_rate"] == round(161121 / 255886, 4)
+
+
+def test_cache_hit_rate_from_totals_window():
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    assert e.state["cache_hit_rate"] == round(66410 / 67453, 4)
+
+
+def test_ring_extras_uses_mtp_acceptance_series_unscaled():
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    assert e.ring_extras() == {"mtp_acceptance": round(641 / 1125, 4)}
+
+
+# ---------------------------------------------------------------- 慢采 / 模型 / 槽位
+def test_slow_cycle_fills_model_props_and_slots():
+    http = FakeHttp(health=HEALTH_OK, metrics=METRICS_IDLE, models=MODELS_OK,
+                    props=PROPS_OK, slots=SLOTS_OK)
+    e = _engine(http)
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    m = e.state["model"]
+    assert m["max_model_len"] == 262144
+    assert m["path"] == "/share/AI/strata/data/packs/iq3_s"
+    assert m["modalities"] == ["text", "image"]
+    assert ("model", "2080TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S") in e.events.calls
+    assert "/v1/loads" not in http.paths and "/get_server_info" not in http.paths
+    by_id = {s["id"]: s for s in e.state["slots"]}
+    assert by_id[0]["n_ctx"] == 262144 and by_id[0]["n_prompt_tokens"] == 26324
+
+
+def test_snapshot_block_shape_is_engine_agnostic():
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    block = e.snapshot_block({}, 80.09, 407.0, "metrics")
+    assert block["display"] == "Strata"
+    assert block["ctx"]["kind"] == "ctx"
+    assert block["queue"]["waiting"] == 0
+    assert block["kv"]["used"] == block["ctx"]["used"]      # SglangStateCard 复用同一份
+    assert block["speed_source"] == "metrics"
+    assert e.portal_extra(block) == {"queued": 0}
+
+
+def test_basalt_shares_implementation_and_display_name():
+    e = _engine(FakeHttp(health=(True, 200, dict(HEALTH_OK[2], service="basalt")),
+                         metrics=METRICS_IDLE), etype="basalt")
+    assert asyncio.run(e._fast_cycle()) is True
+    assert e.display_name == "Basalt"
+    assert e.type_name == "basalt"
+    assert "svc" not in e._warned                           # service 与类型一致 → 不该告警
+    assert e.snapshot_block({}, 0.0, 0.0, "metrics")["display"] == "Basalt"
+
+
+# ---------------------------------------------------------------- 纯函数
+def test_slot_held_tokens_prefers_held_then_prompt_plus_generated():
+    assert slot_held_tokens({"held_tokens": 5}) == 5
+    assert slot_held_tokens({"prompt_tokens": 10, "generated": 2}) == 12
+    assert slot_held_tokens({"state": "idle"}) is None
+
+
+def test_merge_slot_rows_merges_fast_and_slow_views():
+    rows = merge_slot_rows(METRICS_BUSY["live"]["slots"], SLOTS_OK)
+    assert [r["id"] for r in rows] == [0, 1]
+    assert rows[0]["n_ctx"] == 262144 and rows[0]["is_processing"] is True
+    assert rows[1]["n_prompt_tokens"] == 130602 and rows[1]["is_processing"] is False
+
+
+def test_merge_slot_rows_tolerates_missing_side():
+    assert merge_slot_rows([], SLOTS_OK)[0]["n_ctx"] == 262144
+    assert merge_slot_rows(METRICS_IDLE["live"]["slots"], [])[0]["ctx_used"] == 26324
