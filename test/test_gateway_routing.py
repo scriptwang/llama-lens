@@ -18,9 +18,10 @@ class _Mon:
         self._model, self._online, self._speed = model, online, speed
 
     def snapshot(self):
-        return {"llama": {"online": self._online,
-                          "model": {"name": self._model},
-                          "gen_speed_tps": self._speed}}
+        # 与真实快照一致：引擎块叫 "engine"（多引擎改造后）
+        return {"engine": {"online": self._online,
+                           "model": {"name": self._model},
+                           "gen_speed_tps": self._speed}}
 
 
 class _Reg:
@@ -65,6 +66,20 @@ def test_no_model_default_fallback():
     assert mon.cfg.id == "tvai"
     mon, _, _, _ = route(None, _Reg([_Mon("ai", "qwen3.8")]), "")
     assert mon.cfg.id == "ai"
+
+
+def test_default_host_offline_falls_back_to_any_online():
+    """现场事实：default_host 配的是 ai.lan，而那台已经离线（SSH 断 + 引擎离线）。
+
+    兜底必须跳过离线的 default 选任意在线主机，而不是因为「默认主机挂了」就 503。
+    """
+    reg = _Reg([_Mon("ai", "qwen3.8", online=False), _Mon("tvai", "llama")])
+    mon, new_model, explicit, degraded = route("", reg, "ai")
+    assert mon is not None and mon.cfg.id == "tvai"
+    assert not explicit and degraded is None
+    # 全离线：仍然明确返回无可用主机（不假装能路由）
+    all_off = _Reg([_Mon("ai", "qwen3.8", online=False), _Mon("tvai", "llama", online=False)])
+    assert route("", all_off, "ai")[0] is None
 
 
 def test_affinity_off_ignores_model_falls_back():
@@ -173,3 +188,22 @@ def test_all_excluded_no_available():
     reg = _Reg([_Mon("ai", "qwen3.8")])
     mon, _, _, _ = route("qwen3.8", reg, "ai", excluded={"ai"})
     assert mon is None
+
+
+def test_upstream_url_matches_collector_port():
+    """网关上游必须打在采集器实际轮询的端口：sglang 主机 engine_port=30000、llama_port=8080，
+    拼 llama.port 会让「监控显示在线」的主机被网关 502。"""
+    class _Engine:
+        def __init__(self, etype, host="", port=0):
+            self.type, self.host, self.port = etype, host, port
+
+    m = _Mon("ai", "qwen3.8")
+    m.cfg.engine = _Engine("sglang", "", 30000)
+    assert upstream_url(m) == "http://127.0.0.1:30000"
+
+    m2 = _Mon("old", "qwen3.8")          # 没有 engine 段（老配置）→ 回落 llama
+    assert upstream_url(m2) == "http://127.0.0.1:9999"
+
+    m3 = _Mon("lc", "qwen3.8")           # llama_cpp：以 LlamaPoller 读的 llama.port 为准
+    m3.cfg.engine = _Engine("llama_cpp", "127.0.0.1", 30000)
+    assert upstream_url(m3) == "http://127.0.0.1:9999"

@@ -15,9 +15,14 @@ class _Llama:
     host, port = "127.0.0.1", 9999
 
 
+class _Engine:
+    """真实 HostConfig.engine 的替身：网关上游地址与鉴权都从这里取（docs/07 §4.1）。"""
+    host, port, api_key = "127.0.0.1", 9999, None
+
+
 class _Cfg:
     def __init__(self, id):
-        self.id, self.name, self.llama = id, id, _Llama()
+        self.id, self.name, self.llama, self.engine = id, id, _Llama(), _Engine()
 
 
 class _Mon:
@@ -26,7 +31,8 @@ class _Mon:
         self._model = model
 
     def snapshot(self):
-        return {"llama": {"online": True, "model": {"name": self._model}}}
+        # 与真实快照一致：引擎块叫 "engine"（多引擎改造后）
+        return {"engine": {"online": True, "model": {"name": self._model}}}
 
 
 class _Reg:
@@ -76,12 +82,14 @@ class FakeClient:
     async def aclose(self):
         pass
 
-    async def get(self, url):
+    async def get(self, url, headers=None):
+        FakeClient.captured["models_headers"] = headers
         return _ModelsResp()
 
     def stream(self, method, url, content=None, headers=None):
         FakeClient.captured["url"] = url
         FakeClient.captured["body"] = content
+        FakeClient.captured["headers"] = headers or {}
         return _StreamCM()
 
 
@@ -140,7 +148,7 @@ class _PerHostClient:
     async def aclose(self):
         pass
 
-    async def get(self, url):
+    async def get(self, url, headers=None):
         if "9999" in url:  # 所有 _Mon 的 llama 端口相同，按注册顺序轮转
             _PerHostClient._idx = getattr(_PerHostClient, "_idx", 0)
             mid = _PerHostClient.models[_PerHostClient._idx % len(_PerHostClient.models)]
@@ -703,3 +711,45 @@ def test_allowed_models_partial_match(monkeypatch):
                         json={"model": "llama-8b", "messages": [{"role": "user", "content": "hi"}]},
                         headers=h)
         assert r.status_code == 401
+
+
+def test_upstream_auth_comes_from_engine_config(monkeypatch):
+    """上游鉴权取自主机配置的 engine.api_key，不是客户端带来的网关 key。
+
+    回归：此前网关把客户端 Authorization 剥掉后不再补引擎 key，
+    需要鉴权的 NInfer/SGLang 一律回 401 invalid_api_key（面板显示在线、
+    采集器带 key 所以在线，只有真实推理流量失败）。
+    """
+    monkeypatch.setattr(ctl_config.settings, "auth_enabled", False)
+    monkeypatch.setattr(gwr.httpx, "AsyncClient", FakeClient)
+    app = create_app(tempfile.mkdtemp(prefix="gw-test-"))
+    with TestClient(app) as client:
+        mon = _Mon("tvai", "/models/x.gguf")
+        mon.cfg.engine.api_key = "engine-secret"
+        app.state.gateway["registry"] = _Reg([mon])
+        h = _key_headers(app)
+        assert "gateway" not in str(FakeClient.captured)
+        r = client.post("/v1/chat/completions",
+                        json={"model": "x", "messages": [{"role": "user", "content": "hi"}]},
+                        headers=h)
+        assert r.status_code == 200
+        sent = dict(FakeClient.captured["headers"])   # 网关透传用的是 (name, value) 列表
+        assert sent.get("Authorization") == "Bearer engine-secret"
+        assert h["Authorization"] not in sent.values()
+        # /v1/models 聚合探测同样必须带引擎 key，否则模型清单为空、亲和路由无从命中
+        client.get("/v1/models", headers=h)
+        assert (FakeClient.captured.get("models_headers") or {}).get("Authorization") == "Bearer engine-secret"
+
+
+def test_upstream_auth_absent_when_engine_has_no_key(monkeypatch):
+    """无 key 的引擎（llama.cpp 默认）不应被塞空 Authorization。"""
+    monkeypatch.setattr(ctl_config.settings, "auth_enabled", False)
+    monkeypatch.setattr(gwr.httpx, "AsyncClient", FakeClient)
+    app = create_app(tempfile.mkdtemp(prefix="gw-test-"))
+    with TestClient(app) as client:
+        app.state.gateway["registry"] = _Reg([_Mon("2080ai", "/models/y.gguf")])
+        r = client.post("/v1/chat/completions",
+                        json={"model": "y", "messages": [{"role": "user", "content": "hi"}]},
+                        headers=_key_headers(app))
+        assert r.status_code == 200
+        assert "Authorization" not in dict(FakeClient.captured["headers"])

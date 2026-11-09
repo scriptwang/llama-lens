@@ -125,9 +125,13 @@ class _Llama:
     host, port = "127.0.0.1", 9999
 
 
+class _Engine:
+    host, port, api_key = "127.0.0.1", 9999, None
+
+
 class _Cfg:
     def __init__(self, id):
-        self.id, self.name, self.llama = id, id, _Llama()
+        self.id, self.name, self.llama, self.engine = id, id, _Llama(), _Engine()
 
 
 class _Mon:

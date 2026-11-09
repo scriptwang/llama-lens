@@ -20,6 +20,8 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from ..engine.httpbase import auth_headers
+from ..monitor import engine_of
 from . import keys as keys_mod
 from .normalize import normalize_responses
 from .routing import route as do_route, upstream_url
@@ -405,7 +407,7 @@ async def _proxy(request: Request, body: bytes, normalize: bool,
         _safe_record(gw, writer, request_id, key_row, request, model, "", "", 0,
                      503, 0, 0, None, time.time() - t0, 0, "no available host", spans,
                      req_preview=req_preview)
-        resp = _err(503, "no available llama-server host for model %r"
+        resp = _err(503, "no available engine host for model %r"
                     "（模型亲和无匹配；跨模型降级默认关闭，见集群页路由策略）" % (model,))
         resp.headers["X-Request-Id"] = request_id
         return resp
@@ -427,6 +429,10 @@ async def _proxy(request: Request, body: bytes, normalize: bool,
 
     headers = [(k, v) for k, v in request.headers.items()
                if k.lower() not in HOP_BY_HOP]
+    # 上游鉴权来自【主机配置】里的 engine.api_key，不是客户端带来的网关 key
+    # （网关 key 已被 HOP_BY_HOP 拦掉，绝不外泄给引擎）。缺这一步，带鉴权的
+    # NInfer/SGLang 会直接 401 invalid_api_key。
+    headers += list(auth_headers(mon.cfg.engine.api_key).items())
     path = request.url.path
     attempt = 0
     retries = 0
@@ -586,7 +592,8 @@ async def models(request: Request):
         for mon in mons:
             host_id = mon.cfg.id
             try:
-                r = await client.get(upstream_url(mon) + "/v1/models")
+                r = await client.get(upstream_url(mon) + "/v1/models",
+                                     headers=auth_headers(mon.cfg.engine.api_key))
                 if r.status_code != 200:
                     errors.append("%s: HTTP %d" % (host_id, r.status_code))
                     continue
@@ -638,6 +645,6 @@ async def passthrough(request: Request, path: str):
 
 def _online(mon) -> bool:
     try:
-        return bool((mon.snapshot().get("llama") or {}).get("online"))
+        return bool(engine_of(mon.snapshot()).get("online"))
     except Exception:
         return False

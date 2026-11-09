@@ -7,10 +7,12 @@ EngineHttp（sglang / ninfer / vllm 走）使用，而 llama_cpp 走遗留 Llama
 """
 import asyncio
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from backend.config import EngineCfg, HostConfig, LlamaCfg, SshCfg
+from backend.engine.httpbase import AUTH_RETRY_S
 from backend.pollers import llama_api
 from backend.pollers.llama_api import LlamaPoller
 
@@ -130,3 +132,41 @@ def test_offline_when_key_missing_but_server_requires_it():
         assert poller._fail_count >= llama_api.FAIL_OFFLINE
     finally:
         srv.shutdown()
+
+
+# ---------------------------------------------------------- 失败节奏：退避 / 降频
+def test_auth_failure_logged_once_with_actionable_reason(caplog):
+    """401 只报一次并写清「去哪儿改什么」，同时立刻判离线。
+
+    2026-11-08 实测：2080ai 未填 Engine API Key，按 interval 连撞出 3.8 万条
+    401 WARNING —— 日志被刷平，真正的问题反而看不见。
+    """
+    p = LlamaPoller(_cfg(None), _Events())
+    with caplog.at_level(logging.WARNING, logger="llmlens.llama"):
+        for i in range(50):
+            p._on_fail(float(i), RuntimeError("401"), status=401)
+    auth = [r for r in caplog.records if "鉴权失败" in r.getMessage()]
+    assert len(auth) == 1
+    assert "Engine API Key" in auth[0].getMessage()
+    assert p._auth_blocked is True
+    assert p._fail_count >= llama_api.FAIL_OFFLINE   # 不必等满 3 次才判离线
+
+
+def test_auth_blocked_polls_slowly_until_key_is_fixed():
+    """永久性错误的下一轮等待固定为 AUTH_RETRY_S（补 key 后无需重启面板即恢复）。"""
+    p = LlamaPoller(_cfg(None), _Events())
+    p._on_fail(0.0, RuntimeError("403"), status=403)
+    assert p._next_delay() == AUTH_RETRY_S
+
+
+def test_transient_failure_uses_exponential_backoff():
+    """连接被拒/超时属瞬态：走指数退避，不锁鉴权闸门。"""
+    p = LlamaPoller(_cfg(None), _Events())
+    iv = p.cfg.llama.interval
+    assert p._next_delay() == iv          # 没失败过 → 正常节奏
+    p._on_fail(0.0, OSError("connection refused"))
+    assert p._auth_blocked is False
+    d1 = p._next_delay()
+    assert d1 > iv
+    p._on_fail(1.0, OSError("connection refused"))
+    assert p._next_delay() > d1          # 继续拉长，直到 30s 上限

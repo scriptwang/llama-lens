@@ -195,6 +195,29 @@ class AppConfig:
 # 解析
 # ---------------------------------------------------------------------------
 
+def engine_http_base(cfg) -> str:
+    """引擎 HTTP 基址（不含 /v1）：**与采集器同源**，代理/测试/压测才有资格说"引擎在线"。
+
+    - sglang / vllm / ninfer：适配器照 `engine.host/port` 轮询（`engine.port` 是显式配置，
+      未填时取引擎规格默认端口，如 sglang 30000）。
+    - llama_cpp：采集走 `LlamaPoller`，它读 `llama.host/port`（历史行为，见 spec.use_llama_port），
+      所以端口以 `llama.port` 为准。
+
+    老代码在网关/测试里一律拼 `llama.host/port`，遇到 engine_port ≠ llama_port 的主机
+    （sglang 30000 vs llama 8080）就变成「监控显示在线、网关打过去 502」。
+    """
+    ecfg = getattr(cfg, "engine", None)
+    lhost, lport = cfg.llama.host, cfg.llama.port
+    if ecfg is None:
+        return "http://%s:%d" % (lhost, lport)
+    host = (getattr(ecfg, "host", "") or "").strip() or lhost
+    if (getattr(ecfg, "type", "") or "").lower() == "llama_cpp":
+        port = int(lport or getattr(ecfg, "port", 0) or 0)
+    else:
+        port = int(getattr(ecfg, "port", 0) or lport or 0)
+    return "http://%s:%d" % (host, port)
+
+
 def _build_llama(d: dict) -> LlamaCfg:
     d = d or {}
     return LlamaCfg(

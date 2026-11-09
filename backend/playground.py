@@ -16,6 +16,9 @@ from pydantic import BaseModel
 
 from .api import _monitor
 from .ctl.routers.auth import get_current_user
+from .config import engine_http_base
+from .engine.httpbase import auth_headers
+from .monitor import engine_of
 
 router = APIRouter(prefix="/api/hosts", tags=["playground"])
 
@@ -47,13 +50,31 @@ def playground_info(host_id: str, request: Request, user: str = Depends(get_curr
     """Endpoint 信息：OpenAI 兼容地址 + 当前模型名 + 在线状态"""
     mon = _monitor(request, host_id)
     cfg = mon.cfg
-    ll = mon.snapshot().get("llama") or {}
-    model = ll.get("model") or {}
+    eng = engine_of(mon.snapshot())
+    model = eng.get("model") or {}
     return {
-        "endpoint": "http://%s:%d/v1" % (cfg.llama.host, cfg.llama.port),
+        "endpoint": engine_http_base(cfg) + "/v1",
         "model": model.get("name") or "",
-        "online": bool(ll.get("online")),
+        "online": bool(eng.get("online")),
+        # 引擎类型：llama.cpp / ninfer / sglang。前端据此把「离线」说清楚：
+        # 是真的连不上，还是引擎在线但 Chat 端口不通
+        "engine": eng.get("type") or "",
+        "engine_display": eng.get("display") or "",
     }
+
+
+def _engine_label(mon) -> str:
+    """错误文案里的引擎名：不能写死 llama-server，NInfer/SGLang/vLLM 都会撒谎。"""
+    return (engine_of(mon.snapshot()).get("display") or "引擎")
+
+
+def _upstream_headers(mon) -> dict:
+    """带引擎 API Key 的请求头（主机配置里 engine.api_key 解密后的值）。
+
+    采集器一直是带 key 的（所以监控页显示在线），但聊天/压测此前不带，
+    需要鉴权的引擎直接回 401 invalid_api_key。
+    """
+    return auth_headers(getattr(mon.cfg.engine, "api_key", None))
 
 
 @router.post("/{host_id}/chat")
@@ -66,7 +87,7 @@ async def chat(host_id: str, req: ChatReq, request: Request, user: str = Depends
             media_type="text/event-stream")
     mon = _monitor(request, host_id)
     cfg = mon.cfg
-    base = "http://%s:%d" % (cfg.llama.host, cfg.llama.port)
+    base = engine_http_base(cfg)
     body = {
         "messages": req.messages,
         "stream": True,
@@ -87,11 +108,12 @@ async def chat(host_id: str, req: ChatReq, request: Request, user: str = Depends
         usage_tokens: Optional[int] = None
         try:
             async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(CONNECT_TIMEOUT, read=READ_TIMEOUT)) as client:
+                    timeout=httpx.Timeout(CONNECT_TIMEOUT, read=READ_TIMEOUT),
+                    headers=_upstream_headers(mon)) as client:
                 async with client.stream("POST", base + "/v1/chat/completions", json=body) as resp:
                     if resp.status_code != 200:
                         detail = (await resp.aread()).decode("utf-8", "replace")[:500]
-                        yield _sse("error", {"msg": "llama-server 返回 %d：%s" % (resp.status_code, detail)})
+                        yield _sse("error", {"msg": "%s 返回 %d：%s" % (_engine_label(mon), resp.status_code, detail)})
                         return
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -189,7 +211,7 @@ async def stress(host_id: str, req: StressReq, request: Request,
 
     mon = _monitor(request, host_id)
     cfg = mon.cfg
-    base = "http://%s:%d" % (cfg.llama.host, cfg.llama.port)
+    base = engine_http_base(cfg)
     body = {
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
@@ -199,8 +221,8 @@ async def stress(host_id: str, req: StressReq, request: Request,
     }
 
     async def gen():
-        if not (mon.snapshot().get("llama") or {}).get("online"):
-            yield _sse("error", {"msg": "llama 离线，无法压测"})
+        if not engine_of(mon.snapshot()).get("online"):
+            yield _sse("error", {"msg": "引擎离线，无法压测（先看监控 Tab 的引擎状态）"})
             return
         sem = asyncio.Semaphore(concurrency)
         results: List[dict] = []
@@ -250,7 +272,8 @@ async def stress(host_id: str, req: StressReq, request: Request,
 
         try:
             t0 = time.time()
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=STRESS_READ_TIMEOUT)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=STRESS_READ_TIMEOUT),
+                                         headers=_upstream_headers(mon)) as client:
                 tasks = [asyncio.create_task(one(client)) for _ in range(total)]
                 for fut in asyncio.as_completed(tasks):
                     r = await fut

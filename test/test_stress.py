@@ -14,8 +14,16 @@ class FakeLlamaCfg:
     port = 9999
 
 
+class FakeEngineCfg:
+    type = "llama_cpp"
+    host = "127.0.0.1"
+    port = 9999
+    api_key = None
+
+
 class FakeCfg:
     llama = FakeLlamaCfg()
+    engine = FakeEngineCfg()
 
 
 class FakeMon:

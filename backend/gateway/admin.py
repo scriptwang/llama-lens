@@ -22,6 +22,8 @@ from pydantic import BaseModel
 
 from ..ctl.errors import ApiError, INTERNAL, VALIDATION_FAILED, ok
 from ..ctl.routers.auth import get_current_user
+from ..engine.httpbase import auth_headers
+from ..monitor import engine_of
 from .routing import route as do_route, upstream_url
 
 router = APIRouter(prefix="/api/gateway", tags=["gateway-admin"])
@@ -41,7 +43,7 @@ def _store(request: Request):
 
 def _online(mon) -> bool:
     try:
-        return bool((mon.snapshot().get("llama") or {}).get("online"))
+        return bool(engine_of(mon.snapshot()).get("online"))
     except Exception:
         return False
 
@@ -219,8 +221,8 @@ def list_gateway_hosts(request: Request, user: str = Depends(get_current_user)):
     out = []
     for mon in (registry.monitors.values() if registry else []):
         try:
-            llama = mon.snapshot().get("llama") or {}
-            model_name = (llama.get("model") or {}).get("name") or ""
+            eng = engine_of(mon.snapshot())
+            model_name = (eng.get("model") or {}).get("name") or ""
         except Exception:
             model_name = ""
         out.append({
@@ -391,7 +393,8 @@ async def stress(req: StressReq, request: Request,
                 usage_tokens: Optional[int] = None
                 try:
                     async with client.stream("POST", upstream + "/v1/chat/completions",
-                                             json=body) as resp:
+                                             json=body,
+                                             headers=auth_headers(mon.cfg.engine.api_key)) as resp:
                         if resp.status_code != 200:
                             detail = (await resp.aread()).decode("utf-8", "replace")[:200]
                             return {"ok": False, "error": "HTTP %d %s" % (resp.status_code, detail)}

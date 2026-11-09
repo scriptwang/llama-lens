@@ -27,6 +27,22 @@ HOST_SERIES = ("cpu", "mem_used", "mem_buff_cache", "swap_used",
 GPU_PREFIXES = ("gpu_util_", "gpu_mem_", "gpu_temp_", "gpu_power_")
 
 
+def engine_of(snap: Dict[str, Any]) -> Dict[str, Any]:
+    """取快照里的引擎块。
+
+    多引擎改造前这个块叫 "llama"，改造后统一成 "engine"（见 _build_snapshot）。
+    旧调用点写 `snap.get("llama")` 不会报错，只会静默拿到 {} —— 表现是
+    「引擎永远离线、模型名永远空」，所以所有读取必须走这里。
+    保留 "llama" 回退只为兼容可能存在的旧快照消费方。
+    """
+    if not isinstance(snap, dict):
+        return {}
+    blk = snap.get("engine")
+    if not isinstance(blk, dict):
+        blk = snap.get("llama")
+    return blk if isinstance(blk, dict) else {}
+
+
 class HostMonitor:
     def __init__(self, cfg: HostConfig, global_cfg: GlobalConfig, writer=None):
         self.cfg = cfg

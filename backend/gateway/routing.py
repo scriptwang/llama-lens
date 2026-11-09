@@ -17,12 +17,15 @@ import logging
 import random
 from typing import Optional
 
+from ..config import engine_http_base
+from ..monitor import engine_of
+
 log = logging.getLogger("llmlens.gateway.routing")
 
 
 def _model_name(mon) -> str:
     try:
-        model = ((mon.snapshot().get("llama") or {}).get("model")) or {}
+        model = (engine_of(mon.snapshot()).get("model")) or {}
         return (model.get("name") or model.get("path") or "").strip()
     except Exception:
         return ""
@@ -30,7 +33,7 @@ def _model_name(mon) -> str:
 
 def _is_online(mon) -> bool:
     try:
-        return bool((mon.snapshot().get("llama") or {}).get("online"))
+        return bool(engine_of(mon.snapshot()).get("online"))
     except Exception:
         return False
 
@@ -38,7 +41,7 @@ def _is_online(mon) -> bool:
 def _speed(mon) -> float:
     """生成速度（档2 LB 分流依据；拿不到按 0）。"""
     try:
-        return float((mon.snapshot().get("llama") or {}).get("gen_speed_tps") or 0.0)
+        return float(engine_of(mon.snapshot()).get("gen_speed_tps") or 0.0)
     except Exception:
         return 0.0
 
@@ -150,6 +153,7 @@ def route(model: str, registry, default_host: str = "", excluded=None, strategy=
 
 
 def upstream_url(mon) -> str:
-    """llama-server 地址：http://{llama.host}:{llama.port}。"""
-    llama = mon.cfg.llama
-    return "http://%s:%d" % (llama.host, llama.port)
+    """引擎 HTTP 地址：与采集器同源（engine.host/port），不是 llama.host/port。
+    两者在 engine_port ≠ llama_port 的主机上不同（如 sglang 30000），
+    用错端口就变成「监控显示在线、网关打过去 502」。"""
+    return engine_http_base(mon.cfg)
