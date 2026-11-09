@@ -67,6 +67,30 @@ def test_1m_query_stride(tmp_path):
     store.close()
 
 
+def test_cleanup_cutoff_advances_after_long_uptime(tmp_path, monkeypatch):
+    """长进程的保留期清理必须按「现在」重算 cutoff。
+
+    曾经 cutoff 只在 HistoryWriter.__init__ 算一次：进程跑过保留期之后，cutoff
+    永远停在「启动时刻 − raw_days」，之后写入的原始行再也删不掉——清理每小时
+    执行却什么也不删，原始表只增不减。
+    """
+    day = 86400
+    started = 1_800_000_000
+    clock = {"t": float(started)}
+    monkeypatch.setattr("backend.history.time.time", lambda: clock["t"])
+    store = HistoryStore(str(tmp_path / "h.db"))
+    w = HistoryWriter(store, flush_interval=1.0, raw_days=7, agg_days=90, events_days=30)
+
+    clock["t"] = float(started + day)          # 启动后第 1 天写入的原始行
+    store.write_engine([("h1", started + day, 1.0, 2.0, 3.0, None, None)])
+    assert len(store.query_engine("h1", started, started + 2 * day)) == 1
+
+    clock["t"] = float(started + 10 * day)     # 进程跑了 10 天后的例行清理（raw_days=7）
+    w._cleanup_due()
+    assert len(store.query_engine("h1", started, started + 11 * day)) == 0
+    store.close()
+
+
 def test_writer_flush_and_close(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
     w = HistoryWriter(store, flush_interval=1.0, raw_days=7, agg_days=90, events_days=30)

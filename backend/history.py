@@ -216,6 +216,17 @@ class HistoryStore:
         return [{"ts": float(r[0]), "level": r[1], "type": r[2], "msg": r[3]}
                 for r in reversed(rows)]
 
+    def query_events_range(self, host_id: str, t0: int, t1: int,
+                           limit: int = 500) -> List[Dict[str, Any]]:
+        """[t0, t1] 时间窗内的事件（旧→新）。供功耗夜间报告摘录 power_* 事件。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, level, type, message FROM events "
+                "WHERE host_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT ?",
+                (host_id, t0, t1, limit)).fetchall()
+        return [{"ts": float(r[0]), "level": r[1], "type": r[2], "msg": r[3]}
+                for r in rows]
+
     # ------------------------------------------------------------------
     # 聚合与清理
     # ------------------------------------------------------------------
@@ -303,9 +314,15 @@ class HistoryWriter:
                  raw_days: int = 7, agg_days: int = 90, events_days: int = 30):
         self._store = store
         self._flush_interval = max(1.0, float(flush_interval))
-        self._raw_cutoff = int(time.time()) - raw_days * 86400
-        self._agg_cutoff = int(time.time()) - agg_days * 86400
-        self._events_cutoff = int(time.time()) - events_days * 86400
+        # 保留期按天数存，cutoff 在每次清理时按当前时间重算（见 _cleanup_due）。
+        # 在构造时算一次 = 长进程里永远删「启动时刻 − N 天」之前的数据，
+        # 跑满 N 天后 cutoff 再也不前进，原始表从此只增不减。
+        self._raw_days = int(raw_days)
+        self._agg_days = int(agg_days)
+        self._events_days = int(events_days)
+        self._raw_cutoff = int(time.time()) - self._raw_days * 86400
+        self._agg_cutoff = int(time.time()) - self._agg_days * 86400
+        self._events_cutoff = int(time.time()) - self._events_days * 86400
         self._engine_rows: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
         self._host: Dict[Tuple[str, int], Dict[str, Optional[float]]] = {}
         self._events: List[Tuple] = []
@@ -404,10 +421,18 @@ class HistoryWriter:
         if now - self._last_cleanup < 3600:
             return
         self._last_cleanup = now
+        # 每小时清理都按「现在」重算 cutoff，保留期才会随进程年龄往前走
+        self._raw_cutoff = int(now - self._raw_days * 86400)
+        self._agg_cutoff = int(now - self._agg_days * 86400)
+        self._events_cutoff = int(now - self._events_days * 86400)
         try:
             self._store.cleanup(self._raw_cutoff, self._agg_cutoff, self._events_cutoff)
-            log.info("历史数据保留期清理完成（原始 %ds 前 / 聚合 %ds 前）",
-                     self._raw_cutoff, self._agg_cutoff)
+            # 注意：cutoff 是绝对时间戳，不是"多少秒前"。此前用 %ds 打印，
+            # 日志里出现"原始 1793538636s 前"这种把时间戳当秒数的句子（读起来像
+            # 保留期 57 年），排查保留期问题时纯属误导。
+            log.info("历史数据保留期清理完成（原始删除早于 %s / 聚合删除早于 %s）",
+                     time.strftime("%Y-%m-%d %H:%M", time.localtime(self._raw_cutoff)),
+                     time.strftime("%Y-%m-%d %H:%M", time.localtime(self._agg_cutoff)))
         except sqlite3.Error:
             log.exception("历史数据清理失败")
 
