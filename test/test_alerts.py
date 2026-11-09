@@ -51,3 +51,43 @@ def test_mtp_inverted_and_ctx():
     m = {x["metric"]: x["level"] for x in a}
     assert m["mtp"] == "danger"   # 60% < 65（低于阈值告警）
     assert m["ctx"] == "warn"     # 85% >= 80
+
+
+# ---------------- KV 池语义（kind=kv）：高水位=缓存热，只有准入伤害才告警 ----------------
+def _kv_engine(pct, exhausted_delta=0, waiting=0):
+    eng = _llama()
+    eng["ctx"] = {"pct": pct, "kind": "kv", "exhausted_delta": exhausted_delta}
+    eng["queue"] = {"waiting": waiting}
+    return eng
+
+
+def test_kv_high_water_no_pressure_no_alert():
+    """97.3% 满池 + 无排队 + 无失败 → 不告警（缓存满是正常且有益）。"""
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, _kv_engine(97.3), _hm())
+    assert not [x for x in a if x["metric"] == "ctx"]
+
+
+def test_kv_exhausted_is_danger():
+    """Δexhausted>0：引擎真的因池放不下拒绝请求 → danger（与水位无关）。"""
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, _kv_engine(60.0, exhausted_delta=1), _hm())
+    m = {x["metric"]: x["level"] for x in a}
+    assert m["ctx"] == "danger"
+
+
+def test_kv_high_water_with_waiting_warn():
+    """池 ≥98% 且有请求排队 → warn。"""
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, _kv_engine(98.5, waiting=2), _hm())
+    m = {x["metric"]: x["level"] for x in a}
+    assert m["ctx"] == "warn"
+
+
+def test_kv_missing_exhausted_field_still_safe():
+    """sglang/vllm 无 exhausted 指标（字段缺失）：只按 高水位+排队 规则，不崩不误报。"""
+    eng = _kv_engine(99.0)
+    del eng["ctx"]["exhausted_delta"]
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm())
+    assert not [x for x in a if x["metric"] == "ctx"]   # waiting=0 → 无排队压力
+    eng2 = _kv_engine(99.0, waiting=1)
+    del eng2["ctx"]["exhausted_delta"]
+    m2 = {x["metric"]: x["level"] for x in evaluate_alerts(DEFAULT_THRESHOLDS, eng2, _hm())}
+    assert m2["ctx"] == "warn"

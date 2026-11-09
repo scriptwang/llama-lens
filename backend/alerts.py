@@ -58,8 +58,25 @@ def evaluate_alerts(thresholds: Dict[str, Dict[str, float]],
     for mnt in (host_metrics.get("disk") or {}).get("mounts") or []:
         check("disk:%s" % mnt.get("mount"), mnt.get("use_pct"), "disk")
 
-    # 上下文占用（kind 可为 ctx 或 kv，两者都是百分比，语义一致）
-    check("ctx", (engine.get("ctx") or {}).get("pct"), "ctx")
+    # 上下文占用：数字同为百分比，但两种 kind 的语义不同，评估规则必须分流。
+    # kind=ctx（llama.cpp 槽位）：占用 = 真实会话上下文，高水位 = 拒绝风险 → 按阈值（80/90）。
+    # kind=kv（ninfer/sglang/vllm 缓存池）：高水位 = 缓存热（正常且有益，命中率才是价值），
+    #   只有准入伤害证据才告警：
+    #     danger：Δexhausted > 0（引擎明确因池内放不下面拒绝请求；ninfer 提供该指标）
+    #     warn：池 ≥98% 且有请求排队（高水位只有伴随准入压力才算问题）
+    #   98 是规则常量而非水位阈值：可配的是「是否排队」这条已有 queue 告警，不新增配置形态。
+    ctx_blk = engine.get("ctx") or {}
+    if ctx_blk.get("kind") == "kv":
+        d_ex = ctx_blk.get("exhausted_delta")
+        if d_ex is not None and d_ex > 0:
+            add("ctx", "danger", d_ex, 0)
+        else:
+            waiting = (engine.get("queue") or {}).get("waiting") or 0
+            pct = ctx_blk.get("pct")
+            if pct is not None and pct >= 98.0 and waiting > 0:
+                add("ctx", "warn", pct, 98.0)
+    else:
+        check("ctx", ctx_blk.get("pct"), "ctx")
 
     # 投机解码接受率（统一字段 speculative.accept_rate；阈值键沿用 mtp，用户配置不变）
     spec = engine.get("speculative") or {}
