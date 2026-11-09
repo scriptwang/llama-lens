@@ -94,7 +94,9 @@ class VllmEngine(EngineAdapter):
                 return v
         return None
 
-    async def _fast_cycle(self) -> None:
+    async def _fast_cycle(self) -> bool:
+        """返回本轮是否连通。False = 本周期失败，PollRunner 据此指数退避
+        （引擎不在时 1s 一轮猛重试只会白撞，见 httpbase.backoff_delay）。"""
         now = time.time()
         probe = get_spec(self.type_name).probe
         ok, status, _ = await self._http.get(probe.path)
@@ -113,6 +115,7 @@ class VllmEngine(EngineAdapter):
         if not online:
             self._counters = {}
             self._counter_ts = None
+        return online
 
     def _apply_metrics(self, metrics: Dict[str, Any], now: float) -> None:
         st = self.state
@@ -203,8 +206,9 @@ class VllmEngine(EngineAdapter):
         if spec.get("accept_rate") is None:
             return None
         # 时序列名必须是 history.ENGINE_SERIES 里的 mtp_acceptance；
-        # 自造 accept_rate 会被 HistoryWriter 静默丢弃（ts_engine 无该列）
-        return {"mtp_acceptance": spec["accept_rate"] * 100.0}
+        # 自造 accept_rate 会被 HistoryWriter 静默丢弃（ts_engine 无该列）。
+        # 序列口径是 0–1 比值（前端 spark/趋势图统一 ×100），不得再 ×100。
+        return {"mtp_acceptance": spec["accept_rate"]}
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,
                     prompt: float, source: str) -> Dict[str, Any]:

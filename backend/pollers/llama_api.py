@@ -4,6 +4,7 @@
 - 引擎鉴权：cfg.engine.api_key 存在时全部请求带 Authorization: Bearer（复用 engine/httpbase.auth_headers）。
 - 每 slot 速度差分（n_decoded / n_prompt_tokens_processed），任务开始/结束事件。
 - 连续 3 次请求失败 → online=False + engine_down 事件；恢复 → engine_up。
+- 连续失败指数退避（上限 30s）；401/403 属永久性错误 → 只报一次 + 慢复查（AUTH_RETRY_S）。
 - 模型路径变化 → model_change 事件。
 - 兼容 Python 3.9。
 """
@@ -15,7 +16,8 @@ from typing import Any, Dict, Optional
 import httpx
 
 from ..config import HostConfig
-from ..engine.httpbase import auth_headers
+from ..engine.httpbase import (AUTH_RETRY_S, auth_headers, backoff_delay,
+                               is_permanent_status)
 from ..events import EventDetector
 
 log = logging.getLogger("llmlens.llama")
@@ -84,6 +86,7 @@ class LlamaPoller:
         }
         self._slot_states: Dict[int, _SlotState] = {}
         self._fail_count = 0
+        self._auth_blocked = False
         self._client: Optional[httpx.AsyncClient] = None
         self._stopped = False
         self._model_path: Optional[str] = None
@@ -117,12 +120,24 @@ class LlamaPoller:
                     # 单周期异常（如 /slots 返回畸形数据）不能杀死整个 poller 任务，
                     # 否则该主机的 llama 采集将永久停止且无重启机制（同 SshPoller/LogPoller）
                     log.exception("[%s] llama 采集周期异常", self.cfg.id)
-                await asyncio.sleep(self.cfg.llama.interval)
+                await asyncio.sleep(self._next_delay())
         finally:
             await self._client.aclose()
 
     def stop(self) -> None:
         self._stopped = True
+
+    # ------------------------------------------------------------------
+    def _next_delay(self) -> float:
+        """下一轮等待：正常 = interval；连续失败 = 指数退避；401/403 = 固定慢复查。
+
+        引擎不在时 1s 一轮猛重试只会刷日志和空连接（2026-11-08：2080ai 缺 API Key
+        累计 3.8 万条 401 WARNING）。永久性错误降频到 AUTH_RETRY_S，用户补 key 后
+        下一轮自动恢复。
+        """
+        if self._auth_blocked:
+            return AUTH_RETRY_S
+        return backoff_delay(self.cfg.llama.interval, self._fail_count)
 
     # ------------------------------------------------------------------
     async def _poll_fast(self, now: float) -> None:
@@ -131,11 +146,15 @@ class LlamaPoller:
             resp = await self._client.get("/slots")
             resp.raise_for_status()
             data = resp.json()
+        except httpx.HTTPStatusError as e:
+            self._on_fail(now, e, status=e.response.status_code)
+            return
         except Exception as e:
             self._on_fail(now, e)
             return
 
         self._fail_count = 0
+        self._auth_blocked = False
         if not self.state["online"]:
             self.state["online"] = True
             self.events.set_engine_online(now, True, (self.state["model"] or {}).get("name", ""))
@@ -153,9 +172,22 @@ class LlamaPoller:
             slots = []
         self._process_slots(slots, now)
 
-    def _on_fail(self, now: float, err: Exception) -> None:
+    def _on_fail(self, now: float, err: Exception,
+                 status: Optional[int] = None) -> None:
         self._fail_count += 1
-        if self._fail_count == 1 or self._fail_count % 30 == 0:
+        if is_permanent_status(status):
+            # 永久性错误：重试不可能变好。只报一次并给出可执行原因，
+            # 之后按 AUTH_RETRY_S 慢复查（见 _next_delay）。
+            if not self._auth_blocked:
+                self._auth_blocked = True
+                log.warning("[%s] llama 引擎鉴权失败(%d)：引擎以 --api-key 启动，"
+                            "请在【主机管理】为该主机填写 Engine API Key；"
+                            "已降频至 %.0fs 复查（此前每 %.0fs 撞一次）",
+                            self.cfg.id, status, AUTH_RETRY_S,
+                            self.cfg.llama.interval)
+            # 不必再等 3 次才判离线：401 已确定拿不到数据
+            self._fail_count = max(self._fail_count, FAIL_OFFLINE)
+        elif self._fail_count == 1 or self._fail_count % 30 == 0:
             log.warning("[%s] llama 请求失败(%d): %s", self.cfg.id, self._fail_count, err)
         if self._fail_count >= FAIL_OFFLINE and self.state["online"]:
             self.state["online"] = False

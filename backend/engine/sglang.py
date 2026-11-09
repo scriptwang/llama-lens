@@ -9,6 +9,7 @@ prompt = 最近 5s 窗口内逐区间（KV 池占用增量 − 同区间 decode 
 并发下少计）；单区间占用增量超过 PREFILL_MAX_TPS·Δt 的跳变是缓存前缀激活
 （cached KV → active 状态迁移），不计为 prefill 计算。
 连续 3 次请求失败 → online=False + engine_down 事件；恢复 → engine_up。
+连续失败指数退避（上限 30s）；401/403 属永久性错误 → 只报一次 + 慢复查（AUTH_RETRY_S）。
 只读：绝不调用 /health_generate、/flush_cache、/abort_request 等写接口。
 兼容 Python 3.9。
 """
@@ -23,6 +24,7 @@ import httpx
 from ..config import HostConfig
 from ..events import EventDetector
 from .base import EngineAdapter
+from .httpbase import AUTH_RETRY_S, backoff_delay, is_permanent_status
 
 log = logging.getLogger("llmlens.sglang")
 
@@ -98,6 +100,8 @@ class SglangEngine(EngineAdapter):
         }
         self._tasks = []
         self._fails = 0
+        self._auth_blocked = False
+        self._last_status: Optional[int] = None
         self._stopped = False
         self._prefill_hist: deque = deque(maxlen=15)  # (ts, used_sum, decode_tok_sum)
         self._last_decode: Optional[Tuple[float, float]] = None
@@ -137,22 +141,41 @@ class SglangEngine(EngineAdapter):
             try:
                 now = time.time()
                 data = await self._get("/v1/loads")
+                status = self._last_status  # 紧跟 await 取，避免与慢采交错
                 if data is None:
                     self._fails += 1
-                    if self._fails == 1 or self._fails % 30 == 0:
-                        log.warning("[%s] SGLang /v1/loads 采集失败（连续 %d 次）",
-                                    self.cfg.id, self._fails)
+                    if is_permanent_status(status):
+                        # 永久性错误：重试不会变好，只报一次 + 给出可执行原因
+                        if not self._auth_blocked:
+                            self._auth_blocked = True
+                            log.warning("[%s] SGLang 鉴权失败(%d)：请在【主机管理】为该主机填写 "
+                                        "Engine API Key；已降频至 %.0fs 复查",
+                                        self.cfg.id, status, AUTH_RETRY_S)
+                    elif self._fails == 1 or self._fails % 30 == 0:
+                        log.warning("[%s] SGLang /v1/loads 采集失败（连续 %d 次，下轮退避 %.0fs）",
+                                    self.cfg.id, self._fails, self._next_delay())
                     if self._fails >= FAIL_OFFLINE and self.state["online"]:
                         self._set_online(False, now)
                 else:
                     self._fails = 0
+                    self._auth_blocked = False
                     self._apply_loads(data, now)
                     if not self.state["online"]:
                         self._set_online(True, now)
             except Exception:
                 # 单周期异常不能杀死整个采集任务（同 LlamaPoller/SshPoller）
                 log.exception("[%s] SGLang 快采周期异常", self.cfg.id)
-            await asyncio.sleep(self._interval)
+            await asyncio.sleep(self._next_delay())
+
+    def _next_delay(self) -> float:
+        """下一轮等待：正常 = interval；连续失败 = 指数退避；401/403 = 固定慢复查。
+
+        服务不在时按 1s 猛重试毫无收益：2026-11-08 ai 的 SGLang 端口拒连，
+        连撞 4.4 万次（4.4 万条 WARNING + 4.4 万次无效 TCP 连接）。
+        """
+        if self._auth_blocked:
+            return AUTH_RETRY_S
+        return backoff_delay(self._interval, self._fails)
 
     def _set_online(self, online: bool, now: float) -> None:
         self.state["online"] = online
@@ -330,9 +353,14 @@ class SglangEngine(EngineAdapter):
             self.events.set_model(now, name)
 
     async def _get(self, path: str) -> Optional[dict]:
+        """GET JSON。失败返回 None，同时把 HTTP 状态码记入 _last_status
+        （连接类异常记 None），供快采循环区分瞬态失败与 401/403 永久性失败。
+        调用方须在 await 之后立即取值，不与其它 await 交错。"""
+        self._last_status = None
         try:
             r = await self._client.get(path)
             if r.status_code != 200:
+                self._last_status = r.status_code
                 return None
             return r.json()
         except Exception:

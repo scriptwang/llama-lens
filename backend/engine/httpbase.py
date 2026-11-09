@@ -18,6 +18,32 @@ import httpx
 log = logging.getLogger("llmlens.engine.http")
 
 MAX_BACKOFF_S = 30.0
+AUTH_RETRY_S = 60.0  # 401/403 的复查间隔（用户在 UI 补 key 后无需重启面板即可恢复）
+
+
+def backoff_delay(interval: float, fails: int, cap: Optional[float] = None) -> float:
+    """连续失败后的下一轮等待：interval, 2×, 4×, 8×…（上限 cap，默认 30s）。
+
+    保证结果永不低于 interval（慢循环 interval 可能大于 cap，退避不能把节奏加快）。
+
+    引擎宕机时按固定 interval 猛重试毫无收益，只有代价：2026-11-08 实测 ai 的
+    SGLang 端口拒连，单进程 1s 一轮连撞 4.4 万次（4.4 万条 WARNING + 4.4 万次
+    无效 TCP 连接）。fast 循环上限 30s 与引擎重启的 ~31s 窗口兼容，恢复仍属秒级。
+    """
+    base = float(interval)
+    if fails <= 0:
+        return base
+    limit = max(base, MAX_BACKOFF_S if cap is None else float(cap))
+    return min(limit, base * (2 ** min(int(fails), 5)))
+
+
+def is_permanent_status(status: Optional[int]) -> bool:
+    """永久性 HTTP 错误：重试不会变好，只有用户改配置才会（401/403 缺/错 API Key）。
+
+    与"连接被拒/超时"这类瞬态错误必须分开：前者需要慢复查 + 只报一次并给出
+    可执行原因，后者需要退避重试。2026-11-08 实测 2080ai 缺 key 刷了 3.8 万条 401。
+    """
+    return status in (401, 403)
 
 
 def base_url(host: str, port: int) -> str:
@@ -88,7 +114,12 @@ class EngineHttp:
 
 
 class PollRunner:
-    """fast/slow 双循环调度器。子类/调用方提供两个 async 回调，本类只管节奏与退避。"""
+    """fast/slow 双循环调度器。子类/调用方提供两个 async 回调，本类只管节奏与退避。
+
+    失败有两种报法：抛异常（旧约定），或回调返回 False（引擎不可达属预期，
+    不该用异常当控制流）。两者都计退避；两循环各自计数，否则慢循环每 30s 的
+    成功会把快循环累积的退避清零（2026-11-08 复查发现并修）。
+    """
 
     def __init__(self, fast, slow, fast_interval: float = 1.0, slow_interval: float = 30.0,
                  label: str = ""):
@@ -102,24 +133,30 @@ class PollRunner:
         # 避免在非运行 loop 中构造后跨 loop 使用（测试里会多次 asyncio.run）。
         self._stop: Optional[asyncio.Event] = None
         self._fails = 0
+        self._fails_slow = 0
 
-    def backoff(self) -> float:
+    def backoff(self, fails: Optional[int] = None) -> float:
         """连续失败指数退避：1,2,4,8,16,30,30…（上限 MAX_BACKOFF_S）。"""
-        if self._fails <= 0:
-            return self._fast_interval
-        return min(MAX_BACKOFF_S, self._fast_interval * (2 ** min(self._fails, 5)))
+        return backoff_delay(self._fast_interval, self._fails if fails is None else fails)
 
-    async def _loop(self, fn, interval_attr: str) -> None:
+    async def _loop(self, fn, interval_attr: str, slow: bool = False) -> None:
+        attr = "_fails_slow" if slow else "_fails"
+        interval = getattr(self, interval_attr)
         while not self._stop.is_set():
+            fails = getattr(self, attr)
             try:
-                await fn()
-                self._fails = 0
+                res = await fn()
+                if res is False:                    # 回调报告「本周期失败」（不抛异常）
+                    fails += 1
+                else:
+                    fails = 0
             except asyncio.CancelledError:
                 raise
             except Exception:                      # 单周期异常不杀任务（已验证的必要行为）
-                self._fails += 1
-                log.warning("[%s] 采集周期异常（连续 %d 次）", self._label, self._fails, exc_info=True)
-            delay = self.backoff() if self._fails else getattr(self, interval_attr)
+                fails += 1
+                log.warning("[%s] 采集周期异常（连续 %d 次）", self._label, fails, exc_info=True)
+            setattr(self, attr, fails)
+            delay = backoff_delay(interval, fails) if fails else interval
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=delay)
             except asyncio.TimeoutError:
@@ -129,7 +166,7 @@ class PollRunner:
         self._stop = asyncio.Event()
         self._tasks = [
             asyncio.create_task(self._loop(self._fast, "_fast_interval")),
-            asyncio.create_task(self._loop(self._slow, "_slow_interval")),
+            asyncio.create_task(self._loop(self._slow, "_slow_interval", slow=True)),
         ]
 
     async def stop(self) -> None:
