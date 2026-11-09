@@ -23,7 +23,16 @@ async function request(method, url, body) {
     window.location.href = '/login'
     throw new Error(`${url} → 401`)
   }
-  if (!resp.ok) throw new Error(`${url} → ${resp.status}`)
+  if (!resp.ok) {
+    // /api/power、/api/gateway 用 FastAPI HTTPException：原因在 body.detail。
+    // 只报状态码会把「该主机未开启【允许自动动作】」这类可执行信息丢掉。
+    let detail = ''
+    try {
+      const j = await resp.json()
+      detail = (j && (j.detail || j.msg)) || ''
+    } catch (e) { /* 非 JSON 响应（如 HTML 错误页）忽略 */ }
+    throw new Error(detail || `${url} → ${resp.status}`)
+  }
   const j = await resp.json()
   return j && typeof j === 'object' && 'data' in j ? j.data : j
 }
@@ -67,4 +76,30 @@ export const api = {
   gatewaySetStrategy: (body) => request('PATCH', '/api/gateway/strategy', body),
   gatewaySetPrices: (body) => request('PATCH', '/api/gateway/prices', body),
   gatewaySetHostExcluded: (id, excluded) => request('PATCH', `/api/gateway/hosts/${encodeURIComponent(id)}`, { excluded }),
+  // 功耗（主机详情「功耗」Tab，详见 docs/02 功耗模块）
+  powerOverview: () => request('GET', '/api/power/overview'),
+  powerPolicy: () => request('GET', '/api/power/policy'),
+  powerSavePolicy: (body) => request('PUT', '/api/power/policy', body),
+  powerHostConfig: (id) => request('GET', `/api/power/hosts/${encodeURIComponent(id)}/config`),
+  powerSaveHostConfig: (id, body) => request('PUT', `/api/power/hosts/${encodeURIComponent(id)}/config`, body),
+  powerHistory: (id, params = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) q.set(k, v) })
+    const qs = q.toString()
+    return request('GET', `/api/power/hosts/${encodeURIComponent(id)}/history${qs ? '?' + qs : ''}`)
+  },
+  powerWake: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/wake`),
+  // 手动挂起/关机：后端限 action ∈ {suspend, poweroff}，并要求该主机已开【允许自动动作】
+  powerHostAction: (id, action) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/action`, { action }),
+  // 功耗审计：服务端分页（mid 省略 = 全部主机），返回 {rows, total, limit, offset}
+  powerActions: (opts = {}) => {
+    const q = new URLSearchParams()
+    if (opts.mid) q.set('mid', opts.mid)
+    q.set('limit', String(opts.limit || 25))
+    if (opts.offset) q.set('offset', String(opts.offset))
+    return request('GET', `/api/power/actions?${q.toString()}`)
+  },
+  powerReports: () => request('GET', '/api/power/reports'),
+  powerReport: (date) => request('GET', `/api/power/reports/${encodeURIComponent(date)}`),
+  powerRegenerateReport: (date) => request('POST', `/api/power/reports/${encodeURIComponent(date)}/regenerate`),
 }

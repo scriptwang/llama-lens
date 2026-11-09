@@ -1,5 +1,5 @@
 <template>
-  <div class="tab-pane pg">
+  <div class="tab-pane pg" :class="{ tall: pgTall }" :style="{ '--pg-w': pgWidthStyle }">
     <!-- Endpoint 信息卡 -->
     <div class="pg-endpoint">
       <span class="pg-dot" :class="info.online ? 'on' : 'off'"></span>
@@ -9,7 +9,14 @@
         <el-icon style="margin-right:3px"><CopyDocument /></el-icon>复制
       </el-button>
       <span v-if="info.model" class="pg-model">模型：{{ info.model }}</span>
-      <span v-if="!info.online" class="pg-offline">llama 离线，聊天不可用</span>
+      <span v-if="!info.online" class="pg-offline">{{ info.engine_display || '引擎' }} 离线，聊天与压测不可用</span>
+      <span v-else-if="info.engine_display" class="pg-engine">{{ info.engine_display }}</span>
+      <!-- 聊天栏宽度：窄屏别挤、宽屏别散（用户反馈「也没办法调整宽度啥的」） -->
+      <span class="pg-wseg" role="group" aria-label="聊天栏宽度">
+        <span class="pg-wseg-label">宽度</span>
+        <button v-for="w in WIDTH_OPTIONS" :key="w.v" type="button"
+                :class="{ on: pgWidth === w.v }" :title="w.tip" @click="setWidth(w.v)">{{ w.t }}</button>
+      </span>
     </div>
 
     <!-- 聊天区 -->
@@ -34,9 +41,13 @@
         </el-dropdown>
         <el-button size="small" @click="openStress"><el-icon class="pg-btn-ic"><Odometer /></el-icon>推理压测</el-button>
         <el-button v-if="chat.length" size="small" @click="clearCurrent"><el-icon class="pg-btn-ic"><Delete /></el-icon>清空当前</el-button>
+        <el-button size="small" :type="pgTall ? 'primary' : 'default'" :plain="!pgTall" @click="toggleTall"
+                   :title="pgTall ? '恢复默认聊天高度' : '把聊天区撑满到视口底部'">
+          <el-icon class="pg-btn-ic"><Rank /></el-icon>{{ pgTall ? '还原' : '撑满' }}
+        </el-button>
       </div>
     </div>
-    <div ref="chatBox" class="pg-chat">
+    <div ref="chatBox" class="pg-chat" :style="chatH ? { height: chatH + 'px' } : null">
       <div class="pg-col">
       <div v-if="loadingSessions && !chat.length" class="pg-empty">加载会话中…</div>
       <div v-else-if="!chat.length" class="pg-empty">
@@ -44,7 +55,13 @@
         <div class="pg-empty-sub">流式回复，自动统计 TTFT / tokens/s / 总耗时；支持图片（需模型带 mmproj）</div>
       </div>
       <div v-for="(m, i) in chat" :key="i" class="pg-msg" :class="m.role">
-        <div class="pg-role">{{ m.role === 'user' ? '你' : (m.model || modelFileName) }}</div>
+        <div class="pg-role">
+          <span class="pg-role-name">{{ m.role === 'user' ? '你' : (m.model || modelFileName) }}</span>
+          <button v-if="m.role === 'assistant' && m.content" class="pg-copybtn" type="button"
+                  title="复制这条回复" @click="copyMessage(m)">
+            <el-icon><CopyDocument /></el-icon>复制
+          </button>
+        </div>
         <div class="pg-content" :class="{ 'is-md': m.role === 'assistant' }">
           <template v-if="m.images && m.images.length">
             <img v-for="(src, j) in m.images" :key="j" :src="src" class="pg-img" />
@@ -68,10 +85,10 @@
           <span v-if="m.stopped" class="pg-stopped">（已手动停止）</span>
         </div>
         <div v-if="m.metrics" class="pg-metrics">
-          <span v-if="m.metrics.ttft_ms != null">TTFT {{ m.metrics.ttft_ms }} ms</span>
-          <span>· {{ m.metrics.tps }} tokens/s</span>
-          <span>· {{ (m.metrics.total_ms / 1000).toFixed(1) }} s</span>
-          <span>· {{ m.metrics.tokens }} tokens</span>
+          <span v-if="m.metrics.ttft_ms != null" class="pg-chip">首字 {{ m.metrics.ttft_ms }} ms</span>
+          <span class="pg-chip">{{ m.metrics.tps }} tok/s</span>
+          <span class="pg-chip">共 {{ (m.metrics.total_ms / 1000).toFixed(1) }} s</span>
+          <span class="pg-chip">{{ m.metrics.tokens }} tokens</span>
         </div>
       </div>
       </div>
@@ -194,8 +211,9 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Rank } from '@element-plus/icons-vue'
 import { renderMd } from '../utils/md'
 
 // Playground Tab（P1-1）：代理 llama-server 聊天（SSE 流式）+ TTFT/tokens/s 指标。
@@ -208,7 +226,7 @@ const props = defineProps({
   hostLabel: { type: String, default: '' },
 })
 
-const info = ref({ endpoint: '', model: '', online: false })
+const info = ref({ endpoint: '', model: '', online: false, engine: '', engine_display: '' })
 // 助手标签：显示模型文件名（路径取最后一段），无模型时回退「助手」
 const modelFileName = computed(() => {
   const m = info.value.model || ''
@@ -243,6 +261,61 @@ function resetParams() {
 }
 // 参数面板：默认收起（GPT 风格输入卡片），底部栏齿轮按钮展开
 const paramsOpen = ref(false)
+
+// ---------------- 版式：聊天栏宽度 + 聊天区高度（全局偏好，持久化） ----------------
+const WIDTH_OPTIONS = [
+  { v: 640, t: '窄', tip: '640px：读长文本最舒服' },
+  { v: 768, t: '标准', tip: '768px：默认，GPT 风格窄栏' },
+  { v: 1024, t: '宽', tip: '1024px：表格/代码多时更舒展' },
+  { v: 0, t: '满', tip: '满宽：跟着窗口铺满，不设上限' },
+]
+const WKEY = 'llamalens.pg.width'
+const TKEY = 'llamalens.pg.tall'
+const pgWidth = ref(768)
+try {
+  const saved = parseInt(localStorage.getItem(WKEY), 10)
+  if (!Number.isNaN(saved) && WIDTH_OPTIONS.some((w) => w.v === saved)) pgWidth.value = saved
+} catch { /* 忽略损坏的偏好 */ }
+function setWidth(v) {
+  pgWidth.value = v
+  try { localStorage.setItem(WKEY, String(v)) } catch { /* 忽略 */ }
+}
+// 0 = 满宽：CSS 里 max-width: none 是合法值，直接交给 var
+const pgWidthStyle = computed(() => (pgWidth.value > 0 ? pgWidth.value + 'px' : 'none'))
+
+const pgTall = ref(localStorage.getItem(TKEY) === '1')
+function toggleTall() {
+  pgTall.value = !pgTall.value
+  try { localStorage.setItem(TKEY, pgTall.value ? '1' : '0') } catch { /* 忽略 */ }
+  scrollBottom()
+  nextTick(measureChat)
+}
+
+// ---------------- 聊天区高度：实测视口，不用 100vh 常数 ----------------
+// CSS 里 height: calc(100vh - 348px) 有两个坑：① 那个 348 是拍脑袋的常数，端点卡一换行就差几十像素；
+// ② .pg-chat 处在 column flex 里且带 flex:1，flex-basis:0% 会把 height 整个吃掉 →
+//    1080p 上实际只剩 min-height:340px，底下留一整条空白（用户说的「山寨」就在这）。
+// 现在按实测位置算：视口底 − 聊天区顶 − 输入区实测高度，【撑满】时把输入区那段也让给聊天。
+const chatH = ref(0)
+function measureChat() {
+  const el = chatBox.value
+  if (!el || !props.active) return
+  const top = el.getBoundingClientRect().top
+  if (top <= 0) return                       // 面板被 v-show 隐藏时别量，量出来是垃圾
+  const inputEl = el.parentElement ? el.parentElement.querySelector('.pg-input') : null
+  const reserve = (inputEl ? inputEl.getBoundingClientRect().height : 112) + 12
+  const h = Math.floor(window.innerHeight - top - (pgTall.value ? 16 : reserve))
+  chatH.value = Math.max(320, h)
+}
+let chatRo = null
+function observeChatSiblings() {
+  const el = chatBox.value
+  const inputEl = el && el.parentElement ? el.parentElement.querySelector('.pg-input') : null
+  if (!inputEl || typeof ResizeObserver === 'undefined') return
+  if (chatRo) chatRo.disconnect()
+  chatRo = new ResizeObserver(measureChat)   // 参数展开 / 文本框拉高 → 输入区高度变，聊天区跟着变
+  chatRo.observe(inputEl)
+}
 
 // ---------------- 会话历史（存业务库 llama_ctl.db，按 host+user 维度） ----------------
 const store = reactive({ current: '', sessions: {} })
@@ -495,6 +568,12 @@ function copyEndpoint() {
     .catch(() => ElMessage.error('复制失败'))
 }
 
+function copyMessage(m) {
+  copyText(m.content || '')
+    .then(() => ElMessage.success('已复制回复'))
+    .catch(() => ElMessage.error('复制失败'))
+}
+
 function handleFrame(frame, asstMsg) {
   let event = 'message'
   const dataLines = []
@@ -726,7 +805,15 @@ onMounted(() => {
   loadStore()
   autoGrow()
   bindTaResize()
+  nextTick(() => { measureChat(); observeChatSiblings() })
+  window.addEventListener('resize', measureChat)
 })
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', measureChat)
+  if (chatRo) chatRo.disconnect()
+})
+// 切到本 Tab / 换宽度 / 展开参数 → 重新量一次（面板是 v-show，隐藏时量不到）
+watch([() => props.active, pgWidth, paramsOpen], () => nextTick(() => { measureChat(); observeChatSiblings() }))
 </script>
 
 <style scoped>
@@ -754,21 +841,37 @@ onMounted(() => {
 }
 .pg-model { color: var(--text-dim); font-size: 12px; }
 .pg-offline { color: var(--red); font-size: 12px; }
+.pg-engine { color: var(--text3, #888); font-size: 12px; }
+/* 宽度分段控件：贴在端点条右侧，别占第二行 */
+.pg-wseg {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border: 1px solid var(--card-border); border-radius: 7px; background: var(--bg);
+}
+.pg-wseg-label { font-size: 11px; color: var(--text-faint); padding: 0 4px; }
+.pg-wseg button {
+  border: none; background: transparent; color: var(--text-dim);
+  font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 5px; cursor: pointer;
+}
+.pg-wseg button:hover { color: var(--text); }
+.pg-wseg button.on { background: color-mix(in srgb, var(--cyan) 18%, transparent); color: var(--cyan); }
 .pg-chatwrap { display: flex; gap: 12px; align-items: stretch; flex: 1; }
 .pg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .pg-chat {
-  flex: 1;
   min-width: 0;
   min-height: 320px;
-  max-height: 56vh;
+  /* 高度由 JS 实测写入（见 measureChat）：以前写 flex:1 + calc(100vh - 348px)，
+     flex-basis:0% 把 height 吃掉，1080p 上聊天区只剩 340px，底下全是空白。 */
   overflow-y: auto;
   padding: 18px 16px;
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card-bg) 45%, transparent);
 }
-/* GPT 风格：居中窄栏 */
-.pg-col { max-width: 768px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
-/* 会话工具栏：与聊天列（768px）对齐；左标题右操作，横向等距排列 */
+/* GPT 风格：居中窄栏，宽度由 --pg-w 控制（端点条上的【宽度】分段按钮） */
+.pg-col { max-width: var(--pg-w, 768px); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+/* 会话工具栏：与聊天列同宽；左标题右操作，横向等距排列 */
 .pg-toolbar {
-  width: 100%; max-width: 768px; margin: 0 auto;
+  width: 100%; max-width: var(--pg-w, 768px); margin: 0 auto;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
 .pg-toolbar-title {
@@ -789,7 +892,17 @@ onMounted(() => {
 .pg-msg { display: flex; flex-direction: column; gap: 6px; }
 .pg-msg.user { align-items: flex-end; }
 .pg-msg.assistant { align-items: flex-start; }
-.pg-role { font-size: 12px; font-weight: 600; color: var(--text-dim); }
+.pg-role { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; font-weight: 600; color: var(--text-dim); }
+.pg-role-name { max-width: 62%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg-copybtn {
+  display: inline-flex; align-items: center; gap: 3px;
+  border: 1px solid var(--card-border); border-radius: 5px;
+  background: transparent; color: var(--text-dim);
+  font: inherit; font-size: 11px; font-weight: 400; line-height: 18px; padding: 0 6px;
+  cursor: pointer; opacity: .45; transition: opacity .12s, color .12s, border-color .12s;
+}
+.pg-msg:hover .pg-copybtn { opacity: 1; }
+.pg-copybtn:hover { color: var(--cyan); border-color: var(--cyan); }
 .pg-content {
   white-space: pre-wrap;
   word-break: break-word;
@@ -797,13 +910,20 @@ onMounted(() => {
   line-height: 1.7;
 }
 .pg-content.is-md { white-space: normal; }
-/* 用户：右对齐气泡；助手：纯文本（GPT 风格） */
+/* 用户：右对齐气泡；助手：左对齐卡片（有边框/底色，短回复也不会变成一行飘在空白里） */
 .pg-msg.user .pg-content {
   max-width: 85%;
   padding: 9px 14px;
   border-radius: 18px;
   background: color-mix(in srgb, var(--cyan) 12%, transparent);
   border: 1px solid color-mix(in srgb, var(--cyan) 25%, transparent);
+}
+.pg-msg.assistant .pg-content {
+  align-self: stretch;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border);
+  background: var(--card-bg);
 }
 .pg-md :deep(p) { margin: 0 0 8px; }
 .pg-md :deep(p:last-child) { margin-bottom: 0; }
@@ -883,8 +1003,13 @@ onMounted(() => {
 .pg-err { color: var(--red); }
 .pg-muted { color: var(--text-faint); }
 .pg-stopped { color: var(--amber); font-size: 12px; }
-.pg-metrics { font-size: 11px; color: var(--text-dim); font-family: var(--font-mono, monospace); }
-.pg-input { width: 100%; max-width: 768px; margin: 0 auto; }
+.pg-metrics { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pg-chip {
+  font-size: 11px; color: var(--text-dim); font-family: var(--font-mono, monospace);
+  line-height: 16px; padding: 0 7px; border-radius: 999px;
+  border: 1px solid var(--card-border); background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.pg-input { width: 100%; max-width: var(--pg-w, 768px); margin: 0 auto; }
 .pg-input-card {
   background: var(--card-bg);
   border: 1px solid var(--card-border);

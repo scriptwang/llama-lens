@@ -23,10 +23,10 @@
           <code class="gw-v">{{ modelName || '—' }}</code>
         </div>
         <div class="gw-row">
-          <span class="gw-k">llama 在线</span>
+          <span class="gw-k">引擎在线</span>
           <span :class="gwHost?.online ? 'ok' : 'off'">{{ gwHost?.online ? '是' : '否' }}</span>
         </div>
-        <p class="gw-note">排除后该主机对网关完全不可见（显式前缀 / 模型亲和 / 兜底均跳过），直连 llama-server 不受影响。</p>
+        <p class="gw-note">排除后该主机对网关完全不可见（显式前缀 / 模型亲和 / 兜底均跳过），直连该主机自己的引擎端口不受影响。</p>
       </div>
 
       <div class="gw-card">

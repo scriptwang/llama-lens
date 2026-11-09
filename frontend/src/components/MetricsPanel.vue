@@ -73,7 +73,8 @@ import { computed } from 'vue'
 
 const props = defineProps({
   data: { type: Object, default: null },
-  error: Boolean,
+  // 调用方（ServiceTab）传的是失败原因字符串（如 SSH 连接错误），也可能是布尔
+  error: { type: [Boolean, String], default: false },
   services: { type: Array, default: () => [] },
   hostLabel: { type: String, default: '' },
 })
@@ -104,7 +105,9 @@ function avg(nums) {
 const cards = computed(() => {
   const d = props.data
   const noData = !d
-  const errText = props.error && noData ? '获取失败，重试中' : noData ? '采集中…' : ''
+  const errText = props.error && noData
+    ? (typeof props.error === 'string' && props.error.trim() ? props.error.trim() : '获取失败，重试中')
+    : noData ? '采集中…' : ''
   const gpus = d?.gpu?.devices || []
   const gpuSub = noData
     ? errText

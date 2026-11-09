@@ -9,12 +9,17 @@
       <span class="mono num" :class="levelClass">{{ text }}</span>
       <span v-if="unit" class="unit">{{ unit }}</span>
     </div>
-    <div class="bar"><i :class="barClass" :style="{ width: barPct + '%', '--pct': barPct }"></i></div>
-    <div class="barcard-scale mono">
-      <span>0</span>
-      <span>{{ midText }}</span>
-      <span>{{ maxText }}</span>
+    <div v-if="segments" class="stack-bar">
+      <i v-for="(s, i) in segments" :key="i" :class="s.cls" :style="{ width: s.pct + '%' }" :title="s.title"></i>
     </div>
+    <template v-else>
+      <div class="bar"><i :class="barClass" :style="{ width: barPct + '%', '--pct': barPct }"></i></div>
+      <div class="barcard-scale mono">
+        <span>0</span>
+        <span>{{ midText }}</span>
+        <span>{{ maxText }}</span>
+      </div>
+    </template>
     <svg v-if="sparkD" class="barcard-spark" :viewBox="`0 0 ${sparkW} ${sparkH}`" preserveAspectRatio="none">
       <path :d="sparkD" fill="none" :stroke="sparkColor" stroke-width="1.2" vector-effect="non-scaling-stroke" />
     </svg>
@@ -39,8 +44,11 @@ const props = defineProps({
   sub: { type: String, default: '' },
   badge: { type: String, default: '' },
   foot: { type: String, default: '' }, // 底行前缀；后接 60s 峰/谷/均
-  fmt: { type: Function, default: null }, // 大数字格式化（缺省 toFixed(digits)）
-  fmtCompact: { type: Function, default: null } // 刻度/峰谷均格式化（缺省整数）
+  fmt: { type: Function, default: null }, // 大数字格式化（缺省 toFixed(digits)）,
+  fmtCompact: { type: Function, default: null }, // 刻度/峰谷均格式化（缺省整数）
+  // 分段堆叠条（仿 MemPanel 内存条）：[{pct, cls: used|cache|free, title}]；
+  // 设置后替代单段 bar 与刻度行（KV 池：驻留[缓存可回收] + 可用）
+  segments: { type: Array, default: null }
 })
 
 const animated = useCountUp(computed(() => (typeof props.value === 'number' ? props.value : 0)))
@@ -132,6 +140,18 @@ const footText = computed(() => {
   color: var(--text-faint);
   margin-top: -4px;
 }
+/* 分段堆叠条：配色与 MemPanel 内存条一致（used 青 / cache 绿 / free 灰） */
+.stack-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: rgba(143, 163, 200, 0.12);
+}
+.stack-bar i { display: block; height: 100%; transition: width 0.3s ease; }
+.stack-bar .used { background: var(--cyan); box-shadow: 0 0 6px rgba(0, 229, 255, 0.5); }
+.stack-bar .cache { background: rgba(0, 255, 157, 0.55); }
+.stack-bar .free { background: rgba(143, 163, 200, 0.25); }
 .barcard-spark { width: 100%; height: 20px; margin-top: auto; }
 .barcard-foot {
   font-size: 10px;

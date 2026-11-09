@@ -105,13 +105,22 @@ function render() {
 
 // echarts-dark 懒加载：echarts 不进首屏 vendor，仅在图表真正挂载时下载
 let ed = null
+function hasBox(node) { return !!node && node.clientWidth > 0 && node.clientHeight > 0 }
 onMounted(async () => {
   await nextTick()
   ed = await import('../theme/echarts-dark')
   if (!el.value) return // 加载期间组件已卸载
-  chart = ed.initChart(el.value)
-  render()
-  ro = new ResizeObserver(() => chart && chart.resize())
+  // 图表在非当前 Tab（v-show → display:none）里挂载时容器是 0×0：
+  // echarts.init 会告警 "Can't get DOM width or height" 并退化成 100px 默认尺寸。
+  // 懒一点：等容器真有尺寸再 init（切回该 Tab 时 ResizeObserver 会补触发）。
+  if (hasBox(el.value)) { chart = ed.initChart(el.value); render() }
+  ro = new ResizeObserver(() => {
+    if (!chart) {
+      if (el.value && hasBox(el.value)) { chart = ed.initChart(el.value); render() }
+      return
+    }
+    if (hasBox(el.value)) chart.resize()
+  })
   ro.observe(el.value)
 })
 

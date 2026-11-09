@@ -16,7 +16,7 @@
       @update:mode="setMode"
     />
 
-    <div v-if="!engineOnline && !sshOk" class="banner-danger">主机不可达（{{ engineDisplay }} 离线 + SSH 断开）</div>
+    <div v-if="!engineOnline && !sshOk" class="banner-danger">主机不可达（{{ engineDisplay }} 离线 + SSH 断开）· 若已按空闲策略挂起/关机，可在 <router-link class="banner-link" :to="'/host/' + props.id + '?tab=power'">功耗 Tab</router-link> 发 WOL 唤醒</div>
 
     <!-- 平级 Tab：监控 / 服务（?tab=service 可深链） -->
     <nav ref="tabsRef" class="tabs">
@@ -68,13 +68,14 @@
               :foot="promptFoot"
             />
             <BarCard
-              :title="ctxKind === 'kv' ? 'KV / 上下文占用' : '上下文占用'"
-              :value="ctxUsedVal"
+              :title="ctxKind === 'kv' ? 'KV 池 · 可用余量' : '上下文占用'"
+              :value="ctxKind === 'kv' ? kvAvailVal : ctxUsedVal"
               :level="ctxLevel"
               :bar-max="ctxTotal"
-              :spark="sparkCtx"
+              :spark="ctxKind === 'kv' ? sparkKvAvail : sparkCtx"
               :sub="ctxBarSub"
               :badge="ctxBadge"
+              :segments="ctxSegments"
               :fmt="fmtCtxNum"
               :fmt-compact="fmtTokens"
             />
@@ -110,18 +111,8 @@
           <div v-else class="glass placeholder"><span class="icon">▣</span>数据不可用（SSH 断开）</div>
         </section>
 
-        <!-- ============ 实时生成任务区 ============ -->
-        <section id="sec-task">
-          <div class="section-title">实时生成任务</div>
-          <div class="task-row">
-            <LlamaStateCard v-if="hasCap('task_log')" :log="eng.log" :online="engineOnline" :slots="slots" :flags="flags" :now="snap.ts" />
-            <SglangStateCard v-else-if="hasCap('queue')" :engine="eng" :online="engineOnline" />
-            <div v-else class="glass placeholder"><span class="icon">▣</span>该引擎未提供任务与队列数据</div>
-            <EventFeed :events="events" fill />
-          </div>
-        </section>
-
-        <!-- ============ 系统区 ============ -->
+        <!-- ============ 系统区（紧接 GPU：卡片/显存/温度 与 CPU/内存/磁盘 是同一轮
+             "这台机器现在怎么样"的体检，中间插一段任务区要把两组数来回滚动对齐）============ -->
         <section id="sec-sys">
           <div class="section-title">系统资源</div>
           <template v-if="sshOk">
@@ -135,6 +126,17 @@
             </div>
           </template>
           <div v-else class="glass placeholder"><span class="icon">▣</span>数据不可用（SSH 断开）</div>
+        </section>
+
+        <!-- ============ 实时生成任务区 ============ -->
+        <section id="sec-task">
+          <div class="section-title">实时生成任务</div>
+          <div class="task-row">
+            <LlamaStateCard v-if="hasCap('task_log')" :log="eng.log" :online="engineOnline" :slots="slots" :flags="flags" :now="snap.ts" />
+            <SglangStateCard v-else-if="hasCap('queue')" :engine="eng" :online="engineOnline" :alerts="alerts" />
+            <div v-else class="glass placeholder"><span class="icon">▣</span>该引擎未提供任务与队列数据</div>
+            <EventFeed :events="events" fill />
+          </div>
         </section>
 
         <!-- ============ 模型与 Slot 区 ============ -->
@@ -235,12 +237,20 @@
         :max-sessions="uiCfg.terminal_max_sessions || 20"
       />
 
+      <!-- ============ 文件 Tab（SFTP 文件管理：浏览 / 上传 / 下载 / 打包 / 属性 / 权限） ============ -->
+      <div v-show="currentTab === 'files'" class="files-body">
+        <FilePanel :db-id="filesDbId" :active="currentTab === 'files'" :wide="true" />
+      </div>
+
       <!-- ============ 模型 Tab（P0-2：清单 + 适配预估 + 一键切换） ============ -->
       <ModelTab
         v-show="currentTab === 'model'"
         :host-id="props.id"
         :active="currentTab === 'model'"
         :host-label="hostName"
+        :engine-display="engineDisplay"
+        :inventory="caps.length ? hasCap('model_inventory') : true"
+        :current-model="modelName"
       />
 
       <!-- ============ Playground Tab（P1-1：聊天 + 性能指标） ============ -->
@@ -258,6 +268,14 @@
         :active="currentTab === 'gateway'"
         :host-label="hostName"
         :snap="snap"
+      />
+
+      <!-- ============ 功耗 Tab（空闲策略 / 实时功耗 / WOL / 夜间报告） ============ -->
+      <PowerTab
+        v-show="currentTab === 'power'"
+        :host-id="props.id"
+        :active="currentTab === 'power'"
+        :host-label="hostName"
       />
     </main>
 
@@ -292,9 +310,11 @@ import TrendChart from '../components/TrendChart.vue'
 import EventFeed from '../components/EventFeed.vue'
 import ServiceTab from '../components/ServiceTab.vue'
 import TerminalTab from '../components/TerminalTab.vue'
+import FilePanel from '../components/FilePanel.vue'
 import ModelTab from '../components/ModelTab.vue'
 import PlaygroundTab from '../components/PlaygroundTab.vue'
 import GatewayTab from '../components/GatewayTab.vue'
+import PowerTab from '../components/PowerTab.vue'
 import EfficiencyCard from '../components/EfficiencyCard.vue'
 import AutoBrowseBar from '../components/AutoBrowseBar.vue'
 
@@ -310,19 +330,30 @@ const TAB_DEFS = [
   { key: 'monitor', label: '监控' },
   { key: 'service', label: '服务' },
   { key: 'terminal', label: '终端' },
+  { key: 'files', label: '文件' },
   { key: 'model', label: '模型' },
   { key: 'playground', label: '测试' },
   { key: 'gateway', label: '网关' },
+  { key: 'power', label: '功耗' },
 ]
 // UI 功能开关（config.yaml ui 段）：TAB 显隐 + 自动浏览默认开关
-const uiCfg = ref({ tabs: { monitor: true, service: true, terminal: true, model: true, playground: true, gateway: true }, auto_browse: { enabled: false } })
+const uiCfg = ref({ tabs: { monitor: true, service: true, terminal: true, files: true, model: true, playground: true, gateway: true, power: true }, auto_browse: { enabled: false } })
 async function loadUiCfg() {
   try { uiCfg.value = await api.uiConfig() } catch (e) { /* 保持默认全显 */ }
+}
+// 文件 Tab：SFTP 接口按 ctl 的 db_id 走（与 TerminalTab 里同一解析方式），路由 id 是 mid
+const filesDbId = ref(null)
+async function resolveFilesDbId() {
+  try {
+    const hosts = await api.hosts()
+    const h = hosts.find((x) => x.id === props.id)
+    filesDbId.value = h?.db_id || null
+  } catch { filesDbId.value = null }
 }
 const visibleTabs = computed(() => TAB_DEFS.filter((t) => uiCfg.value.tabs && uiCfg.value.tabs[t.key] !== false))
 const tab = computed(() => {
   const t = route.query.tab
-  if (t === 'service' || t === 'terminal' || t === 'model' || t === 'playground' || t === 'gateway') return t
+  if (t === 'service' || t === 'terminal' || t === 'files' || t === 'model' || t === 'playground' || t === 'gateway' || t === 'power') return t
   return 'monitor'
 })
 // 当前 Tab：路由指定的 Tab 被配置隐藏时，回退到第一个可见 Tab
@@ -347,8 +378,8 @@ const browseBarRef = ref(null)
 const secDefs = [
   { id: 'sec-overview', label: '实时总览', short: '总览' },
   { id: 'sec-gpu', label: 'GPU（按卡聚合）', short: 'GPU' },
-  { id: 'sec-task', label: '实时生成任务', short: '任务' },
   { id: 'sec-sys', label: '系统资源', short: '系统' },
+  { id: 'sec-task', label: '实时生成任务', short: '任务' },
   { id: 'sec-model', label: '模型与 Slot', short: '模型' },
   { id: 'sec-proc', label: '进程', short: '进程' },
   { id: 'sec-trend', label: '历史趋势', short: '趋势' },
@@ -427,10 +458,51 @@ const ctxLevel = computed(() => alertLevel(alerts.value, 'ctx'))
 const ctxBarSub = computed(() => {
   const c = ctx.value
   if (c.used === null || c.used === undefined) return '等待任务结束'
+  if (c.kind === 'kv') {
+    // KV 池语义（仿 free -h）：主数=可用余量；副行说清驻留性质、命中率与准入失败累计。
+    // 空闲（running=0）时可断言驻留全是可回收缓存；运行中引擎不暴露活跃/缓存拆分，
+    // 只说「含活跃」不造数。
+    const parts = []
+    const running = (eng.value.queue || {}).running
+    if (running === 0) parts.push(`缓存 ${fmtTokens(c.used)} 可回收`)
+    else parts.push(`驻留 ${fmtTokens(c.used)}（含活跃）`)
+    const hit = eng.value.cache_hit_rate
+    if (hit !== null && hit !== undefined) parts.push(`命中 ${(hit * 100).toFixed(1)}%`)
+    const ex = c.exhausted_total
+    parts.push(`准入失败 ${ex === null || ex === undefined ? '—' : ex}`)
+    return parts.join(' · ')
+  }
   if (c.pct === null || c.pct === undefined) return ''
   const parts = [`${c.pct.toFixed(1)}%`]
   if (c.remaining !== null && c.remaining !== undefined) parts.push(`剩 ${fmtTokens(c.remaining)}`)
   return parts.join(' · ')
+})
+// KV 池（kind=kv）：主数=可用（容量−驻留）；条为分段堆叠（驻留+可用），仿 MemPanel。
+// 可用是下限：驻留里的缓存 LRU 随时可再腾出，硬约束看「准入失败」计数与排队告警。
+const kvAvailVal = computed(() => {
+  const c = ctx.value
+  if (c.total === null || c.total === undefined || c.used === null || c.used === undefined) return null
+  return Math.max(0, c.total - c.used)
+})
+const ctxSegments = computed(() => {
+  if (ctxKind !== 'kv') return null
+  const c = ctx.value
+  if (c.total === null || c.total === undefined || c.used === null || c.used === undefined) return null
+  const total = c.total
+  const used = Math.min(c.used, total)
+  const cacheAll = (eng.value.queue || {}).running === 0
+  return [
+    { pct: (used / total) * 100, cls: cacheAll ? 'cache' : 'used',
+      title: `驻留 ${fmtNum(used, 0)} tokens${cacheAll ? '（全为缓存，可回收）' : '（含活跃请求 + 缓存）'}` },
+    { pct: Math.max(0, ((total - used) / total) * 100), cls: 'free',
+      title: `可用 ${fmtNum(total - used, 0)} tokens（缓存可再腾让）` }
+  ]
+})
+// 可用余量的 60s spark：ctx_used 序列按容量取反
+const sparkKvAvail = computed(() => {
+  const t = ctxTotal.value
+  if (t === null || t === undefined) return []
+  return mapTail('ctx_used', (v) => Math.max(0, t - v))
 })
 const fmtCtxNum = (v) => fmtNum(v, 0)
 const ctxBadge = computed(() => (ctx.value.truncated ? '已截断' : ''))
@@ -441,7 +513,8 @@ const ctxTotal = computed(() => {
 })
 
 const mtpPct = computed(() => {
-  const a = mtp.value.acceptance
+  // llama 系走任务日志 mtp.acceptance；无任务日志能力的引擎（ninfer/vllm）退回统一字段
+  const a = mtp.value.acceptance ?? eng.value.speculative?.accept_rate
   return a === null || a === undefined ? null : a * 100
 })
 const mtpLevel = computed(() => alertLevel(alerts.value, 'mtp'))
@@ -540,6 +613,7 @@ const topStats = computed(() => {
   const mem = hm.mem || {}
   const cpu = hm.cpu || {}
   const spec = en.speculative || {}
+  const mtpAcc = mtp.acceptance ?? spec.accept_rate   // 无任务日志引擎退回统一字段
   return {
     online: !!en.online,
     gen: en.gen_speed_tps,
@@ -548,7 +622,7 @@ const topStats = computed(() => {
     display: en.display || '',
     caps: en.capabilities || [],
     specKind: (en.speculative || {}).kind || '',
-    mtp: mtp.acceptance === null || mtp.acceptance === undefined ? null : mtp.acceptance * 100,
+    mtp: mtpAcc === null || mtpAcc === undefined ? null : mtpAcc * 100,
     spec: spec.accept_length === null || spec.accept_length === undefined ? null : spec.accept_length,
     ctxUsed: ctx.used,
     ctxRemain: ctx.remaining,
@@ -806,6 +880,7 @@ const sparkPrompt = computed(() => mapTail('prompt_speed', (v) => v))
 onMounted(() => {
   loadHistory()
   loadUiCfg()
+  resolveFilesDbId()
   histTimer = setInterval(() => { if (!isCustom.value) loadHistory() }, 5000)  // 自定义范围为静态历史时段，不轮询
   document.addEventListener('visibilitychange', onVisibilityChange)
   measureTabs()
@@ -815,6 +890,7 @@ onMounted(() => {
 })
 
 watch([winS, anchor, customRange], loadHistory)
+watch(() => props.id, resolveFilesDbId)   // 顶栏切主机：文件面板的 db_id 跟着换
 onBeforeUnmount(() => {
   if (histTimer) clearInterval(histTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -831,6 +907,8 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 22px;
 }
+/* 文件 Tab：与终端 Tab 同一档高度，内部自己滚 */
+.files-body { height: calc(100vh - 190px); min-height: 420px; }
 .tabs {
   position: sticky;
   top: calc(var(--chrome-top, 0px) + 56px);
@@ -926,6 +1004,8 @@ onBeforeUnmount(() => {
   text-align: center;
   animation: dangerPulse 1.2s infinite;
 }
+.banner-danger .banner-link { color: var(--cyan); text-decoration: none; }
+.banner-danger .banner-link:hover { text-decoration: underline; }
 .gauge-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

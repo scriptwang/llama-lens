@@ -62,22 +62,25 @@
       </div>
     </template>
 
-    <div v-else class="placeholder"><span class="icon">⌁</span>SGLang 离线，暂无服务数据</div>
+    <div v-else class="placeholder"><span class="icon">⌁</span>{{ engineName }} 离线，暂无服务数据</div>
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue'
-import { fmtNum } from '../utils'
+import { fmtNum, alertLevel } from '../utils'
 
 const props = defineProps({
   engine: { type: Object, default: () => ({}) },
-  online: { type: Boolean, default: false }
+  online: { type: Boolean, default: false },
+  alerts: { type: Array, default: () => [] }
 })
 
 const e = computed(() => props.engine || {})
 const spec = computed(() => e.value.speculative || {})
-const req = computed(() => e.value.requests || {})
+// 统一队列键是 queue（base.snapshot_block 归一化）；requests 是 sglang 专属原始键，
+// ninfer/vllm 只写 queue —— 优先专属键，缺失时退回统一键，否则队列恒「—」。
+const req = computed(() => e.value.requests || e.value.queue || {})
 const kv = computed(() => e.value.kv || {})
 const mem = computed(() => e.value.memory || {})
 const server = computed(() => e.value.server || {})
@@ -107,10 +110,11 @@ const kvText = computed(() => {
   return `${fmtNum(k.used)} / ${fmtNum(k.total)} (${k.pct}%) · 含 Radix 缓存`
 })
 const barClass = computed(() => {
-  const p = kv.value.pct
-  if (p === null || p === undefined) return ''
-  if (p >= 90) return 'danger'
-  if (p >= 80) return 'warn'
+  // KV 池高水位 ≠ 危险（缓存满属正常）：颜色跟随后端 ctx 告警级别，
+  // 与总览卡/阈值引擎同一口径，不再前端硬编码 90% 判红。
+  const lv = alertLevel(props.alerts, 'ctx')
+  if (lv === 'danger') return 'danger'
+  if (lv === 'warn') return 'warn'
   return 'green'
 })
 
@@ -154,7 +158,10 @@ const cfgRows = computed(() => {
   return out
 })
 
-const phaseText = computed(() => (props.online ? 'Serving' : 'SGLang 离线'))
+// 本卡片是「队列型」引擎的通用状态卡（sglang / ninfer / strata / basalt 都走它），
+// 所以离线文案必须跟着快照里的 display 走，不能写死 SGLang。
+const engineName = computed(() => e.value.display || '引擎')
+const phaseText = computed(() => (props.online ? 'Serving' : engineName.value + ' 离线'))
 const phaseClass = computed(() => (props.online ? 'lv-cyan' : 'lv-danger'))
 const cardClass = computed(() => (props.online ? 'active' : ''))
 </script>

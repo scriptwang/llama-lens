@@ -86,13 +86,20 @@ function render() {
 
 // echarts-dark 懒加载：echarts 不进首屏 vendor，仅在图表真正挂载时下载
 let ed = null
+function hasBox(node) { return !!node && node.clientWidth > 0 && node.clientHeight > 0 }
 onMounted(async () => {
   await nextTick()
   ed = await import('../theme/echarts-dark')
   if (!el.value) return // 加载期间组件已卸载
-  chart = ed.initChart(el.value)
-  render()
-  ro = new ResizeObserver(() => chart && chart.resize())
+  // 隐藏 Tab（display:none → 0×0）里 init 会告警并退化成 100px 默认尺寸：等容器有盒子再建
+  if (hasBox(el.value)) { chart = ed.initChart(el.value); render() }
+  ro = new ResizeObserver(() => {
+    if (!chart) {
+      if (el.value && hasBox(el.value)) { chart = ed.initChart(el.value); render() }
+      return
+    }
+    if (hasBox(el.value)) chart.resize()
+  })
   ro.observe(el.value)
 })
 

@@ -8,23 +8,16 @@
     </div>
 
     <div v-if="stats" class="stats">
-      <span class="stat" :class="genLevel" :title="genTip">
-        <span class="k">速度</span><span class="v mono">{{ genText }}</span>
+      <!-- 顶栏只留三个：decode / prefill / 上下文。GPU、内存、CPU、MTP 一律去【监控】页看，
+           这里塞五个芯片会把主机名和 Tab 名挤成一团（2026-11-09 用户明确要求精简） -->
+      <span class="stat" :class="speedLevel" :title="decodeTip">
+        <span class="k">decode</span><span class="v mono">{{ decodeText }}</span>
       </span>
-      <span v-if="hasSpec" class="stat" :class="mtpLevel" :title="mtpTip">
-        <span class="k">{{ specLabel }}</span><span class="v mono">{{ mtpText }}</span>
+      <span class="stat" :class="speedLevel" :title="prefillTip">
+        <span class="k">prefill</span><span class="v mono">{{ prefillText }}</span>
       </span>
       <span class="stat" :class="ctxLevel" :title="ctxTip">
         <span class="k">上下文</span><span class="v mono">{{ ctxText }}</span>
-      </span>
-      <span v-for="g in gpuChips" :key="g.idx" class="stat" :class="g.level" :title="`GPU${g.idx} 利用率 / 温度 / 功耗 / 显存已用 / 总量`">
-        <span class="k">GPU{{ g.idx }}</span><span class="v mono">{{ g.text }}</span>
-      </span>
-      <span class="stat" :class="memLevel" :title="memTip">
-        <span class="k">内存</span><span class="v mono">{{ memText }}</span>
-      </span>
-      <span class="stat" :class="cpuLevel" title="CPU 利用率">
-        <span class="k">CPU</span><span class="v mono">{{ cpuText }}</span>
       </span>
     </div>
 
@@ -32,11 +25,26 @@
       <button class="diag-btn" title="聚合系统/GPU/服务/API/事件/错误日志，生成诊断报告" @click="diagVisible = true">
         <el-icon style="margin-right:3px"><FirstAidKit /></el-icon>体检
       </button>
-      <button class="power-btn" :disabled="!sshOk"
-              :title="sshOk ? `关机 ${hostName}（费电、非常开，可手动关机）` : 'SSH 断开，无法关机'"
-              @click="poweroff">
-        <el-icon style="margin-right:3px"><SwitchButton /></el-icon>关机
-      </button>
+
+      <!-- 电源操作：与【功耗】页同一套接口与审计链，只是入口提到顶栏（功耗页原样保留） -->
+      <div class="pwr-group" :title="pwrGroupTip">
+        <button class="pwr-btn wake" :disabled="!canWake || pwrBusy !== ''"
+                :title="wakeTitle" @click="wake">
+          <el-icon style="margin-right:3px"><Lightning /></el-icon>{{ pwrBusy === 'wake' ? '唤醒中' : '唤醒' }}
+        </button>
+        <button class="pwr-btn suspend" :disabled="!canSuspend || pwrBusy !== ''"
+                :title="suspendTitle" @click="doAction('suspend')">
+          <el-icon style="margin-right:3px"><Moon /></el-icon>{{ pwrBusy === 'suspend' ? '挂起中' : '挂起' }}
+        </button>
+        <button class="pwr-btn off" :disabled="!canPoweroff || pwrBusy !== ''"
+                :title="poweroffTitle" @click="poweroff">
+          <el-icon style="margin-right:3px"><SwitchButton /></el-icon>{{ pwrBusy === 'poweroff' ? '关机中' : '关机' }}
+        </button>
+      </div>
+      <button v-if="pwr && !pwr.actions_allowed" class="pwr-auth"
+              title="该主机未开启【允许自动动作】：挂起/关机（功耗审计路径）被拦截。点此可在此处直接授权"
+              @click="grantAuth">未授权自动动作</button>
+
       <ThemeSwitcher />
       <AccountMenu />
       <span v-if="!engineOnline" class="badge danger">{{ offlineText }}</span>
@@ -60,8 +68,8 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
-import { fmtTokens, fmtGB, alertLevel } from '../utils'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { fmtTokens, alertLevel } from '../utils'
 import LiveClock from './LiveClock.vue'
 import ThemeSwitcher from './ThemeSwitcher.vue'
 import AccountMenu from './AccountMenu.vue'
@@ -90,47 +98,122 @@ const emit = defineEmits(['update:mode'])
 
 const diagVisible = ref(false)
 
+// ---------------- 电源快捷入口（与功耗页同一套接口 + 审计链） ----------------
+// pwr = /api/power/overview 里本主机那一条：state / suspended / mac / actions_allowed
+const pwr = ref(null)
+const pwrBusy = ref('')   // '' | 'wake' | 'suspend' | 'poweroff'
+let pwrTimer = null
+
+async function loadPwr() {
+  if (!props.hostId) { pwr.value = null; return }
+  try {
+    const d = await api.powerOverview()
+    const h = ((d && d.hosts) || []).find((x) => x.mid === props.hostId)
+    pwr.value = h || null
+  } catch { pwr.value = null }  // 功耗模块没数据 → 按钮按原因置灰，不自作主张放开
+}
+
+const pwrOff = computed(() => !!pwr.value && (pwr.value.state === 'offline' || !!pwr.value.suspended))
+const authorized = computed(() => !!pwr.value && !!pwr.value.actions_allowed)
+const canWake = computed(() => pwrOff.value)                          // 只有离线/已挂起才谈得上唤醒
+const canSuspend = computed(() => authorized.value && !pwrOff.value)  // 审计路径沿用主机级授权开关
+const canPoweroff = computed(() => props.sshOk)                       // 关机沿用 SSH 直连路径（行为不变）
+
+const stateText = computed(() => {
+  const s = (pwr.value || {}).state || '未知'
+  return { busy: '在用', idle: '空闲', offline: '离线', suspended: '已挂起', unknown: '未知' }[s] || s
+})
+const pwrGroupTip = computed(() => pwr.value
+  ? `电源状态 ${stateText.value} · MAC ${pwr.value.mac || '未配置'} · 自动动作${authorized.value ? '已授权' : '未授权'}`
+  : '未取到功耗模块数据（该主机可能未接入空闲策略）')
+const wakeTitle = computed(() => {
+  if (!pwr.value) return '未取到功耗数据，无法判断能否唤醒'
+  if (!pwrOff.value) return `${props.hostName || props.hostId} 当前在线，无需唤醒`
+  return pwr.value.mac
+    ? `WOL 唤醒 ${props.hostName || props.hostId}（MAC ${pwr.value.mac} → ${pwr.value.broadcast || '10.0.0.255'}）`
+    : `WOL 唤醒 ${props.hostName || props.hostId}（MAC 未配置：主机已离线时无法自动探测 MAC，唤醒会失败）`
+})
+const suspendTitle = computed(() => {
+  if (!pwr.value) return '未取到功耗数据，无法挂起'
+  if (pwrOff.value) return '主机已离线或已挂起'
+  if (!authorized.value) return '该主机未勾选【允许自动动作】，手动挂起同样被拦截（点旁边「未授权自动动作」授权）'
+  return `挂起 ${props.hostName || props.hostId}：SSH/PVE suspend，SSH 随即断开，唤醒需 WOL 或 PVE`
+})
+const poweroffTitle = computed(() => props.sshOk
+  ? `关机 ${props.hostName || props.hostId}：SSH 直接 systemctl poweroff（不经功耗模块授权开关，需输入主机名确认）`
+  : 'SSH 断开，无法关机')
+
+async function wake() {
+  const name = props.hostName || props.hostId
+  try {
+    await ElMessageBox.confirm(
+      `向局域网发送 WOL 魔法包唤醒「${name}」（MAC ${pwr.value?.mac || '未配置，将尝试自动探测'}）。`,
+      '唤醒确认', { type: 'info', confirmButtonText: '发送 WOL', cancelButtonText: '取消' })
+  } catch { return }
+  pwrBusy.value = 'wake'
+  try {
+    const r = await api.powerWake(props.hostId)
+    ElMessage.success(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标）`)
+  } catch (e) {
+    ElMessage.error(`唤醒失败：${e && e.message ? e.message : e}`)
+  } finally { pwrBusy.value = ''; loadPwr() }
+}
+
+async function doAction(action) {
+  const name = props.hostName || props.hostId
+  try {
+    await ElMessageBox.confirm(
+      `将【挂起】主机「${name}」（等同 systemctl suspend / PVE suspend）。挂起后 SSH 与采集立即断开，`
+      + `唤醒需要 WOL（MAC ${pwr.value?.mac || '未配置'}）或 PVE。若该机没有可用的唤醒通道，可能叫不回来。`,
+      '挂起确认', { type: 'warning', confirmButtonText: '确认挂起', cancelButtonText: '取消' })
+  } catch { return }
+  pwrBusy.value = action
+  try {
+    await api.powerHostAction(props.hostId, action)
+    ElMessage.success(`已发送挂起指令，${name} 即将下线`)
+  } catch (e) {
+    ElMessage.error(`挂起失败：${e && e.message ? e.message : e}`)
+  } finally { pwrBusy.value = ''; loadPwr() }
+}
+
+// 主机级安全开关：勾了它，空闲策略也就能自动挂起/关机这台，所以必须显式确认
+async function grantAuth() {
+  const name = props.hostName || props.hostId
+  try {
+    await ElMessageBox.confirm(
+      `开启「${name}」的【允许自动动作】后：手动挂起/关机解禁，`
+      + `同时全局空闲策略也会对这台生效（到点自动挂起/关机）。`,
+      '授权确认', { type: 'warning', confirmButtonText: '开启授权', cancelButtonText: '取消' })
+  } catch { return }
+  try {
+    await api.powerSaveHostConfig(props.hostId, { actions_allowed: true })
+    ElMessage.success(`已开启 ${name} 的自动动作授权`)
+    loadPwr()
+  } catch (e) {
+    ElMessage.error(`授权失败：${e && e.message ? e.message : e}`)
+  }
+}
+
 const st = computed(() => props.stats || {})
-// 投机解码形态由快照给出（mtp 接受率 / accept_length 接受长度），不再 if 引擎名
-const hasSpec = computed(() => props.caps.indexOf('speculative') >= 0)
-const specKind = computed(() => st.value.specKind || '')
-const specLabel = computed(() => (specKind.value === 'accept_length' ? 'Spec' : 'MTP'))
 const offlineText = computed(() => `${props.engineDisplay || '引擎'} 离线`)
 const alerts = computed(() => st.value.alerts || [])
 const num = (v) => (v === null || v === undefined || Number.isNaN(v) ? null : v)
 
-const genText = computed(() => {
-  const s = st.value
-  if (!s.online) return '—'
-  const p = num(s.prompt)
-  const g = num(s.gen)
-  const v = p > 0 ? p : g
-  return v === null || v <= 0 ? '—' : `${v.toFixed(1)} t/s`
-})
-const genTip = computed(() => {
+// 顶栏只报两个速度：decode（生成）与 prefill（预填充）。旧「速度」芯片会在
+// prompt>0 时偷偷显示 prefill 的值，同一位置两种含义，读数没法比对。
+const speedText = (v) => (v === null || v <= 0 ? '—' : `${v.toFixed(1)} t/s`)
+const decodeText = computed(() => speedText(num(st.value.gen)))
+const prefillText = computed(() => speedText(num(st.value.prompt)))
+const speedSourceTip = computed(() => {
   const s = st.value
   if (!s.online) return offlineText.value
-  return `gen ${num(s.gen) || 0} t/s · prompt ${num(s.prompt) || 0} t/s · 来源 ${s.speedSource || '—'}`
+  return s.speedSource ? ` · 来源 ${s.speedSource}` : ''
 })
-const genLevel = computed(() => (st.value.online ? 'normal' : 'off'))
-
-const mtpText = computed(() => {
-  if (specKind.value === 'accept_length') {
-    const v = num(st.value.spec)
-    return v === null ? '—' : v.toFixed(2)
-  }
-  const v = num(st.value.mtp)
-  return v === null ? '—' : `${v.toFixed(1)}%`
-})
-const mtpTip = computed(() => (specKind.value === 'accept_length'
-  ? '投机接受长度 (tok/step)'
-  : (num(st.value.mtp) === null ? '等待任务结束' : 'MTP draft 接受率')))
-const mtpLevel = computed(() => {
-  if (specKind.value === 'accept_length') {
-    return num(st.value.spec) === null ? 'off' : 'normal'
-  }
-  return (num(st.value.mtp) === null ? 'off' : alertLevel(alerts.value, 'mtp'))
-})
+const decodeTip = computed(() => (st.value.online
+  ? `decode ${num(st.value.gen) || 0} t/s${speedSourceTip.value}` : offlineText.value))
+const prefillTip = computed(() => (st.value.online
+  ? `prefill ${num(st.value.prompt) || 0} t/s${speedSourceTip.value}` : offlineText.value))
+const speedLevel = computed(() => (st.value.online ? 'normal' : 'off'))
 
 const ctxText = computed(() => {
   const s = st.value
@@ -144,37 +227,6 @@ const ctxTip = computed(() => {
   return `剩余 ${fmtTokens(r)} · 已用 ${fmtTokens(s.ctxUsed)} (${num(s.ctxPct) === null ? '—' : s.ctxPct}%)`
 })
 const ctxLevel = computed(() => (num(st.value.ctxRemain) === null ? 'off' : alertLevel(alerts.value, 'ctx')))
-
-const gpuChips = computed(() =>
-  (st.value.gpus || []).map((g) => ({
-    idx: g.idx,
-    level: alertLevel(alerts.value, `gpu${g.idx}.`),
-    text: [
-      num(g.util) === null ? '—' : `${Math.round(g.util)}%`,
-      num(g.temp) === null ? '—' : `${Math.round(g.temp)}°`,
-      num(g.power) === null ? '—' : `${Math.round(g.power)}W`,
-      num(g.memUsed) === null || !g.memTotal ? '—' : `${(g.memUsed / 1024).toFixed(1)}/${(g.memTotal / 1024).toFixed(0)}G`
-    ].join(' ')
-  }))
-)
-
-const memText = computed(() => {
-  const s = st.value
-  const u = num(s.memUsed)
-  return u === null || !s.memTotal ? '—' : `${(u / 1024).toFixed(1)}/${(s.memTotal / 1024).toFixed(1)}G`
-})
-const memTip = computed(() => {
-  const s = st.value
-  const u = num(s.memUsed)
-  return u === null || !s.memTotal ? '数据不可用（SSH 断开）' : `内存已用 ${fmtGB(u)} / 总量 ${fmtGB(s.memTotal)}`
-})
-const memLevel = computed(() => (num(st.value.memUsed) === null ? 'off' : alertLevel(alerts.value, 'mem')))
-
-const cpuText = computed(() => {
-  const v = num(st.value.cpu)
-  return v === null ? '—' : `${Math.round(v)}%`
-})
-const cpuLevel = computed(() => (num(st.value.cpu) === null ? 'off' : alertLevel(alerts.value, 'cpu')))
 
 const dotClass = computed(() => {
   if (props.engineOnline && props.sshOk) return 'online'
@@ -215,12 +267,23 @@ async function poweroff() {
     )
   } catch { return }
   try {
+    pwrBusy.value = 'poweroff'
     await http.post(`/hosts/${dbId}/poweroff`)
     ElMessage.success(`已发送关机指令，${name} 即将下线`)
   } catch {
     ElMessage.warning('关机指令已发送（主机正在下线，连接中断属正常现象）')
+  } finally {
+    pwrBusy.value = ''
+    loadPwr()
   }
 }
+
+onMounted(() => {
+  loadPwr()
+  pwrTimer = setInterval(loadPwr, 30000)   // 电源状态会变（挂起/唤醒），30s 刷一次就够
+})
+onBeforeUnmount(() => { if (pwrTimer) clearInterval(pwrTimer) })
+watch(() => props.hostId, loadPwr)
 </script>
 
 <style scoped>
@@ -244,7 +307,16 @@ async function poweroff() {
   border-color: rgba(0, 229, 255, 0.5);
   background: rgba(0, 229, 255, 0.08);
 }
-.power-btn {
+/* 电源快捷入口：唤醒(青) / 挂起(琥珀) / 关机(红)，灰掉时 title 说明原因 */
+.pwr-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding-left: 10px;
+  border-left: 1px solid var(--card-border);
+}
+.pwr-btn {
   display: inline-flex;
   align-items: center;
   flex: none;
@@ -254,20 +326,27 @@ async function poweroff() {
   color: var(--text-dim);
   font-size: 12px;
   font-weight: 500;
-  padding: 4px 10px;
+  padding: 4px 9px;
   border-radius: 12px;
   cursor: pointer;
   transition: color .15s, border-color .15s, background .15s;
 }
-.power-btn:hover:not(:disabled) {
-  color: var(--red);
-  border-color: rgba(255, 77, 79, 0.5);
-  background: rgba(255, 77, 79, 0.08);
+.pwr-btn.wake:hover:not(:disabled) { color: var(--cyan); border-color: rgba(0, 229, 255, 0.5); background: rgba(0, 229, 255, 0.08); }
+.pwr-btn.suspend:hover:not(:disabled) { color: var(--amber); border-color: rgba(255, 197, 61, 0.5); background: rgba(255, 197, 61, 0.08); }
+.pwr-btn.off:hover:not(:disabled) { color: var(--red); border-color: rgba(255, 77, 79, 0.5); background: rgba(255, 77, 79, 0.08); }
+.pwr-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+.pwr-auth {
+  flex: none;
+  white-space: nowrap;
+  background: rgba(255, 197, 61, 0.1);
+  border: 1px dashed rgba(255, 197, 61, 0.55);
+  color: var(--amber);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 10px;
+  cursor: pointer;
 }
-.power-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
+.pwr-auth:hover { background: rgba(255, 197, 61, 0.2); }
 .topbar {
   height: 56px;
   display: flex;
