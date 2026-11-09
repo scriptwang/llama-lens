@@ -1,5 +1,5 @@
 <template>
-  <div class="tab-pane term-scope">
+  <div class="tab-pane term-scope" :class="{ 'page-fill': fill }">
     <div class="term-toolbar">
       <span class="term-status" :class="'st-' + activeStatus">
         <span class="st-dot" />{{ activeStatusText }}
@@ -54,11 +54,11 @@
                  :title="isFs ? '退出全屏（或按 Esc）' : '终端区全屏（Esc 或再点一次退出）'">
         <el-icon style="margin-right:3px"><FullScreen /></el-icon>{{ isFs ? '退出全屏' : '全屏' }}
       </el-button>
-      <!-- 撑满：不是浏览器全屏，只是把终端区高度算准（顶栏/Tab 栏以下一直到视口底），
-           顺带去掉 .content 左右留白。旧写法 calc(100vh - 190px) 是拍脑袋常数，
-           顶栏换行或 Tab 栏变高就会在底下留一条空白 -->
+      <!-- 撑满 = 页面级全屏：整个终端区浮到视口最上层，上下左右贴满（顶栏/Tab 栏/留白都被盖住）。
+           不用浏览器 Fullscreen API（那是右边那个【全屏】按钮），差别是这里不换标签页、也不受
+           浏览器全屏策略限制。不绑 Esc：Esc 是终端里的真按键（vim / less 全靠它），绑了就等于废掉。 -->
       <el-button size="small" :type="fill ? 'primary' : 'default'" :plain="!fill" @click="toggleFill"
-                 :title="fill ? '恢复默认高度（视口内固定档）' : '把终端区撑满到视口底部（并贴满左右）'">
+                 :title="fill ? '退出撑满（回到页面内布局）' : '终端上下左右铺满整页（盖住顶栏与 Tab 栏）'">
         <el-icon style="margin-right:3px"><Rank /></el-icon>{{ fill ? '还原' : '撑满' }}
       </el-button>
       <el-button size="small" :type="filePanel ? 'primary' : 'default'" :plain="!filePanel" @click="filePanel = !filePanel">
@@ -69,14 +69,15 @@
       <el-button size="small" plain :disabled="!dbId"
                  title="清理远端主机上不在当前标签里的孤儿终端会话（tmux），释放残留资源" @click="cleanupOrphans">清理孤儿</el-button>
     </div>
-    <div ref="bodyEl" class="term-body" :class="{ fill }" :style="fill ? { height: fillH + 'px' } : null">
+    <div class="term-body">
       <div ref="termArea" class="term-sessions">
         <button v-if="isFs" class="term-fs-exit" @click="toggleFullscreen" title="退出全屏（Esc 同样有效）">退出全屏</button>
         <SplitPane v-if="activeTab && activeTab.layout" :node="activeTab.layout" :sessions="activeTab.sessions"
                    :db-id="dbId" :active="active" :host-label="hostLabel" :active-id="activeTab.activeId"
                    :max-sessions="maxSessions"
                    @split="splitPane" @close="closePane" @pick="pickSession"
-                   @status="onSessionStatus" @persist="onSessionPersist" @focus="focusSession" />
+                   @status="onSessionStatus" @persist="onSessionPersist" @focus="focusSession"
+                   @layout="save" />
         <div v-else class="term-empty">
           <span>暂无终端</span>
           <el-button size="small" type="primary" @click="addTab">新建标签</el-button>
@@ -404,32 +405,26 @@ async function resolveDbId() {
 
 // ---------------- 终端区全屏 + 文件面板宽度 ----------------
 const termArea = ref(null)
-// ---------- 撑满模式：终端区高度按实测位置算，不再用 100vh - 常数值 ----------
+// ---------- 撑满（页面级全屏）：终端区浮到视口最上层，上下左右贴满 ----------
+// 不测高度、不写 100vh − 常数：fixed + flex 让 .term-body 自己吃掉剩余高度，
+// xterm 的列/行数由 TermSession 里的 ResizeObserver 重新 fit（尺寸变了自动重排）。
 const FILL_KEY = 'llmlens.term.fill'
 const fill = ref(localStorage.getItem(FILL_KEY) === '1')
-const bodyEl = ref(null)
-const fillH = ref(0)
 
-function measureFill() {
-  if (!fill.value || !bodyEl.value) return
-  const top = bodyEl.value.getBoundingClientRect().top
-  // 底下留 12px，别让光标贴着浏览器视口边缘
-  fillH.value = Math.max(420, Math.floor(window.innerHeight - top - 12))
+function applyBodyLock(on) {
+  // 铺满时锁掉整页滚动：留着页面滚动条就等于右边还有一条没盖住的空白，看着像没铺满
+  try { document.body.style.overflow = on ? 'hidden' : '' } catch { /* 忽略 */ }
 }
 
 function toggleFill() {
   fill.value = !fill.value
-  localStorage.setItem(FILL_KEY, fill.value ? '1' : '0')
-  // 等 DOM 上 class 生效再量，否则量到的是旧布局
-  requestAnimationFrame(() => measureFill())
+  try { localStorage.setItem(FILL_KEY, fill.value ? '1' : '0') } catch { /* 忽略 */ }
+  applyBodyLock(fill.value && props.active)
 }
 
-watch([fill, () => props.active, () => props.hostId], () => requestAnimationFrame(measureFill))
-onMounted(() => {
-  window.addEventListener('resize', measureFill)
-  requestAnimationFrame(measureFill)
-})
-onBeforeUnmount(() => window.removeEventListener('resize', measureFill))
+watch([fill, () => props.active], ([f, a]) => applyBodyLock(f && a))
+onMounted(() => applyBodyLock(fill.value && props.active))
+onBeforeUnmount(() => applyBodyLock(false))
 
 const isFs = ref(false)
 async function toggleFullscreen() {
@@ -536,8 +531,16 @@ watch(() => props.hostId, () => {
 .tt-close:hover { color: #ef4444; }
 .toolbar-spacer { flex: 1; }
 .term-body { display: flex; gap: 12px; align-items: stretch; height: calc(100vh - 190px); min-height: 420px; }
-/* 撑满模式：贴到视口左右（抵掉 .content 的 24px 内边距），高度由 JS 实测写入 */
-.term-body.fill { margin-left: -24px; margin-right: -24px; }
+/* 撑满（页面级全屏）：整块浮到视口最上层，顶栏/Tab 栏/页面留白全被盖住。
+   z-index 1000 是刻意选的：高于页面里最高的顶栏（20），低于 Element Plus 弹层（≥2000），
+   所以下拉、消息、确认框照样能盖在终端上面。 */
+.term-scope.page-fill {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 10px 12px 12px; background: var(--bg, #10121a);
+}
+.term-scope.page-fill .term-toolbar { margin-bottom: 0; }
+.term-scope.page-fill .term-body { flex: 1 1 auto; height: auto; min-height: 0; }
 .term-sessions { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .term-empty { position: relative; flex: 1; display: flex; flex-direction: column; gap: 12px; align-items: center; justify-content: center; border-radius: 10px; border: 1px solid var(--lc-border, #333); background: #161822; color: #aab; font-size: 13px; }
 .file-panel { width: 400px; flex-shrink: 0; display: flex; flex-direction: column; height: 100%; border: 1px solid var(--lc-border, #333); border-radius: 10px; overflow: hidden; background: var(--lc-bg, #fff); }
