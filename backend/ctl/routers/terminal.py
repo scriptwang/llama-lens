@@ -6,13 +6,17 @@
 """
 import asyncio
 import json
+import logging
 import os
 import queue
 import re
 import shlex
+
 import stat as statmod
 import threading
+import time
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
@@ -22,13 +26,15 @@ from ..errors import ApiError, FILE_NOT_FOUND, VALIDATION_FAILED, ok
 from ..routers.auth import get_current_user
 from ..routers.hosts import get_host_row, host_to_conn_dict
 from ..security import decode_token
-from ..ssh_pool import pool
+from ..ssh_pool import exec_cmd, pool, sftp_exists
 
 router = APIRouter(prefix="/api/hosts", tags=["terminal"])
+log = logging.getLogger("llmlens.terminal")
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3  # 单文件上传上限 2GB
 CHUNK = 256 * 1024
 DL_CHUNK = 1024 * 1024  # 下载读块：exec 通道 cat 裸字节流，1MB/次
+DU_TIMEOUT = 60  # du 上限：再大的目录也不该让前端一直转
 
 
 def _ws_user(token: Optional[str]) -> str:
@@ -88,13 +94,22 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
         except Exception:
             pass
 
+    async def safe_close():
+        # 客户端可能已经先断开（浏览器关标签/前端主动重连）。此时再 close() 会抛
+        # RuntimeError("Cannot call \"send\" once a close message has been sent")，
+        # 把一次正常的「主机不可达」变成整屏 ASGI traceback。
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
     try:
         _ws_user(token)
         row = get_host_row(host_id)
         client = await asyncio.to_thread(pool.create_client, host_to_conn_dict(row))
     except Exception as e:
         await send({"type": "status", "state": "error", "reason": getattr(e, "msg", str(e))})
-        await ws.close()
+        await safe_close()
         return
 
     # 会话保持：tmux 会话名（前端生成并持久化）；非法名忽略 → 普通 shell
@@ -113,7 +128,7 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
     except Exception as e:
         await send({"type": "status", "state": "error", "reason": f"打开 shell 失败：{e}"})
         client.close()
-        await ws.close()
+        await safe_close()
         return
 
     def reader():
@@ -203,10 +218,13 @@ def _list_dir(client, path: str) -> list:
         for attr in sftp.listdir_attr(path):
             entries.append({
                 "name": attr.filename,
+                # listdir_attr 走 lstat：符号链接不会算进 is_dir，mode 里带 S_IFLNK 由前端识别
                 "is_dir": statmod.S_ISDIR(attr.st_mode),
                 "size": attr.st_size or 0,
                 "mtime": attr.st_mtime or 0,
                 "mode": attr.st_mode,
+                "uid": attr.st_uid,
+                "gid": attr.st_gid,
             })
         entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
         return entries
@@ -298,15 +316,20 @@ def download_file(host_id: int, path: str, token: Optional[str] = None,
 
     try:
         sftp = client.open_sftp()
-        size = sftp.stat(p).st_size
+        st = sftp.stat(p)
         sftp.close()
     except IOError:
         client.close()
         raise ApiError(FILE_NOT_FOUND, f"文件不存在：{p}")
+    if statmod.S_ISDIR(st.st_mode):
+        # 此前对目录执行 cat 会产出一个空文件：看着像下载成功，实际啥都没有
+        client.close()
+        raise ApiError(VALIDATION_FAILED, f"这是目录，请用右键【打包下载 (.tar.gz)】：{p}")
+    size = st.st_size
     return StreamingResponse(
         gen(),
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{os.path.basename(p)}"',
+        headers={"Content-Disposition": _disposition(os.path.basename(p)),
                  "Content-Length": str(size or "")},
     )
 
@@ -363,6 +386,206 @@ def delete_file(host_id: int, path: str, user: str = Depends(get_current_user)):
         finally:
             sftp.close()
         return ok({"path": p})
+    finally:
+        pool.checkin(client)
+
+
+# ---------------- 属性 / 目录大小 / 打包下载 / 重命名 / 权限 ----------------
+
+# GNU stat 一次取全属性（含 uid/gid 到用户名的映射，SFTP 做不到）
+_STAT_FMT = "%F\t%a\t%A\t%u\t%U\t%g\t%G\t%s\t%y\t%x\t%z\t%i\t%h\t%N"
+_STAT_KEYS = ("type", "mode_octal", "mode_symbolic", "uid", "user", "gid", "group",
+              "size", "mtime", "atime", "ctime", "inode", "nlink", "target_raw")
+_NANO_RE = re.compile(r"\.\d+")
+
+
+def _remote_stat(client, p: str):
+    """文件属性。优先远端 stat（带用户名/符号链接目标/ctime），缺 stat 时退回 SFTP。"""
+    code, out, _err = exec_cmd(client, f"stat -c '{_STAT_FMT}' -- {shlex.quote(p)}", timeout=10)
+    line = (out or "").strip("\n")
+    if code == 0 and line:
+        parts = line.split("\t")
+        if len(parts) == len(_STAT_KEYS):
+            info = dict(zip(_STAT_KEYS, parts))
+            target = ""
+            if " -> " in info["target_raw"]:
+                target = info["target_raw"].split(" -> ", 1)[1].strip("'")
+            del info["target_raw"]
+            info["symlink_target"] = target
+            for k in ("mtime", "atime", "ctime"):
+                info[k] = _NANO_RE.sub("", info[k]).strip()
+            info["size"] = int(info["size"]) if info["size"].isdigit() else 0
+            info["is_dir"] = info["type"] == "directory"
+            info["path"] = p
+            info["name"] = os.path.basename(p)
+            info["stat_source"] = "stat"
+            return info
+    # 退回 SFTP：拿不到用户名/ctime，但属性对话框仍可显示基本项
+    sftp = client.open_sftp()
+    try:
+        attr = sftp.stat(p)
+    except IOError:
+        return None
+    finally:
+        sftp.close()
+    is_link = statmod.S_ISLNK(attr.st_mode or 0)
+    return {
+        "path": p, "name": os.path.basename(p),
+        "type": "symbolic link" if is_link else ("directory" if statmod.S_ISDIR(attr.st_mode or 0) else "regular file"),
+        "mode_octal": oct(statmod.S_IMODE(attr.st_mode or 0))[2:],
+        "mode_symbolic": statmod.filemode(attr.st_mode or 0),
+        "uid": attr.st_uid, "user": "", "gid": attr.st_gid, "group": "",
+        "size": attr.st_size or 0,
+        "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(attr.st_mtime or 0)),
+        "atime": "", "ctime": "", "inode": "", "nlink": "", "symlink_target": "",
+        "is_dir": statmod.S_ISDIR(attr.st_mode or 0), "stat_source": "sftp",
+    }
+
+
+def _disposition(filename: str) -> str:
+    """Content-Disposition：ASCII 回退名 + RFC 5987 UTF-8 名（中文名此前会让响应头编码失败）。"""
+    ascii_name = filename.encode("ascii", "ignore").decode().strip() or "download"
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(filename)}'
+
+
+@router.get("/{host_id}/files/stat")
+def file_stat(host_id: int, path: str, user: str = Depends(get_current_user)):
+    p = _norm_path(path)
+    row = get_host_row(host_id)
+    client = pool.checkout(host_to_conn_dict(row))
+    try:
+        info = _remote_stat(client, p)
+        if info is None:
+            raise ApiError(FILE_NOT_FOUND, f"不存在：{p}")
+        return ok(info)
+    finally:
+        pool.checkin(client)
+
+
+@router.get("/{host_id}/files/du")
+def file_du(host_id: int, path: str, user: str = Depends(get_current_user)):
+    """目录大小（du -sk，1KB 块）。独立连接：大目录可能几十秒，不能占命令池槽位。"""
+    p = _norm_path(path)
+    row = get_host_row(host_id)
+    client = pool.create_client(host_to_conn_dict(row))
+    try:
+        code, out, _err = exec_cmd(client, f"du -sk -- {shlex.quote(p)}", timeout=DU_TIMEOUT)
+        line = (out or "").strip().split()
+        if code != 0 or not line or not line[0].isdigit():
+            raise ApiError(VALIDATION_FAILED, f"统计目录大小失败（主机 du 不可用或目录不可读）：{p}")
+        return ok({"path": p, "size_kb": int(line[0]), "size": int(line[0]) * 1024})
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+@router.get("/{host_id}/files/archive")
+def download_archive(host_id: int, path: str, token: Optional[str] = None,
+                     user: str = Depends(get_current_user)):
+    """目录打包下载（远端 tar -czf - 流式，不落盘中转）。独立连接 + 浏览器原生流式下载。"""
+    p = _norm_path(path)
+    if p == "/":
+        raise ApiError(VALIDATION_FAILED, "不允许打包根目录")
+    name = os.path.basename(p)
+    parent = os.path.dirname(p) or "/"
+    row = get_host_row(host_id)
+    client = pool.create_client(host_to_conn_dict(row))
+    try:
+        if exec_cmd(client, "command -v tar", timeout=5)[0] != 0:
+            raise ApiError(VALIDATION_FAILED, "主机上没有 tar，无法打包")
+        info = _remote_stat(client, p)
+        if info is None:
+            raise ApiError(FILE_NOT_FOUND, f"不存在：{p}")
+        if not info["is_dir"]:
+            raise ApiError(VALIDATION_FAILED, "只有目录可以打包下载，文件请直接点下载")
+    except Exception:
+        client.close()
+        raise
+
+    def gen():
+        # tar 的 stderr 只记日志：HTTP 头已发出，无法回头报错，故前置校验存在性 + tar 可用性
+        transport = client.get_transport()
+        channel = transport.open_session()
+        try:
+            channel.exec_command(f"tar -czf - -C {shlex.quote(parent)} -- {shlex.quote(name)}")
+            while True:
+                chunk = channel.recv(DL_CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+            code = channel.recv_exit_status()
+            if code != 0:
+                log.warning("打包下载未完成（tar exit=%s）：%s", code, p)
+        finally:
+            for closer in (lambda: channel.close(), lambda: client.close()):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        gen(),
+        media_type="application/gzip",
+        headers={"Content-Disposition": _disposition(f"{name}.tar.gz")},
+    )
+
+
+class RenameReq(BaseModel):
+    src: str
+    dst: str
+
+
+@router.post("/{host_id}/files/rename")
+def rename_file(host_id: int, req: RenameReq, user: str = Depends(get_current_user)):
+    """重命名或移动（同机 rename）。目标已存在一律拒绝，避免手滑覆盖。"""
+    src = _norm_path(req.src)
+    dst = _norm_path(req.dst)
+    if src == "/":
+        raise ApiError(VALIDATION_FAILED, "不允许重命名根目录")
+    if dst == "/" or dst == src:
+        raise ApiError(VALIDATION_FAILED, "目标路径无效")
+    row = get_host_row(host_id)
+    client = pool.checkout(host_to_conn_dict(row))
+    try:
+        if sftp_exists(client, dst):
+            raise ApiError(VALIDATION_FAILED, f"目标已存在，不会被覆盖：{dst}")
+        sftp = client.open_sftp()
+        try:
+            try:
+                sftp.rename(src, dst)
+            except IOError as e:
+                raise ApiError(VALIDATION_FAILED, f"重命名/移动失败：{e}")
+        finally:
+            sftp.close()
+        return ok({"src": src, "dst": dst})
+    finally:
+        pool.checkin(client)
+
+
+class ChmodReq(BaseModel):
+    path: str
+    mode: str
+
+
+@router.post("/{host_id}/files/chmod")
+def chmod_file(host_id: int, req: ChmodReq, user: str = Depends(get_current_user)):
+    p = _norm_path(req.path)
+    mode = str(req.mode or "").strip()
+    if not re.fullmatch(r"[0-7]{3,4}", mode):
+        raise ApiError(VALIDATION_FAILED, "权限需为 3–4 位八进制，例如 755 或 0644")
+    row = get_host_row(host_id)
+    client = pool.checkout(host_to_conn_dict(row))
+    try:
+        sftp = client.open_sftp()
+        try:
+            sftp.chmod(p, int(mode, 8))
+        except IOError as e:
+            raise ApiError(VALIDATION_FAILED, f"改权限失败：{e}")
+        finally:
+            sftp.close()
+        return ok({"path": p, "mode": mode})
     finally:
         pool.checkin(client)
 
