@@ -1,5 +1,33 @@
-from backend.config import (DEFAULT_THRESHOLDS, merge_thresholds, resolve_env,
-                           load_config)
+from backend.config import (DEFAULT_THRESHOLDS, EngineCfg, LlamaCfg, engine_http_base,
+                           load_config, merge_thresholds, resolve_env)
+
+
+def test_engine_http_base_matches_collector():
+    """引擎 URL 必须与采集器同源：否则「监控说在线」和「网关打过去」是两个端口。"""
+    class Sglang:                 # 采集器读 engine.*（engine_port=30000）
+        llama = LlamaCfg(host="10.0.0.28", port=8080)
+        engine = EngineCfg(type="sglang", host="", port=30000)
+    assert engine_http_base(Sglang()) == "http://10.0.0.28:30000"
+
+    class Ninfer:
+        llama = LlamaCfg(host="tvai.lan", port=8080)
+        engine = EngineCfg(type="ninfer", host="tvai.lan", port=8080)
+    assert engine_http_base(Ninfer()) == "http://tvai.lan:8080"
+
+    class LlamaCpp:               # 采集走 LlamaPoller，读 llama.port（历史行为）
+        llama = LlamaCfg(host="2080ai.lan", port=8080)
+        engine = EngineCfg(type="llama_cpp", host="2080ai.lan", port=0)
+    assert engine_http_base(LlamaCpp()) == "http://2080ai.lan:8080"
+
+    class LlamaCppExplicit:       # 即便 engine_port 被填成别的值，也以采集器读的 llama.port 为准
+        llama = LlamaCfg(host="h", port=9090)
+        engine = EngineCfg(type="llama_cpp", host="h", port=30000)
+    assert engine_http_base(LlamaCppExplicit()) == "http://h:9090"
+
+    class Legacy:                 # 老配置没有 engine 段
+        llama = LlamaCfg(host="h", port=9090)
+        engine = None
+    assert engine_http_base(Legacy()) == "http://h:9090"
 
 
 def test_merge_thresholds_layered():
