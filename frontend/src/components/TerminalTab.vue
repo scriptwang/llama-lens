@@ -50,16 +50,14 @@
       <el-button size="small" :disabled="!activeSession" @click="activeSession?.clear()">清屏</el-button>
       <el-button size="small" type="warning" plain :disabled="activeStatus !== 'connected'" @click="activeSession?.reconnect()">重连</el-button>
       <el-button size="small" :disabled="!activeSession" @click="activeSession?.paste()">粘贴</el-button>
-      <el-button size="small" :type="isFs ? 'primary' : 'default'" :plain="!isFs" @click="toggleFullscreen"
-                 :title="isFs ? '退出全屏（或按 Esc）' : '终端区全屏（Esc 或再点一次退出）'">
-        <el-icon style="margin-right:3px"><FullScreen /></el-icon>{{ isFs ? '退出全屏' : '全屏' }}
-      </el-button>
-      <!-- 撑满 = 页面级全屏：整个终端区浮到视口最上层，上下左右贴满（顶栏/Tab 栏/留白都被盖住）。
-           不用浏览器 Fullscreen API（那是右边那个【全屏】按钮），差别是这里不换标签页、也不受
-           浏览器全屏策略限制。不绑 Esc：Esc 是终端里的真按键（vim / less 全靠它），绑了就等于废掉。 -->
+      <!-- 全屏 = 页面级铺满：终端整块浮到视口最上层，顶栏 / Tab 栏 / 页面留白全被盖住，
+           上下左右贴视口边。刻意不走浏览器 Fullscreen API：那套 API 要用户手势、会被 iframe/权限
+           策略挡（实测抛 Permissions check failed），而且浏览器把 Esc 定义成"退出全屏"——Esc 在终端
+           里是 vim / less 的真按键，绑上等于废掉 Esc。要连浏览器自己的标签栏一起藏：按 F11
+           （macOS Chrome 用 Cmd+Ctrl+F），浏览器全屏 + 本按钮全屏叠加，比原来那个"终端区全屏"更完整。 -->
       <el-button size="small" :type="fill ? 'primary' : 'default'" :plain="!fill" @click="toggleFill"
-                 :title="fill ? '退出撑满（回到页面内布局）' : '终端上下左右铺满整页（盖住顶栏与 Tab 栏）'">
-        <el-icon style="margin-right:3px"><Rank /></el-icon>{{ fill ? '还原' : '撑满' }}
+                 :title="fill ? '退出全屏（回到页面内布局）' : '终端全屏：铺满整个视口（再点一次退出）'">
+        <el-icon style="margin-right:3px"><FullScreen /></el-icon>{{ fill ? '退出全屏' : '全屏' }}
       </el-button>
       <el-button size="small" :type="filePanel ? 'primary' : 'default'" :plain="!filePanel" @click="filePanel = !filePanel">
         <el-icon style="margin-right:3px"><FolderOpened /></el-icon>文件
@@ -70,8 +68,7 @@
                  title="清理远端主机上不在当前标签里的孤儿终端会话（tmux），释放残留资源" @click="cleanupOrphans">清理孤儿</el-button>
     </div>
     <div class="term-body">
-      <div ref="termArea" class="term-sessions">
-        <button v-if="isFs" class="term-fs-exit" @click="toggleFullscreen" title="退出全屏（Esc 同样有效）">退出全屏</button>
+      <div class="term-sessions">
         <SplitPane v-if="activeTab && activeTab.layout" :node="activeTab.layout" :sessions="activeTab.sessions"
                    :db-id="dbId" :active="active" :host-label="hostLabel" :active-id="activeTab.activeId"
                    :max-sessions="maxSessions"
@@ -95,7 +92,7 @@
 import { computed, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
-import { FullScreen, Rank } from '@element-plus/icons-vue'
+import { FullScreen } from '@element-plus/icons-vue'
 import http from '../api/client'
 import { api } from '../api'
 import SplitPane from './SplitPane.vue'
@@ -403,11 +400,10 @@ async function resolveDbId() {
   } catch { dbId.value = null }
 }
 
-// ---------------- 终端区全屏 + 文件面板宽度 ----------------
-const termArea = ref(null)
-// ---------- 撑满（页面级全屏）：终端区浮到视口最上层，上下左右贴满 ----------
-// 不测高度、不写 100vh − 常数：fixed + flex 让 .term-body 自己吃掉剩余高度，
-// xterm 的列/行数由 TermSession 里的 ResizeObserver 重新 fit（尺寸变了自动重排）。
+// ---------------- 终端全屏 + 文件面板宽度 ----------------
+// ---------- 全屏（页面级铺满）：终端浮到视口最上层，上下左右贴视口边 ----------
+// 纯 CSS（fixed + inset:0），不测 getBoundingClientRect、不写 calc(100vh − 魔术数)：
+// 高度交给 .term-body { flex: 1 }，xterm 的行列由 TermSession 里的 ResizeObserver 重新 fit。
 const FILL_KEY = 'llmlens.term.fill'
 const fill = ref(localStorage.getItem(FILL_KEY) === '1')
 
@@ -422,28 +418,9 @@ function toggleFill() {
   applyBodyLock(fill.value && props.active)
 }
 
-watch([fill, () => props.active], ([f, a]) => applyBodyLock(f && a))
+watch([fill, () => props.active, () => props.hostId], ([f, a]) => applyBodyLock(f && a))
 onMounted(() => applyBodyLock(fill.value && props.active))
 onBeforeUnmount(() => applyBodyLock(false))
-
-const isFs = ref(false)
-async function toggleFullscreen() {
-  if (document.fullscreenElement) {
-    try { await document.exitFullscreen() } catch { /* 浏览器可能已自行退出 */ }
-    return
-  }
-  const el = termArea.value
-  if (!el) return
-  try {
-    await el.requestFullscreen({ navigationUI: 'hide' })
-  } catch (e) {
-    ElMessage.warning(`全屏失败：${e && e.message ? e.message : e}（浏览器策略或 iframe 限制）`)
-  }
-}
-function onFsChange() {
-  isFs.value = !!document.fullscreenElement
-  // 全屏/退出后终端容器尺寸变了：ResizeObserver 会重排 xterm，这里只负责按钮态
-}
 
 // 文件面板宽度：按浏览器记忆，可拖
 const FP_W_KEY = 'llamalens.fpWidth'
@@ -530,9 +507,11 @@ watch(() => props.hostId, () => {
 .tt-close { font-size: 12px; color: #888; }
 .tt-close:hover { color: #ef4444; }
 .toolbar-spacer { flex: 1; }
-.term-body { display: flex; gap: 12px; align-items: stretch; height: calc(100vh - 190px); min-height: 420px; }
-/* 撑满（页面级全屏）：整块浮到视口最上层，顶栏/Tab 栏/页面留白全被盖住。
-   z-index 1000 是刻意选的：高于页面里最高的顶栏（20），低于 Element Plus 弹层（≥2000），
+/* 160 ≈ 顶栏 56 + Tab 条 28 + content 上内边距 10 + 工具栏/标签条约 66（实测工作区 top=157）；
+   Tab 条高度变了要同步 HostDetailView 的 .files-body */
+.term-body { display: flex; gap: 12px; align-items: stretch; height: calc(100vh - 160px); min-height: 420px; }
+/* 全屏（页面级铺满）：整块浮到视口最上层，顶栏 / Tab 条 / 页面留白全被盖住。
+   z-index 1000 是刻意选的：高于页面里最高的顶栏（20），低于 Element Plus 弹层（实测 popper 2028），
    所以下拉、消息、确认框照样能盖在终端上面。 */
 .term-scope.page-fill {
   position: fixed; inset: 0; z-index: 1000;
