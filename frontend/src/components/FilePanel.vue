@@ -682,8 +682,12 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fp-h { background: none; border: none; color: inherit; font: inherit; font-size: 11px; text-align: left; display: inline-flex; align-items: center; gap: 2px; cursor: pointer; padding: 0; min-width: 0; }
 .fp-h-size, .fp-h-time, .fp-h-ops { justify-content: flex-end; }
 .fp-h:not(.fp-h-ico):not(.fp-h-ops):hover { color: var(--lc-primary, #409eff); }
-.fp-list { flex: 1; overflow-y: auto; min-height: 120px; }
-.fp-row { padding: 2px 10px; min-height: 26px; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--lc-border, #eee) 50%, transparent); }
+/* align-content / flex 是防拉伸的保险：正常情况 .fp-list 是普通块、行高由内容决定（实测 27px）。
+   但只要有任何外部 / 陈旧规则把这里变成 flex 或 grid 列容器，行就会被平均分配剩余高度
+   （实测事故：1279px 高的窗口里 24 项被拉成 ~106px 一行，一屏只剩 8 行，看起来像「行高失控」）。
+   两行声明让行在任何容器模型下都钉回内容高度。 */
+.fp-list { flex: 1; overflow-y: auto; min-height: 120px; align-content: flex-start; grid-auto-rows: min-content; }
+.fp-row { padding: 2px 10px; min-height: 26px; flex: 0 0 auto; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--lc-border, #eee) 50%, transparent); }
 .fp-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 8%, transparent); }
 .fp-ico { color: var(--lc-text-muted, #999); }
 .fp-row.dir .fp-ico { color: #e0b34c; }
