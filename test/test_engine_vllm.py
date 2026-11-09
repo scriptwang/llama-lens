@@ -145,7 +145,7 @@ def test_ring_extras_use_persisted_series_names():
     e._apply_metrics(parse(METRICS_V1_2), 102.0)
     extras = e.ring_extras()
     assert extras and set(extras) <= set(ENGINE_SERIES)
-    assert extras["mtp_acceptance"] == 70.0     # accept_rate 0.7 → 百分比
+    assert extras["mtp_acceptance"] == 0.7     # 序列口径是 0–1 比值（前端 ×100），不得写百分比
 
 
 def test_missing_metrics_leaves_fields_empty_not_zero():
