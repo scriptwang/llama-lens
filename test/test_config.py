@@ -56,6 +56,29 @@ def test_llama_cfg_carries_no_address():
     assert names == {"interval", "slow_interval", "timeout"}
 
 
+@pytest.mark.parametrize("etype,port,want", [
+    ("llama_cpp", 0, 8080), ("llama_cpp", 9090, 9090),
+    ("sglang", 0, 30000), ("sglang", 30001, 30001),
+    ("vllm", 0, 8000), ("ninfer", 0, 8080), ("strata", 0, 8080), ("basalt", 0, 8080),
+    ("auto", 0, 8080), ("auto", 30000, 30000),     # auto 未探出前先按占位规格给端口
+])
+def test_collector_and_detector_use_the_same_port(etype, port, want):
+    """采集器拼的 URL 端口必须就是【检测】/网关/压测用的那个端口。
+
+    这条不变量就是删掉第二套端口的全部意义：以前 llama_cpp 的采集器读 llama.port、
+    网关读 engine.port，同一台主机两个答案，表现是「监控在线、网关 502」。
+    """
+    from backend.ctl.routers.hosts import resolve_engine_port
+
+    class Cfg:
+        ssh = SshCfg(host="h.lan")
+        engine = EngineCfg(type=etype, host="", port=port)
+
+    base = engine_http_base(Cfg())
+    assert base == "http://h.lan:%d" % want
+    assert base.endswith(":%d" % resolve_engine_port(etype, port))
+
+
 def test_merge_thresholds_layered():
     m = merge_thresholds({"cpu": {"warn": 70}}, {"cpu": {"danger": 95}, "gpu_util": {"warn": 50}})
     assert m["cpu"]["warn"] == 70      # 全局覆盖

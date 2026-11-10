@@ -216,7 +216,8 @@ import { ElMessage } from 'element-plus'
 import { Rank } from '@element-plus/icons-vue'
 import { renderMd } from '../utils/md'
 
-// Playground Tab（P1-1）：代理 llama-server 聊天（SSE 流式）+ TTFT/tokens/s 指标。
+// Playground Tab（P1-1）：代理所选主机引擎的 OpenAI 兼容 chat（SSE 流式）+ TTFT/tokens/s 指标。
+// 地址与鉴权都跟采集器同源（后端 engine_http_base + engine.api_key），不是只给 llama-server 用。
 // 增强：图片消息（mmproj）、采样参数（top_k/top_p/min_p/重复惩罚/max_tokens）、
 // 会话历史（存业务库 llama_ctl.db，按 host+user，可新建/切换/删除）。
 // hostId=mid（主监控 API 直接用 mid，无需 db_id）。
