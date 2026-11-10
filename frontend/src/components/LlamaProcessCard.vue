@@ -44,7 +44,7 @@
       </div>
     </template>
 
-    <div v-else class="placeholder"><span class="icon">⌁</span>{{ notFoundText || '未找到 llama-server 进程（可能以其他名称运行）' }}</div>
+    <div v-else class="placeholder"><span class="icon">⌁</span>{{ notFoundText || '未找到引擎进程（引擎端口上没有监听者：多半引擎没起来，或不在本机）' }}</div>
   </div>
 </template>
 
@@ -55,7 +55,7 @@ import { fmtBytes } from '../utils'
 const props = defineProps({
   process: { type: Object, default: () => ({}) },
   service: { type: Object, default: () => ({}) },
-  title: { type: String, default: 'llama-server 进程' },
+  title: { type: String, default: '引擎进程' },
   notFoundText: { type: String, default: '' }
 })
 

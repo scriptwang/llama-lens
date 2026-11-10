@@ -6,7 +6,8 @@
  *   engine.display             引擎显示名（标题、离线文案）
  *   engine.ctx.kind            上下文语义：ctx 占用 / kv 池占用
  *   engine.speculative.kind    投机解码形态：mtp 接受率 / accept_length 接受长度
- *   engine.process_match(_kind) 进程卡片标题与匹配方式（来自主机配置）
+ *   engine.process_match(_kind) 进程卡片标题与匹配方式：配置写死了就用配置，
+ *     留空则由后端按引擎端口反查真实进程名（kind=port/name/cmdline/argv0）
  * 能力缺失 → 区块隐藏或置灰，绝不硬造数据。
  */
 import { computed } from 'vue'

@@ -79,7 +79,7 @@ def _upstream_headers(mon) -> dict:
 
 @router.post("/{host_id}/chat")
 async def chat(host_id: str, req: ChatReq, request: Request, user: str = Depends(get_current_user)):
-    """SSE 代理 llama-server 聊天补全。不传 model 字段（llama-server 默认用已加载模型，
+    """SSE 代理引擎的 /v1/chat/completions。不传 model 字段（多数引擎默认用已加载模型，
     避免名称不匹配 404）。"""
     if not req.messages or len(req.messages) > MAX_MESSAGES:
         return StreamingResponse(
@@ -156,7 +156,7 @@ async def chat(host_id: str, req: ChatReq, request: Request, user: str = Depends
                 "tps": round(tps, 1),
             })
         except httpx.ConnectError:
-            yield _sse("error", {"msg": "无法连接 llama-server（%s），服务可能未启动" % base})
+            yield _sse("error", {"msg": "无法连接引擎（%s），服务可能未启动" % (_engine_label(mon) or base)})
         except httpx.ReadTimeout:
             yield _sse("error", {"msg": "读取超时（生成时间过长？）"})
         except httpx.HTTPError as e:

@@ -127,7 +127,7 @@ async def host_overview(request: Request, host_id: str,
 async def host_tasks(request: Request, host_id: str,
                      limit: int = Query(default=100, ge=1, le=200),
                      user: str = Depends(get_current_user)):
-    """请求历史：llama-server 已完成任务的明细（时间/槽位/prompt/生成/总耗时），新→旧。
+    """请求历史：引擎任务日志解析出的已完成任务明细（时间/槽位/prompt/生成/总耗时），新→旧。
 
     明细来自日志解析，只有 llama.cpp 适配器有；其余引擎按能力返回空列表
     （上层不看引擎名）。曾经这里直接写 mon.log_poller.state——那是引擎适配器

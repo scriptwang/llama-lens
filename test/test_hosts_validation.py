@@ -13,7 +13,8 @@ def test_valid_fields_pass():
                             "llama-server", "/var/log/llama.log", ["/"])
 
 
-@pytest.mark.parametrize("bad_name", ["x; rm -rf /", "a$(reboot)", "a`id`", "a b", ""])
+# 空串不在这里：进程名留空是合法值（= 按端口反查），见 test_empty_identity_passes_validation
+@pytest.mark.parametrize("bad_name", ["x; rm -rf /", "a$(reboot)", "a`id`", "a b"])
 def test_process_name_injection_rejected(bad_name):
     with pytest.raises(ApiError):
         validate_monitor_fields("u.service", bad_name, "journal", "u", None, ["/"])
@@ -54,26 +55,43 @@ def test_bad_log_source_rejected():
         validate_monitor_fields("u.service", "llama-server", "syslog", "u", None, ["/"])
 
 
-# ---- 监控默认值按引擎规格兜底（不再是 llama-server 字面量）----
+# ---- 监控身份字段默认留空 = 按引擎端口反查（不回填任何字面量）----
 
-def test_monitor_defaults_follow_engine_spec():
-    """新增主机时表单不传这三个字段，默认值必须跟着引擎规格，不能一律 llama-server。"""
-    # llama_cpp：与历史字面量完全一致（回归护栏）
-    assert spec_monitor_defaults("llama_cpp") == ("llama-server", "llama-server.service", "llama-server")
-    assert spec_monitor_defaults(None) == ("llama-server", "llama-server.service", "llama-server")
-    assert spec_monitor_defaults("strata") == ("strata-host", "strata.service", "strata")
-    assert spec_monitor_defaults("basalt") == ("basalt-host", "basalt.service", "basalt")
-    assert spec_monitor_defaults("ninfer") == ("ninfer-serve", "ninfer.service", "ninfer")
-    # sglang / vllm 的 comm 为空（主进程是 python3），进程名留占位、匹配靠 process_cmdline
-    proc, unit, log_unit = spec_monitor_defaults("sglang")
-    assert (proc, unit, log_unit) == ("llama-server", "sglang.service", "sglang")
+def test_monitor_defaults_are_empty_by_design():
+    """留空是契约：含义是「不写死，采集器按端口在 OS 侧反查 pid/comm/unit」。
+
+    旧行为是按引擎规格兜底——那只是把 llama-server 换成 strata-host / sglang.service，
+    引擎一换或 unit 一改名就又变成垃圾值（进程卡找不到进程、日志查别人的单元）。
+    """
+    for et in [None, "auto"] + list(known_types()):
+        assert spec_monitor_defaults(et) == ("", "", ""), et
 
 
-def test_monitor_defaults_pass_own_validation():
-    """兜底值本身必须能通过注入校验（否则新增引擎就会把 connect 变成 400）。"""
-    for et in known_types():
-        proc, unit, log_unit = spec_monitor_defaults(et)
-        validate_monitor_fields(unit, proc, "journal", log_unit, None, ["/"])
+def test_empty_identity_passes_validation():
+    """清空这三个字段必须过校验：清空 = 回到自动，不是非法输入。"""
+    validate_monitor_fields("", "", "journal", "", None, ["/"])
+    validate_monitor_fields(None, None, "journal", None, None, ["/"])
+    # 非空仍然要防命令注入
+    with pytest.raises(ApiError):
+        validate_monitor_fields("ok.service", "rm -rf /", "journal", "ok", None, ["/"])
+
+
+# ---- 体检点名：写死的 unit 与端口反查结果冲突 ----
+
+def test_mismatch_compares_configured_unit_with_port_lookup():
+    """只点名冲突，不覆盖人填的值（自动改写会静默推翻用户配置）。"""
+    hints = _monitor_mismatch(
+        _row(engine_type="strata", log_unit="", systemd_unit="old-name.service"),
+        {"unit": "strata-iq3-2p.service", "port": 8080, "psrc": "port"})
+    assert len(hints) == 1, hints
+    assert "old-name.service" in hints[0] and "strata-iq3-2p.service" in hints[0]
+    # 与反查一致 → 不吵
+    assert _monitor_mismatch(
+        _row(engine_type="strata", log_unit="", systemd_unit="strata-iq3-2p.service"),
+        {"unit": "strata-iq3-2p.service", "port": 8080}) == []
+    # 全留空（当前自动状态）→ 不吵
+    assert _monitor_mismatch(_row(engine_type="auto", log_unit="", systemd_unit=""),
+                             {"unit": "anything.service"}) == []
 
 
 # ---- 体检点名：引擎类型与监控字段不一致 ----

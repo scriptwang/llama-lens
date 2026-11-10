@@ -99,5 +99,5 @@ def test_load_config_full(tmp_path):
     assert h.id == "h1"
     assert h.ssh.password == "pw"
     assert h.disk_mounts == ["/", "/share"]
-    assert h.systemd_unit == "llama-server.service"  # 缺省回退
+    assert h.systemd_unit == ""  # 缺省留空 = 按引擎端口在 OS 侧反查 unit（不再回退字面量）
     assert h.thresholds["cpu"]["warn"] == DEFAULT_THRESHOLDS["cpu"]["warn"]

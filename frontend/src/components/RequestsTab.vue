@@ -2,7 +2,7 @@
   <div class="tab-pane req-scope">
     <div class="req-toolbar">
       <span class="req-title">请求历史</span>
-      <span class="req-sub">llama-server 日志解析的已完成任务明细（最近 {{ tasks.length }} 条）</span>
+      <span class="req-sub">引擎任务日志解析的已完成任务明细（最近 {{ tasks.length }} 条）</span>
       <span class="req-spacer" />
       <el-switch v-model="autoRefresh" size="small" active-text="自动刷新" />
       <el-button size="small" @click="load">刷新</el-button>
@@ -39,7 +39,7 @@
           </tr>
         </tbody>
       </table>
-      <div v-else class="req-empty">暂无请求记录，llama-server 处理请求后自动出现</div>
+      <div v-else class="req-empty">暂无请求记录，引擎处理请求后自动出现</div>
     </div>
   </div>
 </template>

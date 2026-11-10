@@ -126,7 +126,7 @@ class SshCfg:
 @dataclass
 class LogCfg:
     source: str = "journal"      # journal（systemd unit）| file（日志文件）
-    unit: str = "llama-server"   # systemd unit 名（source=journal）
+    unit: str = ""               # systemd unit 名（source=journal）；留空=按引擎端口反查
     path: Optional[str] = None   # 日志文件路径（source=file）
     follow: bool = True
     catchup_sec: int = 30
@@ -139,11 +139,11 @@ class HostConfig:
     llama: LlamaCfg
     ssh: SshCfg
     engine: EngineCfg = field(default_factory=EngineCfg)
-    process_name: str = "llama-server"
+    process_name: str = ""       # 留空=不写死，按引擎端口在 OS 侧反查（见 pollers/ssh_host.py）
     process_cmdline: str = ""    # cmdline 固定串进程识别（comm 名对不上的引擎，如 sglang）
     log: LogCfg = field(default_factory=LogCfg)
     disk_mounts: List[str] = field(default_factory=lambda: ["/"])
-    systemd_unit: str = "llama-server.service"
+    systemd_unit: str = ""       # 留空=由 /proc/<pid>/cgroup 反查该进程真正归属的 unit
     thresholds: Dict[str, Dict[str, float]] = field(default_factory=dict)
     # 告警推送（webhook）
     notify_enabled: bool = False
@@ -279,7 +279,7 @@ def _build_log(d: dict) -> LogCfg:
         raise ValueError("log.source 仅支持 journal | file，当前: %s" % source)
     return LogCfg(
         source=source,
-        unit=d.get("unit", "llama-server"),
+        unit=d.get("unit") or "",
         path=resolve_env(d.get("path")),
         follow=bool(d.get("follow", True)),
         catchup_sec=int(d.get("catchup_sec", 30)),
@@ -297,11 +297,10 @@ def _build_host(d: dict, global_t: dict) -> HostConfig:
     else:
         process_name = d.get("process_name") or ""
     engine = _build_engine(d.get("engine"), d.get("llama"))
-    espec = get_spec(engine.type)
+    # 进程身份（进程名 / cmdline / systemd unit / journal unit）在 yaml 里留空即为「不写死」，
+    # 由采集器按引擎端口在 OS 侧反查。这里不按规格表兜底：规格给的名字是猜的，
+    # 而且 engine.type=auto 时 get_spec 本来就取不到规格（auto 是指令，不是规格）。
     process_cmdline = d.get("process_cmdline", "") or ""
-    if not process_cmdline:
-        # comm 名对不上引擎的（如 sglang 主进程是 python3）由规格表给 cmdline 固定串默认
-        process_cmdline = espec.process.cmdline
     process_cmdline = re.sub(r"[^\w .:/+-]", "", process_cmdline).strip()
     return HostConfig(
         id=str(host_id),
@@ -309,11 +308,11 @@ def _build_host(d: dict, global_t: dict) -> HostConfig:
         llama=_build_llama(d.get("llama")),
         ssh=_build_ssh(d.get("ssh")),
         engine=engine,
-        process_name=process_name or espec.process.comm or "llama-server",
+        process_name=process_name,
         process_cmdline=process_cmdline,
         log=_build_log(d.get("log")),
         disk_mounts=[str(x) for x in (d.get("disk_mounts") or ["/"])],
-        systemd_unit=d.get("systemd_unit") or espec.unit_hint,
+        systemd_unit=d.get("systemd_unit") or "",
         thresholds=merge_thresholds(global_t, d.get("thresholds") or {}),
     )
 

@@ -1,7 +1,7 @@
 <template>
   <div class="helpdesk">
     <div class="hd-head" @click="collapsed = !collapsed">
-      <span class="hd-title">llama-server --help</span>
+      <span class="hd-title">{{ helpTitle }}</span>
       <div class="hd-head-actions" @click.stop>
         <el-button v-show="!collapsed" size="small" text :loading="loading" title="刷新 --help" @click="$emit('refresh')">
           <el-icon><Refresh /></el-icon>
@@ -44,6 +44,13 @@ const props = defineProps({
 defineEmits(['refresh'])
 
 const collapsed = ref(false)
+
+// 标题跟着这个服务真正跑的可执行文件走，不写死 llama-server
+const helpTitle = computed(() => {
+  const exe = (props.executable || '').trim()
+  const name = exe ? exe.split('/').filter(Boolean).pop() : ''
+  return (name || '引擎') + ' --help'
+})
 const search = ref('')
 const activeLine = ref(-1)
 const body = ref(null)

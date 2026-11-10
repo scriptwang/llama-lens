@@ -139,6 +139,31 @@ class LogPoller:
         self._stopped = False
         self._backoff = 1.0
         self._prefill_task: Optional[int] = None
+        self._stream = None        # 当前 journalctl -f 的 stdout，换 unit 时用它强制重连
+
+    def set_unit(self, unit: str) -> bool:
+        """日志单元改由端口反查给出（配置留空时的动态路径）。
+
+        unit 是 journalctl 的命令行参数，改配置不会让已在跑的 -f 流生效，
+        因此关掉当前流：reader 线程读到 EOF → _follow 返回 → start() 用新 unit 重连。
+        boot 块同时清空，让新单元的本轮历史重新拉一次。
+        """
+        unit = (unit or "").strip()
+        if not unit or unit == self.cfg.log.unit:
+            return False
+        log.info("[%s] 日志单元改为 %s（原 %s，由端口 %d 反查）",
+                 self.cfg.id, unit, self.cfg.log.unit or "(未配置)", self.cfg.engine.port)
+        self.cfg.log.unit = unit
+        self.state["boot"] = {}
+        self._boot_seen = False
+        self._last_line_ts = None
+        stream = self._stream
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        return True
 
     # ------------------------------------------------------------------
     async def start(self) -> None:
@@ -156,6 +181,13 @@ class LogPoller:
             return
         while not self._stopped:
             try:
+                if cfg.source == "journal" and not (cfg.unit or "").strip():
+                    # 配置留空 = 不猜 unit，等端口反查给出真实单元（HostMonitor 回填）。
+                    # 跑 journalctl -u '' 只会得到空结果并让人以为"日志坏了"。
+                    self.available = False
+                    self.state["available"] = False
+                    await asyncio.sleep(2.0)
+                    continue
                 if not await self.ssh.ensure_connected():
                     self.available = False
                     self.state["available"] = False
@@ -237,6 +269,7 @@ class LogPoller:
         self.available = True
         self.state["available"] = True
         self._stream_open_ts = time.time()
+        self._stream = stdout
 
         def _reader():
             try:
@@ -267,6 +300,7 @@ class LogPoller:
                     break
                 self._handle_line(line)
         finally:
+            self._stream = None
             try:
                 stdout.close()
             except Exception:

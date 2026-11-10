@@ -18,7 +18,7 @@
       <tbody>
         <tr v-for="r in rows" :key="r.pid">
           <td class="num dim">{{ r.pid }}</td>
-          <td :title="r.name" :class="{ hl: r.name === 'llama-server' }">{{ r.name }}</td>
+          <td :title="r.name" :class="{ hl: r.engine }">{{ r.name }}</td>
           <td class="num" :class="cpuClass(r.cpu_pct)">{{ r.cpu_pct.toFixed(1) }}</td>
           <td class="num">{{ r.mem_pct.toFixed(1) }}</td>
           <td class="num dim">{{ fmtBytes(r.rss_mb * 1024 * 1024) }}</td>

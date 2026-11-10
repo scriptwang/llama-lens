@@ -49,10 +49,15 @@ def validate_engine_fields(engine_type, process_cmdline) -> None:
 
 def validate_monitor_fields(systemd_unit, process_name, log_source, log_unit,
                             log_path, disk_mounts) -> None:
-    """校验监控相关字段的最终取值（写入 DB 前调用）。"""
+    """校验监控相关字段的最终取值（写入 DB 前调用）。
+
+    进程名 / unit 名留空是合法值，含义是「不写死，按引擎端口在 OS 侧反查」；
+    只有填了非空值才校验字符合法性（防命令注入）。
+    """
     if systemd_unit:
         validate_unit_name(systemd_unit)
-    if not SAFE_NAME_RE.match(process_name or ""):
+    pname = (process_name or "").strip()
+    if pname and not SAFE_NAME_RE.match(pname):
         raise ApiError(VALIDATION_FAILED, "进程名仅允许字母数字 . _ -")
     if log_source not in ("journal", "file"):
         raise ApiError(VALIDATION_FAILED, "log_source 必须是 journal 或 file")
@@ -72,27 +77,20 @@ def _now() -> str:
 
 
 def spec_monitor_defaults(engine_type: str) -> tuple:
-    """按引擎规格给监控侧字段（进程名 / systemd unit / 日志 unit）出默认值。
+    """监控侧身份字段（进程名 / systemd unit / 日志 unit）的默认值：一律留空。
 
-    动机：主机表单不传这三个字段（表单里根本没有它们），而请求模型的默认值是
-    llama-server 三件套。于是任何非 llama.cpp 主机（sglang / ninfer / vllm /
-    strata / basalt）一加进来，进程匹配、systemd 单元、journalctl 日志单元全指向
-    llama-server——引擎显示是对的，日志 Tab / 进程诊断却查的是别人的单元。
-    单一真相仍是 engine/spec.py，这里只做兜底，用户显式填的值优先。
-    cmdline 匹配的引擎（sglang / vllm 的 comm 为空，主进程是 python3）仍会落到
-    "llama-server" 这个占位进程名——它们的实际匹配靠 process_cmdline，进程卡标题
-    也按 cmdline 显示（见前端 processMatchKind），与此前 hostsync 的行为保持一致。
+    留空的语义是「不写死，由采集器按引擎端口在 OS 侧反查」：
+      pid  ← ss -ltnp "sport = :<引擎端口>"（谁监听端口，谁就是引擎进程）
+      unit ← /proc/<pid>/cgroup（该进程真正归属的 systemd 单元）
+      comm ← /proc/<pid>/comm
+    见 pollers/ssh_host.py 的 ==PIDMETA== 段与 HostMonitor._apply_process_identity()。
+
+    历史版本按 engine/spec.py 的规格给这三个字段兜底（llama_cpp → llama-server 三件套），
+    于是非 llama.cpp 主机一进来就按别人的进程名和日志单元去查——「引擎显示 Strata、
+    日志却一片空白」就是这么来的。规格里的名字终究是猜的，端口和 cgroup 才是事实，
+    所以这里不再猜；用户在表单里显式填的值仍然优先（反查失败时才作兜底）。
     """
-    try:
-        espec = get_spec(engine_type or DEFAULT_ENGINE_TYPE)
-    except ValueError:
-        espec = get_spec(DEFAULT_ENGINE_TYPE)
-    process_name = espec.process.comm or "llama-server"
-    systemd_unit = espec.unit_hint
-    # journal 的 unit 名与 systemd_unit 对齐（去掉 .service 后缀）；
-    # llama_cpp 的规格默认值本来就是 "llama-server" / "llama-server.service"，行为不变。
-    log_unit = systemd_unit[:-len(".service")] if systemd_unit.endswith(".service") else systemd_unit
-    return process_name, systemd_unit, log_unit
+    return "", "", ""
 
 
 def resolve_engine_port(engine_type: str, engine_port: int,
@@ -165,12 +163,13 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         raise ApiError(VALIDATION_FAILED, "密码不能为空")
     if req.auth_type == "key" and not req.key_data:
         raise ApiError(VALIDATION_FAILED, "私钥内容不能为空")
-    # 先按引擎类型校验并补齐监控侧默认值（get_spec 对未知类型抛错，故先跑引擎校验）
+    # 引擎类型先校验（get_spec 对未知类型抛错）；监控身份字段留空即「按端口反查」，
+    # 不再回填任何字面量默认值——见 spec_monitor_defaults 的说明。
     validate_engine_fields(req.engine_type, req.process_cmdline)
     d_proc, d_unit, d_log_unit = spec_monitor_defaults(req.engine_type)
-    unit = req.systemd_unit or d_unit
-    process_name = req.process_name or d_proc
-    log_unit = req.log_unit or d_log_unit
+    unit = (req.systemd_unit or "").strip() or d_unit
+    process_name = (req.process_name or "").strip() or d_proc
+    log_unit = (req.log_unit or "").strip() or d_log_unit
     validate_monitor_fields(unit, process_name, req.log_source,
                             log_unit, req.log_path, req.disk_mounts)
 
@@ -397,7 +396,8 @@ async def update_host(host_id: int, req: HostUpdateReq, request: Request, user: 
         req.process_cmdline if req.process_cmdline is not None else row0["process_cmdline"],
     )
     d_proc, d_unit, d_log_unit = spec_monitor_defaults(eff_engine)
-    # 清空字段 = 回到该引擎的规格默认值，而不是回到 llama-server 字面量
+    # 清空字段 = 交给端口反查（d_* 现在恒为空）；历史行为是回填规格默认值，
+    # 那只是把一个写死值换成另一个写死值，非 llama.cpp 主机照样查错单元。
     if req.systemd_unit is not None and not req.systemd_unit.strip():
         req.systemd_unit = d_unit
     if req.process_name is not None and not req.process_name.strip():

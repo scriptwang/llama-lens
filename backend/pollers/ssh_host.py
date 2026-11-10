@@ -21,7 +21,9 @@ from .ssh_conn import SshConnection
 log = logging.getLogger("llmlens.sshpoller")
 
 # ---------------------------------------------------------------------------
-# 批量命令模板（占位符：{process_name} {systemd_unit} {df_mounts}）
+# 批量命令模板（占位符：{engine_port} {process_name_q} {process_cmdline_q} {systemd_unit_q} {df_mounts}）
+# *_q 占位符的值由 shlex.quote 生成（自带引号），因此空值判断写作 [ -n {xxx_q} ] 才正确。
+# 进程身份以 {engine_port} 为准（谁监听端口谁是引擎），后三个占位符只作兜底。
 # ---------------------------------------------------------------------------
 
 BATCH_CMD = r"""
@@ -44,25 +46,51 @@ awk '$3 ~ /^(sd|vd|nvme)/ && $3 !~ /p[0-9]+$/ && $3 !~ /^[sv]d[a-z]+[0-9]+$/ {{p
 echo ==DF==
 df -B1 --output=source,target,size,used,avail,pcent {df_mounts} 2>/dev/null
 echo ==PROC==
-PID=$(pgrep -x {process_name} | head -1)
-if [ -z "$PID" ] && [ -n "{process_cmdline}" ]; then
+# 进程身份以端口为准：谁监听引擎端口，谁就是引擎进程。
+# 表单里手填的进程名/命令行只作兜底（端口反查失败、或引擎不监听本机时才用）。
+PID=""
+PSRC=""
+PORT="{engine_port}"
+if [ -n "$PORT" ] && [ "$PORT" != "0" ]; then
+  PID=$(ss -ltnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2)
+  if [ -z "$PID" ]; then
+    # 老系统没装 ss、或 ss 不吐 pid：取 LISTEN 行的 socket inode，再反查 /proc/*/fd
+    # （成本较高，仅在 ss 不可用时走）
+    HEX=$(printf '%04X' "$PORT" 2>/dev/null)
+    INO=$(awk -v h=":$HEX" '$2 ~ h && $4 == "0A" {{ print $10; exit }}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+    if [ -n "$INO" ]; then
+      for d in /proc/[0-9]*; do
+        for f in "$d"/fd/*; do
+          [ "$(readlink "$f" 2>/dev/null)" = "socket:[$INO]" ] && PID=${{d##*/}} && break
+        done
+        [ -n "$PID" ] && break
+      done
+    fi
+  fi
+  [ -n "$PID" ] && PSRC=port
+fi
+if [ -z "$PID" ] && [ -n {process_name_q} ]; then
+  PID=$(pgrep -x {process_name_q} | head -1)
+  [ -n "$PID" ] && PSRC=name
+fi
+if [ -z "$PID" ] && [ -n {process_cmdline_q} ]; then
   # comm 对不上时（如 sglang 主进程是 python3）按 cmdline 固定串匹配。
   # 跳过含 ==PROC== 的条目：本脚本自身经 sh -c 执行，其 cmdline 含整段脚本文本会自匹配
   for d in /proc/[0-9]*; do
     cl=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
     [ -n "$cl" ] || continue
     case "$cl" in *==PROC==*) continue ;; esac
-    case "$cl" in *"{process_cmdline}"*) PID=${{d##*/}}; break ;; esac
+    case "$cl" in *{process_cmdline_q}*) PID=${{d##*/}}; PSRC=cmdline; break ;; esac
   done
 fi
-if [ -z "$PID" ]; then
+if [ -z "$PID" ] && [ -n {process_name_q} ]; then
   # comm 被内核截断到 15 字符：长进程名回退 cmdline argv[0] basename 匹配
   # （不用 basename 命令：argv[0] 可能以 - 开头[如 -zsh]会被当选项解析）
   for d in /proc/[0-9]*; do
     a0=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | head -n 1)
     [ -n "$a0" ] || continue
     case "$a0" in */*) a0=${{a0##*/}} ;; esac
-    [ "$a0" = "{process_name}" ] && PID=${{d##*/}} && break
+    [ "$a0" = {process_name_q} ] && PID=${{d##*/}} && PSRC=argv0 && break
   done
 fi
 if [ -n "$PID" ]; then
@@ -78,8 +106,28 @@ echo ==PSTICKS==
 awk 'FNR==1 {{ n=split(FILENAME, p, "/"); pid=p[n-1]; i=index($0, ") "); if (i > 0) {{ s=substr($0, i+2); m=split(s, a, " "); if (m >= 13) print pid, a[12], a[13] }} }}' /proc/[0-9]*/stat 2>/dev/null
 echo ==PROCS==
 ls /proc 2>/dev/null | grep -c '^[0-9]'
+echo ==PIDMETA==
+# 进程身份的来历：comm / argv[0] / cgroup 里真正归属的 systemd 单元。
+# 单元名不靠表单猜：/proc/<pid>/cgroup 写什么就是什么；表单填了则以表单为准。
+SVC={systemd_unit_q}
+CG=""
+if [ -n "$PID" ]; then
+  echo "PID:$PID"
+  cat /proc/$PID/comm 2>/dev/null
+  tr '\0' '\n' < /proc/$PID/cmdline 2>/dev/null | head -n 1
+  CG=$(grep -m1 -e '/system.slice/' -e '/system\.scope/' /proc/$PID/cgroup 2>/dev/null)
+fi
+if [ -z "$SVC" ]; then
+  SVC=${{CG##*/}}
+fi
+printf 'CG:%s\n' "$CG"
+printf 'SVC:%s\n' "$SVC"
+printf 'PSRC:%s\n' "$PSRC"
 echo ==SERVICE==
-systemctl show {systemd_unit} -p Description,ActiveState,SubState,ExecMainStartTimestamp,CPUUsageNSec,MemoryCurrent,MemoryPeak,NTasks 2>/dev/null
+if [ -n "$SVC" ]; then
+  printf 'Unit=%s\n' "$SVC"
+  systemctl show "$SVC" -p Description,ActiveState,SubState,ExecMainStartTimestamp,CPUUsageNSec,MemoryCurrent,MemoryPeak,NTasks 2>/dev/null
+fi
 echo ==ALLSERVICES==
 # 全部服务状态（单次 list-units，供 /api/services/state 复用，零额外 SSH）：unit=ActiveState=SubState
 systemctl list-units --type=service --all --no-legend --no-pager --full 2>/dev/null | awk 'NF>=4 {{print $1"="$3"="$4}}'
@@ -472,6 +520,44 @@ def parse_ps(section: str) -> List[Dict[str, Any]]:
     return procs
 
 
+def parse_pidmeta(section: str) -> Dict[str, Any]:
+    """解析 ==PIDMETA==：引擎进程身份的**来源**。
+
+    身份不由表单猜，而是 OS 侧按引擎端口反查得到：
+      pid / psrc（port|name|cmdline|argv0，怎么找到这个 pid 的）
+      comm / argv0（内核进程名、可执行文件）
+      cgroup / unit（该进程真正归属的 systemd 单元）
+    """
+    out: Dict[str, Any] = {"pid": None, "psrc": "", "comm": "", "argv0": "",
+                           "cgroup": "", "unit": ""}
+    bare: List[str] = []
+    for line in section.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("PID:"):
+            out["pid"] = _i(s[4:], None)
+        elif s.startswith("CG:"):
+            out["cgroup"] = s[3:].strip()
+        elif s.startswith("SVC:"):
+            out["unit"] = s[4:].strip()
+        elif s.startswith("PSRC:"):
+            out["psrc"] = s[5:].strip()
+        else:
+            bare.append(s)
+    if bare:
+        out["comm"] = bare[0]
+    if len(bare) > 1:
+        out["argv0"] = bare[1]
+    if out["cgroup"]:
+        out["unit_source"] = "cgroup"
+    elif out["unit"]:
+        out["unit_source"] = "config"
+    else:
+        out["unit_source"] = ""
+    return out
+
+
 def parse_service(section: str) -> Dict[str, Any]:
     kv = {}
     for line in section.splitlines():
@@ -479,6 +565,8 @@ def parse_service(section: str) -> Dict[str, Any]:
             k, v = line.split("=", 1)
             kv[k.strip()] = v.strip()
     svc = {}
+    # 查的是哪个 unit（可能来自 /proc/<pid>/cgroup 反查），报告与界面都要能对上号
+    svc["unit"] = kv.get("Unit", "")
     svc["description"] = kv.get("Description", "")
     active = kv.get("ActiveState", "")
     sub = kv.get("SubState", "")
@@ -566,9 +654,12 @@ class SshPoller:
             "reachable": False,
             "sys": {}, "cpu": {}, "mem": {}, "disk": {}, "net": {},
             "gpus": [], "process": {"found": False}, "service": {},
+            "process_identity": {},
             "all_services": {},
             "top": {"cpu": [], "mem": []},
         }
+        # 最近一次采集得到的进程身份（port 反查优先），monitor 用它回填配置留空的字段
+        self.identity: Dict[str, Any] = {}
         self._static_done = False
         self._cuda_ver: Optional[str] = None
         self._last_ts: Optional[float] = None
@@ -576,11 +667,13 @@ class SshPoller:
 
     def _build_batch_cmd(self) -> str:
         mounts = self.cfg.disk_mounts or ["/"]
-        # 参数全部 shlex.quote：即使配置被绕过校验写入脏值，也无法注入命令
+        # 参数全部 shlex.quote：即使配置被绕过校验写入脏值，也无法注入命令。
+        # 空串经 shlex.quote → ''，模板里 [ -n {xxx_q} ] 才能正确判空（写 "{xxx}" 会变成 "''" 恒为真）。
         return BATCH_CMD.format(
-            process_name=shlex.quote(self.cfg.process_name),
-            process_cmdline=self.cfg.process_cmdline,
-            systemd_unit=shlex.quote(self.cfg.systemd_unit),
+            engine_port=int(self.cfg.engine.port or 0),
+            process_name_q=shlex.quote(self.cfg.process_name or ""),
+            process_cmdline_q=shlex.quote(self.cfg.process_cmdline or ""),
+            systemd_unit_q=shlex.quote(self.cfg.systemd_unit or ""),
             df_mounts=" ".join(shlex.quote(m) for m in mounts),
         )
 
@@ -684,6 +777,14 @@ class SshPoller:
         # 进程
         m["process"] = parse_proc(sec.get("PROC", ""), self.diff, ts, self.host_id)
 
+        # 进程身份来源（谁监听引擎端口 → pid/comm/unit），供快照与「写死值」解耦使用
+        ident = parse_pidmeta(sec.get("PIDMETA", ""))
+        ident["port"] = int(self.cfg.engine.port or 0)
+        if self.cfg.systemd_unit:
+            ident["unit_source"] = "config"      # 表单显式填了单元，反查结果只作对照
+        self.identity = ident
+        m["process_identity"] = ident
+
         # Top 进程（实时 CPU% = Δ(utime+stime)/Δt；Top CPU 按实时排序，Top 内存按 RSS 排序）
         procs = parse_ps(sec.get("PS", ""))
         ps_ticks = parse_ps_ticks(sec.get("PSTICKS", ""))
@@ -695,6 +796,7 @@ class SshPoller:
             ps_rows.append({
                 "pid": p["pid"],
                 "name": p["name"],
+                "engine": p["pid"] == ident["pid"],   # 端口反查到的引擎进程，前端据此高亮
                 "cpu_pct": rt if rt is not None else 0.0,
                 "mem_pct": p["mem_pct"],
                 "rss_mb": p["rss_mb"],
@@ -715,7 +817,9 @@ class SshPoller:
 
         # 服务
         m["service"] = parse_service(sec.get("SERVICE", ""))
-        m["service"]["unit"] = self.cfg.systemd_unit
+        # 显示脚本实际查的那个 unit（可能来自 /proc/<pid>/cgroup 反查），配置值只作兜底。
+        # 反过来写会让界面显示一个没被查过的名字（配置留空时更是直接显示空）。
+        m["service"]["unit"] = m["service"].get("unit") or self.cfg.systemd_unit
         m["all_services"] = parse_all_services(sec.get("ALLSERVICES", ""))
 
         # 模型文件体积

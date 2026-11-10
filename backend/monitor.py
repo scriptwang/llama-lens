@@ -64,6 +64,8 @@ class HostMonitor:
         self._last_detect = 0.0
         # 未识别事件只在状态跳变时发一次，否则每 60s 重探就会往事件表里灌水
         self._unidentified_emitted = False
+        # 进程身份（端口反查）变化时才记一条日志，避免每 2s 刷屏
+        self._identity_key: Optional[tuple] = None
         if self._auto:
             log.info("[%s] engine_type=auto：按端口 %d 探测推理引擎", self.cfg.id, cfg.engine.port)
             cfg.engine.type = DEFAULT_ENGINE_TYPE
@@ -208,6 +210,34 @@ class HostMonitor:
                 log.exception("[%s] 引擎重探失败", self.cfg.id)
 
     # ------------------------------------------------------------------
+    # 进程身份（进程名 / systemd 单元 / journal 单元）同样以端口为准
+    # 主机表里这些字段留空 = 不写死。SshPoller 已在 OS 侧按引擎端口反查出 pid、
+    # comm 和 cgroup 里的 unit（见 pollers/ssh_host.py 的 ==PIDMETA== 段），
+    # 这里只把它接到"必须由本进程拼命令行"的地方：journalctl -u 的单元名。
+    # ------------------------------------------------------------------
+    def _apply_process_identity(self) -> None:
+        ident = self.ssh_poller.identity or {}
+        pid = ident.get("pid")
+        comm = (ident.get("comm") or "").strip()
+        unit = (ident.get("unit") or "").strip()
+        key = (pid, comm, unit, ident.get("psrc"))
+        if pid and key != self._identity_key:
+            self._identity_key = key
+            log.info("[%s] 引擎进程身份：pid=%s（按%s） comm=%s unit=%s",
+                     self.cfg.id, pid, ident.get("psrc") or "?", comm or "?", unit or "(非 systemd)")
+        if not unit or ident.get("unit_source") == "config":
+            return                      # 表单显式填了 unit，反查结果只作对照，不覆盖人填的值
+        if self.cfg.log.source != "journal" or (self.cfg.log.unit or "").strip():
+            return                      # file 源不用 unit；人填了也以人填的为准
+        journal_unit = unit[:-len(".service")] if unit.endswith(".service") else unit
+        lp = getattr(self.engine, "log_poller", None)
+        if lp is None:
+            # 非 llama.cpp 适配器不做日志跟随；journal 读取方（体检错误日志）按快照里的身份现取
+            self.cfg.log.unit = journal_unit
+            return
+        lp.set_unit(journal_unit)       # 内部会改 cfg.log.unit 并强制重连 -f 流
+
+    # ------------------------------------------------------------------
     async def _tick_loop(self) -> None:
         interval = self.global_cfg.push_interval
         while not self._stopped:
@@ -219,6 +249,7 @@ class HostMonitor:
                 online = self.engine.online
                 self.ring_engine.push("gen_speed", now, gen if online else None)
                 self.ring_engine.push("prompt_speed", now, prompt if online else None)
+                self._apply_process_identity()
                 self._snapshot = self._build_snapshot(gen, prompt, source)
                 # 上下文占用 1s 采样（取自合并后快照的 engine 块）；
                 # 任务结束点由 LogPoller 另行写入（权威值），离线写 None 形成断点
@@ -257,6 +288,15 @@ class HostMonitor:
         if isinstance(host_metrics.get("process"), dict) and self.engine.process_flags:
             host_metrics["process"] = dict(host_metrics["process"])
             host_metrics["process"]["flags"] = self.engine.process_flags
+
+        # 进程卡标题：表单没写死进程名时，用端口反查到的真实进程名，不猜 llama-server
+        ident = hm.get("process_identity") or {}
+        if not block.get("process_match"):
+            comm = (ident.get("argv0") or ident.get("comm") or "").strip()
+            if comm:
+                block = dict(block)
+                block["process_match"] = comm.rsplit("/", 1)[-1]
+                block["process_match_kind"] = ident.get("psrc") or "port"
 
         snap = {
             "ts": now,

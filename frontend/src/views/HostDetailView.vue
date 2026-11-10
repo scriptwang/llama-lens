@@ -158,8 +158,8 @@
               <LlamaProcessCard
                 :process="process"
                 :service="service"
-                :title="(processMatch || '服务') + ' 进程'"
-                :not-found-text="processMatchKind === 'cmdline' ? `未找到 ${processMatch} 进程（按 cmdline 固定串匹配）` : ''"
+                :title="procCardTitle"
+                :not-found-text="procNotFoundText"
               />
               <div class="proc-side">
                 <TopProcessTable :rows="topCpu" mode="cpu" />
@@ -633,6 +633,23 @@ const mem = computed(() => hm.value.mem || {})
 const disk = computed(() => hm.value.disk || {})
 const net = computed(() => hm.value.net || {})
 const process = computed(() => hm.value.process || {})
+// 进程身份来源（后端按引擎端口在 OS 侧反查）：pid/comm/unit/怎么找到的
+const procIdentity = computed(() => hm.value.process_identity || {})
+// 标题：真实进程名（配置写死的或端口反查的）+ 引擎显示名，两边都看得见
+const procCardTitle = computed(() => {
+  const m = processMatch.value, d = engineDisplay.value
+  if (m && d && m !== d) return `${m} 进程 · ${d}`
+  return (m || d || '引擎') + ' 进程'
+})
+// 「没找到进程」的原因按查找方式给：端口上没监听者 ≠ 进程名写错，别误导人去改进程名
+const procNotFoundText = computed(() => {
+  if (processMatchKind.value === 'cmdline') return `未找到 ${processMatch.value} 进程（按配置的 cmdline 固定串匹配）`
+  if (processMatchKind.value === 'name' || processMatchKind.value === 'argv0') {
+    return `未找到 ${processMatch.value} 进程；端口 ${procIdentity.value.port || '?'} 上也没有监听者（引擎多半没起来）`
+  }
+  const port = procIdentity.value.port
+  return port ? `端口 ${port} 上没有监听进程：引擎多半没起来，或它不在本机监听` : ''
+})
 const service = computed(() => hm.value.service || {})
 const topCpu = computed(() => (hm.value.top && hm.value.top.cpu) || [])
 const topMem = computed(() => (hm.value.top && hm.value.top.mem) || [])

@@ -112,9 +112,11 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         timeout=etimeo,
         api_key=ekey,
     )
+    # 进程身份（进程名 / cmdline / systemd 单元 / journal 单元）留空 = 不写死。
+    # 留空的字段由 SshPoller 在 OS 侧按引擎端口反查（ssh_host.py 的 ==PIDMETA== 段），
+    # 由 HostMonitor 回填到运行时配置。这里不再回落到 llama-server / 规格默认值——
+    # 那等于给非 llama.cpp 主机按上别人的进程名和日志单元。
     process_cmdline = (row["process_cmdline"] or "") if "process_cmdline" in row.keys() else ""
-    if not process_cmdline:
-        process_cmdline = espec.process.cmdline
     process_cmdline = re.sub(r"[^\w .:/+-]", "", process_cmdline).strip()
     return HostConfig(
         id=row["mid"],
@@ -122,11 +124,11 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         llama=llama,
         ssh=ssh,
         engine=engine,
-        process_name=row["process_name"] or espec.process.comm or "llama-server",
+        process_name=row["process_name"] or "",
         process_cmdline=process_cmdline,
         log=log_cfg,
         disk_mounts=list(mounts),
-        systemd_unit=row["systemd_unit"] or espec.unit_hint,
+        systemd_unit=row["systemd_unit"] or "",
         thresholds=merge_thresholds(global_thresholds, host_t),
         notify_enabled=bool(row["notify_enabled"]),
         notify_type=row["notify_type"] or "wecom",
@@ -172,7 +174,7 @@ def import_from_yaml_if_empty(app_cfg) -> int:
                 "password" if h.ssh.password else "key", h.ssh.key_path, 1,
                 h.llama.host, h.llama.port, h.llama.interval, h.llama.slow_interval,
                 h.llama.timeout, h.ssh.interval, h.ssh.keepalive, h.ssh.timeout,
-                h.process_name, h.systemd_unit or "llama-server.service", h.log.source, h.log.unit, h.log.path,
+                h.process_name, h.systemd_unit or "", h.log.source, h.log.unit, h.log.path,
                 1 if h.log.follow else 0, h.log.catchup_sec,
                 json.dumps(h.disk_mounts),
                 json.dumps(h.thresholds) if h.thresholds else None,

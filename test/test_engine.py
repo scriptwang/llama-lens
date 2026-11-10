@@ -403,7 +403,12 @@ def test_row_to_host_config_engine_fields():
     assert cfg.engine.api_key == "sk-abc"          # 解密
     assert cfg.engine.port == 30000                # 0 → sglang 默认
     assert cfg.engine.host == "sg.lan"             # 回退 llama_host
-    assert cfg.process_cmdline == "sglang serve"   # sglang 默认 cmdline
+    # 身份字段：DB 里有什么就是什么，不再按规格猜（猜出来的 cmdline/进程名/unit 会过期）
+    assert cfg.process_name == "python3" and cfg.systemd_unit == "sglang.service"
+    assert cfg.process_cmdline == ""
+    cfg2 = row_to_host_config(_row(engine_type="sglang", process_name="",
+                                   systemd_unit="", log_unit="", process_cmdline=""))
+    assert cfg2.process_name == "" and cfg2.systemd_unit == "" and cfg2.log.unit == ""
 
 
 def test_row_to_host_config_llama_default():
