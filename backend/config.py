@@ -12,7 +12,7 @@ from typing import Optional, List, Dict, Any
 
 import yaml
 
-from .engine.spec import DEFAULT_ENGINE_TYPE, get_spec, known_types
+from .engine.spec import DEFAULT_ENGINE_TYPE, default_port, get_spec, is_auto, type_choices
 
 log = logging.getLogger("llmlens.config")
 
@@ -233,15 +233,21 @@ def _build_engine(d: dict, llama_d: Optional[dict]) -> EngineCfg:
     d = d or {}
     llama_d = llama_d or {}
     etype = str(d.get("type", "")).strip().lower() or DEFAULT_ENGINE_TYPE
-    try:
-        spec = get_spec(etype)          # 引擎白名单与默认值单一真相：engine/spec.py
-    except ValueError:
-        raise ValueError("engine.type 不支持: %s（支持: %s）" % (etype, ", ".join(known_types())))
+    if is_auto(etype):
+        # auto 不是 SPECS 里的一条规格，而是「去这个端口上探测」的指令：
+        # 端口只能取显式配置或 llama.port，兜到 8080（Strata/NInfer/llama-server 的默认端口）。
+        fallback_port = int(llama_d.get("port") or 8080)
+    else:
+        try:
+            get_spec(etype)            # 引擎白名单与默认值单一真相：engine/spec.py
+        except ValueError:
+            raise ValueError("engine.type 不支持: %s（支持: %s）" % (etype, ", ".join(type_choices())))
+        fallback_port = default_port(etype)
     host = d.get("host") or llama_d.get("host", "")
     return EngineCfg(
         type=etype,
         host=host,
-        port=int(d.get("port") or spec.default_port),
+        port=int(d.get("port") or fallback_port),
         interval=float(d.get("interval", 1.0)),
         slow_interval=float(d.get("slow_interval", 30.0)),
         timeout=float(d.get("timeout", 3.0)),

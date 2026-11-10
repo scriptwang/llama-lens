@@ -8,8 +8,12 @@
     </div>
 
     <div v-if="stats" class="stats">
-      <!-- 顶栏只留三个：decode / prefill / 上下文。GPU、内存、CPU、MTP 一律去【监控】页看，
+      <!-- 顶栏只留：引擎类型 / decode / prefill / 上下文。GPU、内存、CPU、MTP 一律去【监控】页看，
            这里塞五个芯片会把主机名和 Tab 名挤成一团（2026-11-09 用户明确要求精简） -->
+      <!-- 引擎类型放最左：一台主机一个端口一个引擎，先说明"这里跑的是什么"，再谈速度 -->
+      <span class="stat eng" :class="{ unknown: engineUnknown }" :title="engineTip">
+        <span class="v">{{ engineLabel }}</span>
+      </span>
       <span class="stat" :class="speedLevel" :title="decodeTip">
         <span class="k">decode</span><span class="v mono">{{ decodeText }}</span>
       </span>
@@ -203,6 +207,19 @@ const num = (v) => (v === null || v === undefined || Number.isNaN(v) ? null : v)
 // 顶栏只报两个速度：decode（生成）与 prefill（预填充）。旧「速度」芯片会在
 // prompt>0 时偷偷显示 prefill 的值，同一位置两种含义，读数没法比对。
 const speedText = (v) => (v === null || v <= 0 ? '—' : `${v.toFixed(1)} t/s`)
+// 引擎类型徽章：值来自后端 engine.display。engine_type=auto 时它是端口探测出来的结论，
+// 认不出时后端给的是「未识别」——我们不替它圆场。
+const engineLabel = computed(() => st.value.display || '—')
+const engineUnknown = computed(() => !!st.value.typeAuto && !st.value.detectedType)
+const engineTip = computed(() => {
+  if (st.value.typeAuto) {
+    return st.value.detectedType
+      ? `自动识别（按端口 ${st.value.detectEvidence || ''}）`
+      : `自动识别：${st.value.detectEvidence || '尚未探测到引擎自证'}`
+  }
+  return `主机表单里手动指定的引擎类型（未开启自动检测）`
+})
+
 const decodeText = computed(() => speedText(num(st.value.gen)))
 const prefillText = computed(() => speedText(num(st.value.prompt)))
 const speedSourceTip = computed(() => {
@@ -401,6 +418,9 @@ watch(() => props.hostId, loadPwr)
   background: rgba(16, 24, 40, 0.55);
   white-space: nowrap;
 }
+.stat.eng { align-items: center; }
+.stat.eng .v { font-size: 12px; font-weight: 600; letter-spacing: .3px; color: var(--cyan); }
+.stat.eng.unknown .v { color: var(--text-faint); font-weight: 400; }
 .stat .k { font-size: 10px; color: var(--text-faint); }
 .stat .v { font-size: 12px; color: var(--text); }
 .stat.warn .v { color: var(--amber); }

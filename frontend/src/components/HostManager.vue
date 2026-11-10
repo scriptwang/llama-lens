@@ -65,24 +65,36 @@
         <el-form-item label="别名">
           <el-input v-model="editForm.alias" placeholder="可选" />
         </el-form-item>
-        <el-form-item label="文件浏览快捷目录（逗号分隔）">
-          <el-input v-model="editForm.browse_paths" placeholder="如 /share,/models；填 / 可浏览全部目录（所有文件选择器都从这里取快捷目录）" />
-        </el-form-item>
-        <el-divider content-position="left">推理引擎</el-divider>
+        <el-divider content-position="left">推理引擎（以端口为维度）</el-divider>
+        <div class="hint">
+          一个端口只会跑一个引擎：8080 跑 ninfer、8081 跑 Strata 就登记两条主机。
+          引擎类型由该端口探测得出，不用也不该手选（手选会在换引擎后变成假数据）。
+        </div>
         <div class="form-grid">
-          <el-form-item label="引擎类型">
-            <el-select v-model="editForm.engine_type" style="width: 100%" placeholder="请选择引擎">
-              <el-option v-for="e in engineOptions" :key="e.type"
-                         :label="e.display" :value="e.type" />
-            </el-select>
+          <el-form-item label="引擎地址（留空 = 跟随主机地址）">
+            <el-input v-model="editForm.engine_host" placeholder="如 192.168.1.10，留空则与主机相同" />
           </el-form-item>
-          <el-form-item label="引擎端口（0 = 用该引擎默认端口）">
+          <el-form-item label="引擎端口（0 = 默认端口）">
             <el-input-number v-model="editForm.engine_port" :min="0" :max="65535" style="width: 100%" />
           </el-form-item>
         </div>
-        <el-form-item label="引擎地址（留空 = 跟随主机地址）">
-          <el-input v-model="editForm.engine_host" placeholder="如 192.168.1.10，留空则与主机相同" />
-        </el-form-item>
+        <div class="form-grid">
+          <el-form-item label="引擎类型（默认自动识别）">
+            <div class="etype-row">
+              <el-select v-model="editForm.engine_type" style="flex: 1" placeholder="自动检测">
+                <el-option v-for="e in engineOptions" :key="e.type"
+                           :label="e.display" :value="e.type" />
+              </el-select>
+              <el-button size="small" :loading="detecting" @click="probeEngine">检测</el-button>
+            </div>
+          </el-form-item>
+          <el-form-item label="API Key（部分引擎需要，留空 = 不修改；加密存储不回传）">
+            <el-input v-model="editForm.engine_api_key" type="password" show-password placeholder="留空保持原 Key" />
+          </el-form-item>
+        </div>
+        <div v-if="detectText" class="detect-result">
+          该端口识别为 <b>{{ detectText }}</b><span v-if="detectEvidence"> · {{ detectEvidence }}</span>
+        </div>
         <div class="form-grid">
           <el-form-item label="快采样间隔（秒）">
             <el-input-number v-model="editForm.engine_interval" :min="0.2" :step="0.5" style="width: 100%" />
@@ -91,12 +103,6 @@
             <el-input-number v-model="editForm.engine_slow_interval" :min="1" :step="5" style="width: 100%" />
           </el-form-item>
         </div>
-        <el-form-item label="进程匹配串（SSH 找进程用，留空按类型默认）">
-          <el-input v-model="editForm.process_cmdline" placeholder="按 cmdline 固定串匹配进程；仅允许字母数字及 . _ : / + - 空格" />
-        </el-form-item>
-        <el-form-item label="API Key（部分引擎需要，留空 = 不修改；加密存储不回传）">
-          <el-input v-model="editForm.engine_api_key" type="password" show-password placeholder="留空保持原 Key" />
-        </el-form-item>
         <el-divider content-position="left">告警推送</el-divider>
         <el-form-item label="启用告警推送（webhook）">
           <el-switch v-model="editForm.notify_enabled" />
@@ -236,6 +242,39 @@ async function testConnectivity(row) {
   }
 }
 
+// 引擎类型探测：判据与运行时 engine_type=auto 完全同源（backend/engine/detect.py），
+// 所以这里显示的就是面板实际会采用的结论。
+const detecting = ref(false)
+const detectText = ref('')
+const detectEvidence = ref('')
+async function probeEngine() {
+  const host = (editForm.engine_host || editForm.host || '').trim()
+  const port = Number(editForm.engine_port) || 0
+  if (!host) { ElMessage.warning('先填引擎地址或主机地址'); return }
+  detecting.value = true
+  try {
+    const body = {
+      engine_host: host,
+      // 0 = 用默认端口（后端按引擎规格展开），不是"没填"
+      engine_port: port,
+      engine_type: editForm.engine_type || 'auto',
+      host_id: editForm.id || null,
+    }
+    if (editForm.engine_api_key) body.engine_api_key = editForm.engine_api_key
+    const r = await http.post('/hosts/detect', body)
+    detectText.value = r.display || '未识别'
+    detectEvidence.value = `${r.evidence}（${r.latency_ms}ms）`
+    if (r.detected) {
+      editForm.engine_type = r.detected
+      ElMessage.success(`该端口是 ${r.display}，已按探测结果填好`)
+    } else {
+      ElMessage.warning('该端口认不出引擎类型：保持自动检测，面板会显示「未识别」并持续重探')
+    }
+  } finally {
+    detecting.value = false
+  }
+}
+
 function openEdit(row) {
   editForm.id = row.db_id
   editForm.host = row.host || ''
@@ -251,7 +290,9 @@ function openEdit(row) {
   editForm.notify_type = row.notify_type || 'wecom'
   editForm.notify_url = row.notify_url || ''
   loadEngines()
-  editForm.engine_type = row.engine_type || ''
+  editForm.engine_type = row.engine_type || 'auto'
+  detectText.value = ''
+  detectEvidence.value = ''
   editForm.engine_host = row.engine_host || ''
   editForm.engine_port = row.engine_port || 0
   editForm.engine_interval = row.engine_interval || 1.0
@@ -362,6 +403,21 @@ async function submitCreate() {
 .tip { margin-top: 12px; font-size: 12px; color: var(--lc-text-muted); }
 .toolbar { margin-bottom: 12px; display: flex; justify-content: flex-end; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.hint {
+  color: var(--lc-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  margin: -6px 0 10px;
+}
+.etype-row { display: flex; gap: 8px; width: 100%; align-items: center; }
+.detect-result {
+  font-size: 12px;
+  color: var(--lc-text);
+  background: var(--lc-surface);
+  border-left: 3px solid var(--lc-primary);
+  padding: 6px 10px;
+  margin-bottom: 12px;
+}
 .bp { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: var(--lc-text-secondary); word-break: break-all; }
 .bp-empty { font-size: 12px; color: var(--lc-text-muted); }
 </style>

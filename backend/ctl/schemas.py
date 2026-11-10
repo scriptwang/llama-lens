@@ -2,7 +2,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel
 
-from ..engine.spec import DEFAULT_ENGINE_TYPE
+from ..engine.spec import AUTO_TYPE, DEFAULT_ENGINE_TYPE
 
 
 class LoginReq(BaseModel):
@@ -43,8 +43,9 @@ class HostConnectReq(BaseModel):
     log_catchup_sec: int = 30
     disk_mounts: Optional[list] = None
     thresholds: Optional[dict] = None
-    # 推理引擎配置（默认类型见 engine/spec.py DEFAULT_ENGINE_TYPE）
-    engine_type: str = DEFAULT_ENGINE_TYPE
+    # 推理引擎配置：新主机默认 auto（按端口探测，见 engine/detect.py）。
+    # 具体类型只在「探测认不出来、要人工覆盖」时才填。
+    engine_type: str = AUTO_TYPE
     engine_host: Optional[str] = None
     engine_port: Optional[int] = None
     engine_interval: float = 1.0
@@ -102,6 +103,16 @@ class HostUpdateReq(BaseModel):
     notify_url: Optional[str] = None
     disk_mounts: Optional[list] = None
     thresholds: Optional[dict] = None
+
+
+class DetectReq(BaseModel):
+    """主机表单【检测】：按 (地址, 端口) 探测推理引擎类型（见 engine/detect.py）。
+    api_key 不传 = 沿用该主机已保存的 key（只读，不回显）。"""
+    engine_host: str = ""
+    engine_port: int = 0          # 0 = 用该引擎默认端口（与表单/采集器同一语义）
+    engine_type: str = AUTO_TYPE  # 只为解析默认端口；探测结论不受它影响
+    engine_api_key: Optional[str] = None
+    host_id: Optional[int] = None
 
 
 class ParseReq(BaseModel):

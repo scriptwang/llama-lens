@@ -16,6 +16,9 @@ from .config import AppConfig, GlobalConfig, HostConfig
 from .events import EventDetector
 from .diff import DiffEngine
 from .engine import create_engine
+from .engine.detect import Detection, detect_engine
+from .engine.httpbase import EngineHttp
+from .engine.spec import DEFAULT_ENGINE_TYPE, is_auto
 from .store import RingBuffer, downsample
 from .pollers.ssh_conn import SshConnection
 from .pollers.ssh_host import SshPoller
@@ -54,6 +57,16 @@ class HostMonitor:
         self.ring_engine = RingBuffer(global_cfg.engine_points, sink=self._engine_sink)
         self.ring_host = RingBuffer(global_cfg.host_points, sink=self._host_sink)
         self.ssh = SshConnection(cfg.ssh, self.events, cfg.id)
+        # engine_type=auto：构造适配器时还没有探测结果，先挂默认规格的占位适配器
+        # （只决定探活路径与展示名），start() 里探测到真类型后由 _swap_engine 换掉。
+        self._auto = is_auto(cfg.engine.type)
+        self.detect: Optional[Detection] = None
+        self._last_detect = 0.0
+        # 未识别事件只在状态跳变时发一次，否则每 60s 重探就会往事件表里灌水
+        self._unidentified_emitted = False
+        if self._auto:
+            log.info("[%s] engine_type=auto：按端口 %d 探测推理引擎", self.cfg.id, cfg.engine.port)
+            cfg.engine.type = DEFAULT_ENGINE_TYPE
         self.engine = create_engine(cfg, self.events, self.ssh, self.ring_engine)
         self.ssh_poller = SshPoller(cfg, self.ssh, self.diff, self.ring_host, self.events)
         self._tasks: List[asyncio.Task] = []
@@ -96,11 +109,16 @@ class HostMonitor:
     # ------------------------------------------------------------------
     async def start(self) -> None:
         log.info("[%s] HostMonitor 启动", self.cfg.id)
+        if self._auto:
+            # auto：先按端口探测再干活（判定维度是 地址+端口，不是人填的类型）
+            await self._resolve_engine()
         self._tasks = [
             asyncio.create_task(self.engine.start()),
             asyncio.create_task(self.ssh_poller.start()),
             asyncio.create_task(self._tick_loop()),
         ]
+        if self._auto:
+            self._tasks.append(asyncio.create_task(self._auto_recheck_loop()))
 
     async def stop(self) -> None:
         self._stopped = True
@@ -114,6 +132,80 @@ class HostMonitor:
         await self.ssh.close()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
+
+    # ------------------------------------------------------------------
+    # 引擎类型自动识别（engine_type=auto）
+    # 一个端口只可能跑一个引擎；类型由 (地址, 端口) 探测得出，不由人在表单里选。
+    # ------------------------------------------------------------------
+    def _detect_http(self) -> EngineHttp:
+        ecfg = self.cfg.engine
+        host = (ecfg.host or "").strip() or self.cfg.ssh.host
+        return EngineHttp(host, int(ecfg.port or 0), timeout=ecfg.timeout, api_key=ecfg.api_key)
+
+    async def _resolve_engine(self) -> Optional[Detection]:
+        """探测端口上的引擎；认不出来就保持占位适配器并持续重试。"""
+        ecfg = self.cfg.engine
+        det = None
+        http = self._detect_http()
+        self._last_detect = time.time()
+        try:
+            det = await detect_engine(http)
+        except Exception:
+            log.exception("[%s] 引擎探测异常", self.cfg.id)
+        finally:
+            await http.close()
+
+        if det is None:
+            self.detect = None
+            if not self._unidentified_emitted:
+                self._unidentified_emitted = True
+                log.warning("[%s] %s:%d 认不出推理引擎（占位按 %s 探活，将持续重试）",
+                            self.cfg.id, self.cfg.ssh.host, ecfg.port, DEFAULT_ENGINE_TYPE)
+                self.events.emit(time.time(), "warn", "engine_unidentified",
+                                 "端口 %d 无引擎自证，暂按 %s 探活；可在主机表单里手动指定类型"
+                                 % (ecfg.port, DEFAULT_ENGINE_TYPE))
+            return None
+
+        self.detect = det
+        self._unidentified_emitted = False
+        log.info("[%s] 端口 %d 识别为 %s：%s", self.cfg.id, ecfg.port, det.type, det.evidence)
+        if det.type != self.engine_type():
+            await self._swap_engine(det)
+        return det
+
+    def engine_type(self) -> str:
+        """当前适配器实际使用的引擎类型。"""
+        return getattr(self.engine.spec, "type", "") if self.engine is not None else ""
+
+    async def _swap_engine(self, det: Detection) -> None:
+        """探测结论与当前适配器不一致 → 换适配器（端口上换了引擎时的自愈路径）。"""
+        old = self.engine
+        self.cfg.engine.type = det.type
+        new = create_engine(self.cfg, self.events, self.ssh, self.ring_engine)
+        self.engine = new
+        if old is not None:
+            try:
+                await old.stop()
+            except Exception:
+                log.exception("[%s] 旧引擎适配器停止失败", self.cfg.id)
+        asyncio.create_task(new.start())
+        self.events.emit(time.time(), "info", "engine_detected",
+                         "端口 %d 识别为 %s（%s）" % (self.cfg.engine.port, det.type, det.evidence))
+
+    async def _auto_recheck_loop(self) -> None:
+        """未识别或引擎离线时定期重探：换引擎、重启引擎都不该需要人来改表单。"""
+        while not self._stopped:
+            await asyncio.sleep(30)
+            if self._stopped:
+                return
+            try:
+                if self.detect is not None and self.engine.online:
+                    continue          # 已识别且在线，不重复探测
+                if time.time() - self._last_detect < 60:
+                    continue
+                await self._resolve_engine()
+            except Exception:
+                log.exception("[%s] 引擎重探失败", self.cfg.id)
 
     # ------------------------------------------------------------------
     async def _tick_loop(self) -> None:
@@ -149,6 +241,16 @@ class HostMonitor:
         now = time.time()
         hm = self.ssh_poller.metrics
         block = self.engine.snapshot_block(hm, gen, prompt, source)
+        if self._auto:
+            # auto 主机把「怎么认出来的」带出去：顶栏类型徽章、主机表单的【检测】都读这几个键
+            block = dict(block)
+            block["type_auto"] = True
+            block["detected_type"] = self.detect.type if self.detect else None
+            block["detect_evidence"] = (self.detect.evidence if self.detect
+                                        else "端口无引擎自证（未识别，每 60s 重探）")
+            if self.detect is None:
+                # 认不出就不装懂：占位适配器是 llama.cpp，但界面不该因此声称它是 llama.cpp
+                block["display"] = "未识别"
 
         # all_services 仅供 /api/services/state 复用（不进快照，避免 WS 每秒多推全量服务状态）
         host_metrics = {k: v for k, v in hm.items() if k not in ("_model_sizes", "all_services")}

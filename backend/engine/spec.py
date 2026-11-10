@@ -203,16 +203,33 @@ SPECS: Dict[str, EngineSpec] = {
 # 未显式配置引擎时的默认类型（DB 列默认值与 Python 侧默认值的单一真相）
 DEFAULT_ENGINE_TYPE = "llama_cpp"
 
+# 「不指定类型，按端口探测」的哨兵值（2026-11-10 用户裁决：一个端口只可能跑一个引擎，
+# 类型不该由人手选，见 engine/detect.py）。它**不是** SPECS 的一条，因此 get_spec 会拒绝它：
+# 所有拿规格的地方必须先由 monitor/接口把 auto 解析成具体类型，别把哨兵往下传。
+AUTO_TYPE = "auto"
+
+
+def is_auto(etype: str) -> bool:
+    return (etype or "").strip().lower() == AUTO_TYPE
+
 
 def get_spec(etype: str) -> EngineSpec:
     spec = SPECS.get((etype or "").strip().lower())
     if spec is None:
+        if is_auto(etype):
+            raise ValueError("engine.type=auto 必须先探测成具体类型再取规格（见 engine/detect.py）")
         raise ValueError("未知引擎类型: %s（支持: %s）" % (etype, ", ".join(sorted(SPECS))))
     return spec
 
 
 def known_types() -> Tuple[str, ...]:
+    """可手动指定的具体引擎类型（不含 auto）。"""
     return tuple(sorted(SPECS))
+
+
+def type_choices() -> Tuple[str, ...]:
+    """接口/表单接受的值：具体类型 + auto。"""
+    return (AUTO_TYPE,) + known_types()
 
 
 def default_port(etype: str) -> int:

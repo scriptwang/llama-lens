@@ -14,12 +14,14 @@ from ..errors import ApiError, VALIDATION_FAILED, ok, validate_unit_name
 from ..hostsync import MONITOR_FIELDS, apply_monitor, apply_monitor_async, gen_mid
 from .auth import get_current_user
 from ...notify import CHANNELS as NOTIFY_CHANNELS
-from ..schemas import HostConnectReq, HostUpdateReq
+from ..schemas import DetectReq, HostConnectReq, HostUpdateReq
 from ..security import decrypt_secret, encrypt_secret
 from ..ssh_pool import pool, run, exec_cmd
 from ..core.systemctl import cmd_prefix
 from ...engine.httpbase import base_url as _base_url
-from ...engine.spec import DEFAULT_ENGINE_TYPE, SPECS, Probe, get_spec, known_types
+from ...engine.detect import detect_endpoint, display_of
+from ...engine.spec import (AUTO_TYPE, DEFAULT_ENGINE_TYPE, SPECS, Probe, get_spec,
+                            is_auto, type_choices)
 
 router = APIRouter(prefix="/api/hosts", tags=["hosts"])
 
@@ -38,8 +40,8 @@ SAFE_CMDLINE_RE = re.compile(r"^[\w .:/+-]*$")   # 进程匹配串
 def validate_engine_fields(engine_type, process_cmdline) -> None:
     """校验引擎字段。process_cmdline 会拼进远端 shell 命令，必须白名单限制。
     引擎白名单单一真相：backend/engine/spec.py 的 SPECS。"""
-    if engine_type not in SPECS:
-        raise ApiError(VALIDATION_FAILED, "engine_type 必须是 %s 之一" % "/".join(known_types()))
+    if engine_type not in SPECS and not is_auto(engine_type):
+        raise ApiError(VALIDATION_FAILED, "engine_type 必须是 %s 之一" % "/".join(type_choices()))
     cmd = (process_cmdline or "").strip()
     if len(cmd) > 128 or not SAFE_CMDLINE_RE.match(cmd):
         raise ApiError(VALIDATION_FAILED, "进程匹配串仅允许字母数字及 . _ : / + - 空格，长度 ≤ 128")
@@ -91,6 +93,19 @@ def spec_monitor_defaults(engine_type: str) -> tuple:
     # llama_cpp 的规格默认值本来就是 "llama-server" / "llama-server.service"，行为不变。
     log_unit = systemd_unit[:-len(".service")] if systemd_unit.endswith(".service") else systemd_unit
     return process_name, systemd_unit, log_unit
+
+
+def resolve_engine_port(engine_type: str, engine_port: int,
+                        llama_port: int = 0, explicit_host: str = "") -> int:
+    """把「端口 0」解析成采集器实际会用的那个端口。
+
+    表单里 0 = 用该引擎的默认端口，这是合法输入（tvai/2080ai 存的就是 0）。
+    【检测】按钮必须按同一规则解析，否则会出现「面板说在线、检测说端口非法」。
+    规则与 hostsync / config.engine_http_base 一致：显式端口 > (llama_cpp 用 llama_port) > 规格默认端口。
+    """
+    espec = get_spec(DEFAULT_ENGINE_TYPE) if is_auto(engine_type) else get_spec(engine_type)
+    return int(engine_port or 0) or (int(llama_port or 0) if espec.use_llama_port else 0) \
+        or espec.default_port
 
 
 def _public(row) -> dict:
@@ -281,7 +296,14 @@ def list_hosts(request: Request, user: str = Depends(get_current_user)):
 def list_engine_types(request: Request, user: str = Depends(get_current_user)):
     """引擎类型下拉选项：单一真相 = backend/engine/spec.py。
     新增引擎只需在规格表登记 + 写适配器，前端下拉自动出现，无需改前端。"""
-    return ok({"engines": [
+    auto_opt = {   # 默认选项：类型由端口探测得出，不让人在表单里猜（2026-11-10 用户裁决）
+        "type": AUTO_TYPE,
+        "display": "自动检测（按端口识别）",
+        "default_port": 0,
+        "capabilities": [],
+        "model_switchable": False,
+    }
+    return ok({"engines": [auto_opt] + [
         {
             "type": s.type,
             "display": s.display,
@@ -291,6 +313,41 @@ def list_engine_types(request: Request, user: str = Depends(get_current_user)):
         }
         for s in SPECS.values()
     ]})
+
+
+@router.post("/detect")
+async def detect_engine_route(req: DetectReq, request: Request,
+                              user: str = Depends(get_current_user)):
+    """按端口探测推理引擎（主机表单的【检测】按钮）。
+
+    判据与运行时 engine_type=auto 完全同源（engine/detect.py），所以这里的结果
+    就是面板实际会采用的结论，不是另一套猜测。api_key 留空时沿用该主机已保存的 key。
+    """
+    host = (req.engine_host or "").strip()
+    if not host:
+        raise ApiError(VALIDATION_FAILED, "请先填写引擎地址")
+    etype = (req.engine_type or AUTO_TYPE).strip().lower()
+    if etype not in SPECS and not is_auto(etype):
+        raise ApiError(VALIDATION_FAILED, "engine_type 必须是 %s 之一" % "/".join(type_choices()))
+    row = get_host_row(int(req.host_id)) if req.host_id else None
+    # 0 不是"没填"，是"用默认端口"：按采集器同一规则展开（llama_cpp 走 llama_port，其余走规格默认）
+    port = resolve_engine_port(etype, int(req.engine_port or 0),
+                               int(row["llama_port"] or 0) if row else 0)
+    if not 1 <= port <= 65535:
+        raise ApiError(VALIDATION_FAILED, "请先填写合法的引擎端口")
+    key = req.engine_api_key
+    if key is None and row is not None:
+        key = decrypt_secret(row["engine_api_key_enc"]) if row["engine_api_key_enc"] else None
+    t0 = time.time()
+    det = await detect_endpoint(host, port, api_key=key, timeout=5.0)
+    return ok({
+        "port": port,                       # 实际探测的端口（0 已按规则展开）
+        "detected": det.type if det else None,
+        "display": display_of(det.type) if det else "未识别",
+        "evidence": det.evidence if det else "该端口没有可辨认的引擎自证（未识别）",
+        "trace": list(det.trace) if det else [],
+        "latency_ms": int((time.time() - t0) * 1000),
+    })
 
 
 @router.get("/{host_id}/fs")
@@ -445,12 +502,12 @@ def connectivity_test(host_id: int, request: Request, user: str = Depends(get_cu
         ssh["detail"] = type(e).__name__
 
     etype = row["engine_type"] or DEFAULT_ENGINE_TYPE
-    espec = get_spec(etype)
+    # auto：表单没告诉我们是哪种引擎，探活只能按默认规格试；真实类型由 HostMonitor 探测，
+    # 结果在快照 engine.detected_type / detect_evidence 里（表单【检测】按钮走 /api/hosts/detect）。
+    espec = get_spec(DEFAULT_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
     info: Probe = espec.info or espec.probe
     ehost = row["engine_host"] or row["llama_host"] or row["host"]
-    eport = (int(row["engine_port"] or 0)
-               or (int(row["llama_port"] or 0) if espec.use_llama_port else 0)
-               or espec.default_port)
+    eport = resolve_engine_port(etype, int(row["engine_port"] or 0), int(row["llama_port"] or 0))
     ekey = decrypt_secret(row["engine_api_key_enc"]) if row["engine_api_key_enc"] else None
     eng = {"ok": False}
     t0 = time.time()

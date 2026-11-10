@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from ..config import (EngineCfg, HostConfig, LlamaCfg, LogCfg, SshCfg,
                       merge_thresholds)
-from ..engine.spec import DEFAULT_ENGINE_TYPE, get_spec
+from ..engine.spec import DEFAULT_ENGINE_TYPE, get_spec, is_auto
 from . import database as db
 from .security import decrypt_secret, encrypt_secret
 
@@ -100,7 +100,9 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
     eslow = float(row["engine_slow_interval"]) if "engine_slow_interval" in row.keys() else 30.0
     etimeo = float(row["engine_timeout"]) if "engine_timeout" in row.keys() else 3.0
     ekey = decrypt_secret(row["engine_api_key_enc"]) if (row["engine_api_key_enc"] if "engine_api_key_enc" in row.keys() else None) else None
-    espec = get_spec(etype)
+    # auto 不是 SPECS 里的一条规格，而是「去这个端口上探测」的指令（engine/detect.py）。
+    # 端口/进程名/日志单元这些兜底值先按默认规格给，真类型由 HostMonitor 在运行时解析。
+    espec = get_spec(DEFAULT_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
     engine = EngineCfg(
         type=etype,
         host=ehost,

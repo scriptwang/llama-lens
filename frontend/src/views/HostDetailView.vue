@@ -631,6 +631,10 @@ const topStats = computed(() => {
     prompt: en.prompt_speed_tps,
     speedSource: en.speed_source || '',
     display: en.display || '',
+    // 引擎类型徽章（decode 左边）：auto 主机带探测证据，手动指定的没有这几个键
+    typeAuto: !!en.type_auto,
+    detectedType: en.detected_type === undefined ? null : en.detected_type,
+    detectEvidence: en.detect_evidence || '',
     caps: en.capabilities || [],
     specKind: (en.speculative || {}).kind || '',
     mtp: mtpAcc === null || mtpAcc === undefined ? null : mtpAcc * 100,
