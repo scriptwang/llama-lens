@@ -13,7 +13,7 @@ def _row(**kw):
         "id": 4, "mid": "ai", "host": "ai.lan", "port": 22,
         "username": "root", "auth_type": "password",
         "encrypted_pwd": "enc", "key_passphrase_enc": None,
-        "llama_host": "ai.lan", "llama_port": 8080,
+        # 地址只有 engine_*：engine_host 空 = 引擎就在 host 那台机器上
         "engine_type": "sglang", "engine_host": "", "engine_port": 30000,
         "engine_api_key_enc": None,
     }

@@ -11,14 +11,16 @@ from typing import Any, Dict, List, Optional
 
 from ..config import (EngineCfg, HostConfig, LlamaCfg, LogCfg, SshCfg,
                       merge_thresholds)
-from ..engine.spec import DEFAULT_ENGINE_TYPE, get_spec, is_auto
+from ..engine.spec import DEFAULT_ENGINE_TYPE, default_port
 from . import database as db
 from .security import decrypt_secret, encrypt_secret
 
 log = logging.getLogger("llmlens.hostsync")
 
 MONITOR_FIELDS = (
-    "monitor_enabled", "llama_host", "llama_port", "llama_interval",
+    # 地址不在这里：主机地址就是 hosts.host，引擎地址是 engine_host/engine_port。
+    # llama_ 前缀只剩采集节奏（llama.cpp HTTP 轮询器自己一路节奏）。
+    "monitor_enabled", "llama_interval",
     "llama_slow_interval", "llama_timeout", "ssh_interval", "ssh_keepalive",
     "ssh_timeout", "key_path", "process_name", "systemd_unit", "log_source",
     "log_unit", "log_path", "log_follow", "log_catchup_sec", "disk_mounts",
@@ -71,8 +73,6 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         timeout=float(row["ssh_timeout"]),
     )
     llama = LlamaCfg(
-        host=row["llama_host"] or row["host"],
-        port=int(row["llama_port"]),
         interval=float(row["llama_interval"]),
         slow_interval=float(row["llama_slow_interval"]),
         timeout=float(row["llama_timeout"]),
@@ -94,19 +94,19 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         host_t = {}
     etype = (row["engine_type"] or DEFAULT_ENGINE_TYPE) \
         if "engine_type" in row.keys() else DEFAULT_ENGINE_TYPE
-    ehost = (row["engine_host"] or row["llama_host"] or row["host"]) if "engine_host" in row.keys() else ""
+    ehost = (row["engine_host"] or row["host"]) if "engine_host" in row.keys() else row["host"]
     eport = int(row["engine_port"]) if "engine_port" in row.keys() else 0
     eint = float(row["engine_interval"]) if "engine_interval" in row.keys() else 1.0
     eslow = float(row["engine_slow_interval"]) if "engine_slow_interval" in row.keys() else 30.0
     etimeo = float(row["engine_timeout"]) if "engine_timeout" in row.keys() else 3.0
     ekey = decrypt_secret(row["engine_api_key_enc"]) if (row["engine_api_key_enc"] if "engine_api_key_enc" in row.keys() else None) else None
     # auto 不是 SPECS 里的一条规格，而是「去这个端口上探测」的指令（engine/detect.py）。
-    # 端口/进程名/日志单元这些兜底值先按默认规格给，真类型由 HostMonitor 在运行时解析。
-    espec = get_spec(DEFAULT_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
+    # 端口兜底走 spec.default_port：采集器、【检测】按钮、网关拼 URL 共用这一条规则，
+    # 两边各写一遍就会出现「面板说在线、网关打过去 502」。
     engine = EngineCfg(
         type=etype,
         host=ehost,
-        port=eport or espec.default_port,
+        port=default_port(etype, eport),
         interval=eint,
         slow_interval=eslow,
         timeout=etimeo,
@@ -161,18 +161,18 @@ def import_from_yaml_if_empty(app_cfg) -> int:
         eng_key_enc = encrypt_secret(h.engine.api_key) if h.engine.api_key else None
         cur = db.execute(
             """INSERT INTO hosts (mid, alias, host, port, username, encrypted_pwd,
-               auth_type, key_path, monitor_enabled, llama_host, llama_port,
+               auth_type, key_path, monitor_enabled,
                llama_interval, llama_slow_interval, llama_timeout,
                ssh_interval, ssh_keepalive, ssh_timeout,
                process_name, systemd_unit, log_source, log_unit, log_path,
                log_follow, log_catchup_sec, disk_mounts, thresholds,
                engine_type, engine_host, engine_port, engine_interval,
                engine_slow_interval, engine_timeout, engine_api_key_enc, process_cmdline)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 h.id, h.name, h.ssh.host, h.ssh.port, h.ssh.user, enc,
                 "password" if h.ssh.password else "key", h.ssh.key_path, 1,
-                h.llama.host, h.llama.port, h.llama.interval, h.llama.slow_interval,
+                h.llama.interval, h.llama.slow_interval,
                 h.llama.timeout, h.ssh.interval, h.ssh.keepalive, h.ssh.timeout,
                 h.process_name, h.systemd_unit or "", h.log.source, h.log.unit, h.log.path,
                 1 if h.log.follow else 0, h.log.catchup_sec,

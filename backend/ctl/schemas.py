@@ -23,8 +23,8 @@ class HostConnectReq(BaseModel):
     # 监控配置（可选，缺省用默认值）
     mid: Optional[str] = None
     monitor_enabled: bool = True
-    llama_host: Optional[str] = None
-    llama_port: int = 8080
+    # 没有 llama_host / llama_port：主机地址就是 host，引擎地址是 engine_host/engine_port，
+    # 一个地址一个端口。llama_ 前缀只剩采集节奏（llama.cpp 的 HTTP 轮询器自己一路节奏）。
     llama_interval: float = 1.0
     llama_slow_interval: float = 30.0
     llama_timeout: float = 3.0
@@ -32,7 +32,7 @@ class HostConnectReq(BaseModel):
     ssh_keepalive: int = 15
     ssh_timeout: float = 15.0
     key_path: Optional[str] = None
-    # 这三个留空时按 engine/spec.py 的规格兜底（见 routers/hosts.py:spec_monitor_defaults）。
+    # 这三个留空 = 按引擎端口反查进程与 systemd 单元（见 routers/hosts.py:spec_monitor_defaults）。
     # 写死 llama-server 字面量会让非 llama.cpp 主机的日志/进程单元指向错误的服务。
     process_name: Optional[str] = None
     systemd_unit: Optional[str] = None
@@ -72,8 +72,6 @@ class HostUpdateReq(BaseModel):
     key_passphrase: Optional[str] = None
     # 监控配置（None = 不修改）
     monitor_enabled: Optional[bool] = None
-    llama_host: Optional[str] = None
-    llama_port: Optional[int] = None
     llama_interval: Optional[float] = None
     llama_slow_interval: Optional[float] = None
     llama_timeout: Optional[float] = None

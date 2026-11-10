@@ -10,8 +10,13 @@ from backend.main import create_app
 
 
 class FakeLlamaCfg:
+    """LlamaCfg 替身：只有采集节奏，地址归 engine/ssh。"""
+    interval = 2.0
+    slow_interval = 30.0
+
+
+class FakeSshCfg:
     host = "127.0.0.1"
-    port = 9999
 
 
 class FakeEngineCfg:
@@ -24,6 +29,7 @@ class FakeEngineCfg:
 
 class FakeCfg:
     llama = FakeLlamaCfg()
+    ssh = FakeSshCfg()
     engine = FakeEngineCfg()
 
 
@@ -167,7 +173,7 @@ def test_playground_info(monkeypatch):
 
 
 def test_playground_endpoint_follows_engine_port(monkeypatch):
-    """Chat 地址跟采集器同源：sglang 主机 engine_port=30000，测试 Tab 不能打 llama_port=8080。"""
+    """Chat 地址跟采集器同源：sglang 主机 engine_port=30000，测试 Tab 不能打规格默认端口。"""
     class EngineCfg:
         type, host, port = "sglang", "", 30000
 

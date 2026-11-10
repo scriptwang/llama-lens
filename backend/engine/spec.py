@@ -63,7 +63,6 @@ class EngineSpec:
     metrics_source: str                 # SRC_* 之一
     capabilities: FrozenSet[str]
     info: Optional[Probe] = None          # 连通性测试/版本探测（可与在线判据不同）
-    use_llama_port: bool = False          # 端口缺省是否回退到 llama.port（仅 llama_cpp 历史行为）
     ctx_kind: str = CTX_KIND_CTX          # 上下文语义：ctx 占用 / kv 池占用（前端标题与告警口径）
     model_globs: Tuple[str, ...] = ()   # 模型清单扫描 glob（空=不支持文件扫描）
     model_switchable: bool = False      # 清单是否支持一键切换（改启动参数）
@@ -90,7 +89,6 @@ SPECS: Dict[str, EngineSpec] = {
             CAP_SPECULATIVE, CAP_TASK_LOG, CAP_MODEL_INVENTORY, CAP_CHAT_PROXY,
         }),
         info=Probe(path="/health"),
-        use_llama_port=True,
         model_globs=(".gguf",),
         model_switchable=True,
         model_arg_flags=("-m", "--mmproj"),
@@ -232,8 +230,23 @@ def type_choices() -> Tuple[str, ...]:
     return (AUTO_TYPE,) + known_types()
 
 
-def default_port(etype: str) -> int:
-    return get_spec(etype).default_port
+def default_port(etype: str, engine_port: int = 0) -> int:
+    """该主机实际该用的引擎端口：显式端口优先，0 = 用规格默认端口。
+
+    auto 也回答得了：探测还没跑，只能按占位规格（默认引擎）给一个端口，
+    这也是采集器、【检测】按钮、网关拼 URL 时必须共用的同一规则——两边算法不一致
+    就会出现「面板说在线、网关打过去 502」。
+    """
+    return int(engine_port or 0) or placeholder_spec_for(etype).default_port
+
+
+def placeholder_spec_for(etype: str) -> EngineSpec:
+    """把 auto 解析成"探测之前该用哪条规格"，其余类型原样取规格。
+
+    auto 不是 SPECS 的一条，get_spec('auto') 会抛错（有意如此）：任何要拿端口/单位
+    兜底值的地方都得先过这里，别把哨兵往下传。
+    """
+    return get_spec(DEFAULT_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
 
 
 def capabilities_of(etype: str) -> FrozenSet[str]:

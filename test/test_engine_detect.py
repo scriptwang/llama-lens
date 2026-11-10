@@ -234,7 +234,8 @@ def test_port_zero_means_engine_default_not_invalid_input():
     assert resolve_engine_port("auto", 0) == 8080            # auto 兜 llama_cpp 规格（8080）
     assert resolve_engine_port("sglang", 0) == 30000
     assert resolve_engine_port("vllm", 0) == 8000
-    assert resolve_engine_port("llama_cpp", 0, llama_port=18080) == 18080   # llama 走历史 llama_port
+    assert resolve_engine_port("llama_cpp", 0) == 8080       # 规格默认：不再有第二个端口可覆盖
+    assert resolve_engine_port("llama_cpp", 18080) == 18080  # 显式端口优先
     assert resolve_engine_port("strata", 8081) == 8081       # 显式端口优先
 
     from backend.ctl.routers.hosts import detect_engine_route

@@ -3,13 +3,19 @@ from backend.gateway.routing import route, upstream_url
 
 
 class _Llama:
-    def __init__(self, host="127.0.0.1", port=9999):
-        self.host, self.port = host, port
+    """LlamaCfg 替身：只剩采集节奏，地址不在这里（历史字段已删）。"""
+
+
+class _Ssh:
+    def __init__(self, host="127.0.0.1"):
+        self.host = host
 
 
 class _Cfg:
     def __init__(self, id, name):
-        self.id, self.name, self.llama = id, name, _Llama()
+        self.id, self.name = id, name
+        self.llama = _Llama()
+        self.ssh = _Ssh()
 
 
 class _Mon:
@@ -163,7 +169,8 @@ def test_no_available():
 
 
 def test_upstream_url():
-    assert upstream_url(_Mon("ai", "x")) == "http://127.0.0.1:9999"
+    # 没有 engine 段 → ssh.host + 默认引擎规格的端口（llama_cpp 8080）
+    assert upstream_url(_Mon("ai", "x")) == "http://127.0.0.1:8080"
 
 
 def test_excluded_host_skipped_affinity():
@@ -191,19 +198,26 @@ def test_all_excluded_no_available():
 
 
 def test_upstream_url_matches_collector_port():
-    """网关上游必须打在采集器实际轮询的端口：sglang 主机 engine_port=30000、llama_port=8080，
-    拼 llama.port 会让「监控显示在线」的主机被网关 502。"""
+    """网关上游打在采集器实际轮询的端口：sglang 主机 engine_port=30000。
+
+    旧版还有一条「llama_cpp 以 llama.port 为准」的分支——那正是「监控显示在线、网关 502」
+    的来源（两边可以是不同端口）。现在采集器与网关共用 engine_http_base，分支不存在了。
+    """
     class _Engine:
         def __init__(self, etype, host="", port=0):
             self.type, self.host, self.port = etype, host, port
 
     m = _Mon("ai", "qwen3.8")
     m.cfg.engine = _Engine("sglang", "", 30000)
-    assert upstream_url(m) == "http://127.0.0.1:30000"
+    assert upstream_url(m) == "http://127.0.0.1:30000"     # engine.host 空 → 落 ssh.host
 
-    m2 = _Mon("old", "qwen3.8")          # 没有 engine 段（老配置）→ 回落 llama
-    assert upstream_url(m2) == "http://127.0.0.1:9999"
+    m2 = _Mon("old", "qwen3.8")          # 没有 engine 段（老配置）→ ssh.host + 默认引擎端口
+    assert upstream_url(m2) == "http://127.0.0.1:8080"
 
-    m3 = _Mon("lc", "qwen3.8")           # llama_cpp：以 LlamaPoller 读的 llama.port 为准
+    m3 = _Mon("lc", "qwen3.8")           # llama_cpp：engine.port 就是唯一端口，没有第二个可挑
     m3.cfg.engine = _Engine("llama_cpp", "127.0.0.1", 30000)
-    assert upstream_url(m3) == "http://127.0.0.1:9999"
+    assert upstream_url(m3) == "http://127.0.0.1:30000"
+
+    m4 = _Mon("remote", "qwen3.8")       # 引擎不在 SSH 那台机器上：engine.host 说了算
+    m4.cfg.engine = _Engine("ninfer", "tvai.lan", 8080)
+    assert upstream_url(m4) == "http://tvai.lan:8080"

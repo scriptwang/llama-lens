@@ -20,8 +20,8 @@ from ..ssh_pool import pool, run, exec_cmd
 from ..core.systemctl import cmd_prefix
 from ...engine.httpbase import base_url as _base_url
 from ...engine.detect import detect_endpoint, display_of
-from ...engine.spec import (AUTO_TYPE, DEFAULT_ENGINE_TYPE, SPECS, Probe, get_spec,
-                            is_auto, type_choices)
+from ...engine.spec import (AUTO_TYPE, DEFAULT_ENGINE_TYPE, SPECS, Probe, default_port,
+                            get_spec, is_auto, placeholder_spec_for, type_choices)
 
 router = APIRouter(prefix="/api/hosts", tags=["hosts"])
 
@@ -93,17 +93,17 @@ def spec_monitor_defaults(engine_type: str) -> tuple:
     return "", "", ""
 
 
-def resolve_engine_port(engine_type: str, engine_port: int,
-                        llama_port: int = 0, explicit_host: str = "") -> int:
+def resolve_engine_port(engine_type: str, engine_port: int) -> int:
     """把「端口 0」解析成采集器实际会用的那个端口。
 
-    表单里 0 = 用该引擎的默认端口，这是合法输入（tvai/2080ai 存的就是 0）。
+    表单里 0 = 用该引擎的默认端口，这是合法输入（tvai 存的就是 0）。
     【检测】按钮必须按同一规则解析，否则会出现「面板说在线、检测说端口非法」。
-    规则与 hostsync / config.engine_http_base 一致：显式端口 > (llama_cpp 用 llama_port) > 规格默认端口。
+    规则只有一条，且与 hostsync / config.engine_http_base 共用 spec.default_port：
+    显式端口 > 规格默认端口（auto 用占位规格的默认端口）。
+    旧版在这里还夹了一层「llama_cpp 回退 llama_port」，等于同一台机器两个端口维度，
+    2026-11-10 已随 llama_port 列一起删除。
     """
-    espec = get_spec(DEFAULT_ENGINE_TYPE) if is_auto(engine_type) else get_spec(engine_type)
-    return int(engine_port or 0) or (int(llama_port or 0) if espec.use_llama_port else 0) \
-        or espec.default_port
+    return default_port(engine_type, engine_port)
 
 
 def _public(row) -> dict:
@@ -198,8 +198,7 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
     )
     mon_vals = (
         1 if req.monitor_enabled else 0,
-        req.llama_host or req.host, req.llama_port, req.llama_interval,
-        req.llama_slow_interval, req.llama_timeout,
+        req.llama_interval, req.llama_slow_interval, req.llama_timeout,
         req.ssh_interval, req.ssh_keepalive, req.ssh_timeout,
         req.key_path, process_name, unit,
         req.log_source, log_unit, req.log_path,
@@ -216,7 +215,7 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         db.execute(
             """UPDATE hosts SET alias = ?, encrypted_pwd = ?, auth_type = ?, key_passphrase_enc = ?,
                browse_paths = ?, last_connected_at = ?,
-               monitor_enabled = ?, llama_host = ?, llama_port = ?, llama_interval = ?,
+               monitor_enabled = ?, llama_interval = ?,
                llama_slow_interval = ?, llama_timeout = ?, ssh_interval = ?, ssh_keepalive = ?,
                ssh_timeout = ?, key_path = ?, process_name = ?, systemd_unit = ?,
                log_source = ?, log_unit = ?, log_path = ?, log_follow = ?, log_catchup_sec = ?,
@@ -236,7 +235,7 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         cur = db.execute(
             """INSERT INTO hosts (mid, alias, host, port, username, encrypted_pwd, auth_type,
                key_passphrase_enc, browse_paths, last_connected_at,
-               monitor_enabled, llama_host, llama_port, llama_interval,
+               monitor_enabled, llama_interval,
                llama_slow_interval, llama_timeout, ssh_interval, ssh_keepalive,
                ssh_timeout, key_path, process_name, systemd_unit,
                log_source, log_unit, log_path, log_follow, log_catchup_sec,
@@ -329,9 +328,8 @@ async def detect_engine_route(req: DetectReq, request: Request,
     if etype not in SPECS and not is_auto(etype):
         raise ApiError(VALIDATION_FAILED, "engine_type 必须是 %s 之一" % "/".join(type_choices()))
     row = get_host_row(int(req.host_id)) if req.host_id else None
-    # 0 不是"没填"，是"用默认端口"：按采集器同一规则展开（llama_cpp 走 llama_port，其余走规格默认）
-    port = resolve_engine_port(etype, int(req.engine_port or 0),
-                               int(row["llama_port"] or 0) if row else 0)
+    # 0 不是"没填"，是"用默认端口"：按采集器同一规则展开（显式端口 > 规格默认端口）
+    port = resolve_engine_port(etype, int(req.engine_port or 0))
     if not 1 <= port <= 65535:
         raise ApiError(VALIDATION_FAILED, "请先填写合法的引擎端口")
     key = req.engine_api_key
@@ -504,10 +502,10 @@ def connectivity_test(host_id: int, request: Request, user: str = Depends(get_cu
     etype = row["engine_type"] or DEFAULT_ENGINE_TYPE
     # auto：表单没告诉我们是哪种引擎，探活只能按默认规格试；真实类型由 HostMonitor 探测，
     # 结果在快照 engine.detected_type / detect_evidence 里（表单【检测】按钮走 /api/hosts/detect）。
-    espec = get_spec(DEFAULT_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
+    espec = placeholder_spec_for(etype)
     info: Probe = espec.info or espec.probe
-    ehost = row["engine_host"] or row["llama_host"] or row["host"]
-    eport = resolve_engine_port(etype, int(row["engine_port"] or 0), int(row["llama_port"] or 0))
+    ehost = row["engine_host"] or row["host"]
+    eport = resolve_engine_port(etype, int(row["engine_port"] or 0))
     ekey = decrypt_secret(row["engine_api_key_enc"]) if row["engine_api_key_enc"] else None
     eng = {"ok": False}
     t0 = time.time()

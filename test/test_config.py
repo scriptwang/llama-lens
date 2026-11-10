@@ -1,33 +1,59 @@
-from backend.config import (DEFAULT_THRESHOLDS, EngineCfg, LlamaCfg, engine_http_base,
+import dataclasses
+
+import pytest
+
+from backend.config import (DEFAULT_THRESHOLDS, EngineCfg, LlamaCfg, SshCfg, engine_http_base,
                            load_config, merge_thresholds, resolve_env)
 
 
-def test_engine_http_base_matches_collector():
-    """引擎 URL 必须与采集器同源：否则「监控说在线」和「网关打过去」是两个端口。"""
-    class Sglang:                 # 采集器读 engine.*（engine_port=30000）
-        llama = LlamaCfg(host="10.0.0.28", port=8080)
+def test_engine_http_base_single_source():
+    """引擎 URL 只有一个来源：engine.host/port；host 空落 ssh.host，port 0 落规格默认。
+
+    这里旧版断言的是「llama_cpp 以 llama.port 为准」——那正是同一台机器存在两套地址端口的
+    体现（采集器一套、网关一套，谁优先还得按引擎类型分支）。2026-11-10 起 llama_cpp 的
+    采集器也走 engine_http_base，两边不可能再指向不同端口，断言随之收紧。
+    """
+    class SshHostWins:              # engine.host 空 = 引擎就在 SSH 那台机器上
+        ssh = SshCfg(host="10.0.0.28")
         engine = EngineCfg(type="sglang", host="", port=30000)
-    assert engine_http_base(Sglang()) == "http://10.0.0.28:30000"
+    assert engine_http_base(SshHostWins()) == "http://10.0.0.28:30000"
 
-    class Ninfer:
-        llama = LlamaCfg(host="tvai.lan", port=8080)
+    class EngineHostWins:           # 引擎在别的地址上才填 engine.host
+        ssh = SshCfg(host="10.0.0.28")
         engine = EngineCfg(type="ninfer", host="tvai.lan", port=8080)
-    assert engine_http_base(Ninfer()) == "http://tvai.lan:8080"
+    assert engine_http_base(EngineHostWins()) == "http://tvai.lan:8080"
 
-    class LlamaCpp:               # 采集走 LlamaPoller，读 llama.port（历史行为）
-        llama = LlamaCfg(host="2080ai.lan", port=8080)
-        engine = EngineCfg(type="llama_cpp", host="2080ai.lan", port=0)
-    assert engine_http_base(LlamaCpp()) == "http://2080ai.lan:8080"
+    class LlamaDefault:             # port 0 = 该引擎规格的默认端口（llama_cpp 是 8080）
+        ssh = SshCfg(host="2080ai.lan")
+        engine = EngineCfg(type="llama_cpp", host="", port=0)
+    assert engine_http_base(LlamaDefault()) == "http://2080ai.lan:8080"
 
-    class LlamaCppExplicit:       # 即便 engine_port 被填成别的值，也以采集器读的 llama.port 为准
-        llama = LlamaCfg(host="h", port=9090)
-        engine = EngineCfg(type="llama_cpp", host="h", port=30000)
-    assert engine_http_base(LlamaCppExplicit()) == "http://h:9090"
+    class AutoPlaceholder:          # auto：探测前按占位规格（默认引擎）给端口
+        ssh = SshCfg(host="tvai.lan")
+        engine = EngineCfg(type="auto", host="", port=0)
+    assert engine_http_base(AutoPlaceholder()) == "http://tvai.lan:8080"
 
-    class Legacy:                 # 老配置没有 engine 段
-        llama = LlamaCfg(host="h", port=9090)
-        engine = None
-    assert engine_http_base(Legacy()) == "http://h:9090"
+    class ExplicitWins:             # 显式端口优先于规格默认
+        ssh = SshCfg(host="h")
+        engine = EngineCfg(type="llama_cpp", host="h", port=9090)
+    assert engine_http_base(ExplicitWins()) == "http://h:9090"
+
+    class V6:                       # IPv6 字面量必须加方括号，否则拼出来的 URL 无效
+        ssh = SshCfg(host="fe80::1")
+        engine = EngineCfg(type="sglang", host="", port=30000)
+    assert engine_http_base(V6()) == "http://[fe80::1]:30000"
+
+    class NoAddress:                # 两个地址都为空：不能静默拼个 127.0.0.1 骗自己
+        ssh = SshCfg(host="")
+        engine = EngineCfg(type="sglang", host="", port=30000)
+    with pytest.raises(ValueError):
+        engine_http_base(NoAddress())
+
+
+def test_llama_cfg_carries_no_address():
+    """LlamaCfg 只该有采集节奏。再加回 host/port，就等于把两套端口维度重新种回来。"""
+    names = {f.name for f in dataclasses.fields(LlamaCfg)}
+    assert names == {"interval", "slow_interval", "timeout"}
 
 
 def test_merge_thresholds_layered():

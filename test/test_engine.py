@@ -23,7 +23,7 @@ from backend.history import HistoryStore
 def _cfg(etype="sglang", host="sg.lan", port=30000, api_key=None):
     return HostConfig(
         id="sg", name="sglang 主机",
-        llama=LlamaCfg(host="sg.lan", port=8080),
+        llama=LlamaCfg(),
         ssh=SshCfg(host="sg.lan"),
         engine=EngineCfg(type=etype, host=host, port=port, api_key=api_key),
     )
@@ -377,7 +377,7 @@ def _row(**kw):
         "username": "root", "auth_type": "password",
         "encrypted_pwd": None, "key_passphrase_enc": None, "key_path": "",
         "ssh_interval": 2.0, "ssh_keepalive": 15, "ssh_timeout": 15.0,
-        "llama_host": "sg.lan", "llama_port": 8080, "llama_interval": 1.0,
+        "llama_interval": 1.0,
         "llama_slow_interval": 30.0, "llama_timeout": 3.0,
         "log_source": "file", "log_unit": "llama-server",
         "log_path": "/var/log/sglang.log", "log_follow": 0, "log_catchup_sec": 200,
@@ -402,7 +402,7 @@ def test_row_to_host_config_engine_fields():
     assert cfg.engine.type == "sglang"
     assert cfg.engine.api_key == "sk-abc"          # 解密
     assert cfg.engine.port == 30000                # 0 → sglang 默认
-    assert cfg.engine.host == "sg.lan"             # 回退 llama_host
+    assert cfg.engine.host == "sg.lan"             # engine_host 空 → 回退 hosts.host（唯一地址来源）
     # 身份字段：DB 里有什么就是什么，不再按规格猜（猜出来的 cmdline/进程名/unit 会过期）
     assert cfg.process_name == "python3" and cfg.systemd_unit == "sglang.service"
     assert cfg.process_cmdline == ""

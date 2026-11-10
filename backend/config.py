@@ -85,8 +85,12 @@ def merge_thresholds(global_t: Optional[dict], host_t: Optional[dict]) -> Dict[s
 
 @dataclass
 class LlamaCfg:
-    host: str
-    port: int = 8080
+    """llama.cpp HTTP 轮询器（LlamaPoller）的采集节奏。
+
+    只有节奏：地址不在这里。引擎地址是 engine.host/port，主机地址是 ssh.host。
+    （旧版这里还带 host/port，等于同一台机器存两套地址端口，2026-11-10 删除；
+    yaml 里若还写 llama.host / llama.port 会在加载时警告，改写到 engine: 下即可。）
+    """
     interval: float = 1.0        # /health + /slots 轮询间隔（秒）
     slow_interval: float = 30.0  # /props + /v1/models 轮询间隔（秒）
     timeout: float = 3.0         # 单次请求超时
@@ -96,9 +100,10 @@ class LlamaCfg:
 class EngineCfg:
     """统一引擎配置（Engine 适配层入口）。
 
-    type: llama_cpp | sglang；host 缺省回退 llama.host。
-    llama_cpp 时 LlamaPoller 仍读 cfg.llama（保持旧行为），此处字段仅用于
-    sglang 等引擎的 HTTP 地址与认证。
+    type: auto | llama_cpp | sglang | …（见 engine/spec.py）。
+    host/port 是**所有**引擎（含 llama.cpp）唯一的 HTTP 地址：host 空 = 引擎就在 ssh.host
+    那台机器上，port 0 = 用该引擎规格的默认端口。采集器、网关、【检测】、压测全部通过
+    engine_http_base() 取同一个地址，不存在第二套。
     """
     type: str = "llama_cpp"
     host: str = ""
@@ -198,31 +203,38 @@ class AppConfig:
 def engine_http_base(cfg) -> str:
     """引擎 HTTP 基址（不含 /v1）：**与采集器同源**，代理/测试/压测才有资格说"引擎在线"。
 
-    - sglang / vllm / ninfer：适配器照 `engine.host/port` 轮询（`engine.port` 是显式配置，
-      未填时取引擎规格默认端口，如 sglang 30000）。
-    - llama_cpp：采集走 `LlamaPoller`，它读 `llama.host/port`（历史行为，见 spec.use_llama_port），
-      所以端口以 `llama.port` 为准。
+    一条规则：
+      地址 = engine.host；为空表示引擎就在 ssh.host 那台机器上。
+      端口 = engine.port；为 0 表示用该引擎规格的默认端口（auto 用占位规格的默认端口）。
 
-    老代码在网关/测试里一律拼 `llama.host/port`，遇到 engine_port ≠ llama_port 的主机
-    （sglang 30000 vs llama 8080）就变成「监控显示在线、网关打过去 502」。
+    历史上这里有两套地址端口（`llama.host/port` 与 `engine.host/port`），谁优先还要按引擎类型
+    分支；两边不一致时就是「监控显示在线、网关打过去 502」。2026-11-10 起只剩这一条，
+    采集器（含 llama.cpp 的 LlamaPoller）、网关、【检测】、压测全部走它。
     """
     ecfg = getattr(cfg, "engine", None)
-    lhost, lport = cfg.llama.host, cfg.llama.port
-    if ecfg is None:
-        return "http://%s:%d" % (lhost, lport)
-    host = (getattr(ecfg, "host", "") or "").strip() or lhost
-    if (getattr(ecfg, "type", "") or "").lower() == "llama_cpp":
-        port = int(lport or getattr(ecfg, "port", 0) or 0)
-    else:
-        port = int(getattr(ecfg, "port", 0) or lport or 0)
-    return "http://%s:%d" % (host, port)
+    host = ""
+    port = 0
+    etype = DEFAULT_ENGINE_TYPE
+    if ecfg is not None:
+        host = (getattr(ecfg, "host", "") or "").strip()
+        port = int(getattr(ecfg, "port", 0) or 0)
+        etype = (getattr(ecfg, "type", "") or "").strip() or DEFAULT_ENGINE_TYPE
+    if not host:
+        ssh = getattr(cfg, "ssh", None)
+        host = (getattr(ssh, "host", "") or "").strip() if ssh is not None else ""
+    if not host:
+        raise ValueError("无法确定引擎地址：engine.host 与 ssh.host 都为空")
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host          # IPv6 字面量必须加方括号，否则 httpx 拼出的 URL 无效
+    return "http://%s:%d" % (host, default_port(etype, port))
 
 
 def _build_llama(d: dict) -> LlamaCfg:
     d = d or {}
+    if d.get("host") or d.get("port"):
+        log.warning("配置里 llama.host/llama.port 已废弃：引擎地址端口只认 engine.host/engine_port 一套。"
+                    "本次仍按旧语义把它们当 engine 的缺省值（免得静默改地址），请移到 engine: 段下")
     return LlamaCfg(
-        host=d.get("host", ""),
-        port=int(d.get("port", 8080)),
         interval=float(d.get("interval", 1.0)),
         slow_interval=float(d.get("slow_interval", 30.0)),
         timeout=float(d.get("timeout", 3.0)),
@@ -233,16 +245,17 @@ def _build_engine(d: dict, llama_d: Optional[dict]) -> EngineCfg:
     d = d or {}
     llama_d = llama_d or {}
     etype = str(d.get("type", "")).strip().lower() or DEFAULT_ENGINE_TYPE
-    if is_auto(etype):
-        # auto 不是 SPECS 里的一条规格，而是「去这个端口上探测」的指令：
-        # 端口只能取显式配置或 llama.port，兜到 8080（Strata/NInfer/llama-server 的默认端口）。
-        fallback_port = int(llama_d.get("port") or 8080)
-    else:
+    # 端口优先级：显式 engine.port > 旧配置里的 llama.port（已废弃，见 _build_llama 的警告）
+    # > 该引擎规格的默认端口。auto 走占位规格的默认端口（auto 是指令，不是规格）。
+    # 规则只有一条，且与 ctl.routers.hosts.resolve_engine_port、engine_http_base 共用
+    # spec.default_port：两边各写一遍就会出现「面板说在线、网关打过去 502」。
+    legacy_port = int(llama_d.get("port") or 0)
+    if not is_auto(etype):
         try:
             get_spec(etype)            # 引擎白名单与默认值单一真相：engine/spec.py
         except ValueError:
             raise ValueError("engine.type 不支持: %s（支持: %s）" % (etype, ", ".join(type_choices())))
-        fallback_port = default_port(etype)
+    fallback_port = default_port(etype, legacy_port)
     host = d.get("host") or llama_d.get("host", "")
     return EngineCfg(
         type=etype,

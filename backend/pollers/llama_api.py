@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 
 import httpx
 
-from ..config import HostConfig
+from ..config import HostConfig, engine_http_base
 from ..engine.httpbase import (AUTH_RETRY_S, auth_headers, backoff_delay,
                                is_permanent_status)
 from ..events import EventDetector
@@ -23,13 +23,6 @@ from ..events import EventDetector
 log = logging.getLogger("llmlens.llama")
 
 FAIL_OFFLINE = 3  # 连续失败次数 → 判定离线
-
-
-def _base_url(host: str, port: int) -> str:
-    h = host
-    if ":" in h and not h.startswith("["):  # IPv6 字面量需要方括号
-        h = "[%s]" % h
-    return "http://%s:%d" % (h, port)
 
 
 def _slot_decoded(slot: dict) -> Optional[int]:
@@ -98,12 +91,15 @@ class LlamaPoller:
         # 经 hostsync 解密进 EngineCfg.api_key）。此前 llama_cpp 走遗留 poller
         # 没接上鉴权，导致带 key 的实例 /health 200 但 /slots 401 → 被误判离线。
         headers = auth_headers(getattr(self.cfg.engine, "api_key", None))
-        log.info("[%s] LlamaPoller 启动 %s:%s（%.1fs / 慢 %.1fs%s）",
-                 self.cfg.id, self.cfg.llama.host, self.cfg.llama.port,
+        # 地址来自 engine_http_base（与网关/【检测】/压测同一函数）：采集器和转发器不可能
+        # 再指向两个端口。节奏仍按 cfg.llama（llama.cpp 的 HTTP 轮询器自己一路节奏）。
+        base = engine_http_base(self.cfg)
+        log.info("[%s] LlamaPoller 启动 %s（%.1fs / 慢 %.1fs%s）",
+                 self.cfg.id, base,
                  self.cfg.llama.interval, self.cfg.llama.slow_interval,
                  "，鉴权 Bearer" if headers else "")
         self._client = httpx.AsyncClient(
-            base_url=_base_url(self.cfg.llama.host, self.cfg.llama.port),
+            base_url=base,
             timeout=self.cfg.llama.timeout,
             headers=headers,
         )

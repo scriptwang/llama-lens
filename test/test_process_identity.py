@@ -20,7 +20,7 @@ from backend.pollers.ssh_host import BATCH_CMD, parse_pidmeta, split_sections
 def _cfg(**kw):
     base = dict(
         id="h1", name="H1",
-        llama=LlamaCfg(host="10.0.0.1", port=8080),
+        llama=LlamaCfg(),
         ssh=SshCfg(host="10.0.0.1", user="root", password="x"),
         engine=EngineCfg(type="auto", host="10.0.0.1", port=8080),
         process_name="", process_cmdline="", systemd_unit="",

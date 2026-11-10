@@ -41,7 +41,7 @@ class FakeAdapter:
 def _cfg(etype="auto"):
     return HostConfig(
         id="dt", name="探测主机",
-        llama=LlamaCfg(host="e2e.lan", port=8080),
+        llama=LlamaCfg(),
         ssh=SshCfg(host="e2e.lan"),
         engine=EngineCfg(type=etype, host="e2e.lan", port=8080),
     )

@@ -30,7 +30,7 @@ class _Events:
 def _cfg(api_key=None, host="tvai.lan", port=8080):
     return HostConfig(
         id="tvai", name="TVAI 主机",
-        llama=LlamaCfg(host=host, port=port, interval=0.05, slow_interval=30.0),
+        llama=LlamaCfg(interval=0.05, slow_interval=30.0),
         ssh=SshCfg(host=host),
         engine=EngineCfg(type="llama_cpp", host=host, port=port, api_key=api_key),
     )

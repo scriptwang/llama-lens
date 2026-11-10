@@ -153,7 +153,9 @@ def route(model: str, registry, default_host: str = "", excluded=None, strategy=
 
 
 def upstream_url(mon) -> str:
-    """引擎 HTTP 地址：与采集器同源（engine.host/port），不是 llama.host/port。
-    两者在 engine_port ≠ llama_port 的主机上不同（如 sglang 30000），
-    用错端口就变成「监控显示在线、网关打过去 502」。"""
+    """引擎 HTTP 地址：与采集器同一个来源 engine_http_base（engine.host/port，host 空则 ssh.host）。
+
+    历史上这里要按引擎类型在 llama.port / engine.port 之间挑一个，两边不一致的主机
+    （如 sglang engine_port=30000）就会「监控显示在线、网关打过去 502」。
+    2026-11-10 起只有这一条规则，两侧不可能再分叉。"""
     return engine_http_base(mon.cfg)
