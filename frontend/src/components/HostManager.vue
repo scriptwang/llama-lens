@@ -65,31 +65,32 @@
         <el-form-item label="别名">
           <el-input v-model="editForm.alias" placeholder="可选" />
         </el-form-item>
-        <el-divider content-position="left">推理引擎（以端口为维度）</el-divider>
+        <el-divider content-position="left">推理引擎</el-divider>
         <div class="hint">
-          一个端口只会跑一个引擎：8080 跑 ninfer、8081 跑 Strata 就登记两条主机。
-          引擎类型由该端口探测得出，不用也不该手选（手选会在换引擎后变成假数据）。
+          类型按端口探测：一个端口只跑一个引擎，8080 跑 ninfer、8081 跑 Strata 就登记两条主机。
+          端口填 0 = 用该引擎默认端口；地址留空 = 跟随主机地址。
         </div>
         <div class="form-grid">
-          <el-form-item label="引擎地址（留空 = 跟随主机地址）">
-            <el-input v-model="editForm.engine_host" placeholder="如 192.168.1.10，留空则与主机相同" />
+          <el-form-item label="引擎地址">
+            <el-input v-model="editForm.engine_host" placeholder="留空 = 跟随主机地址" />
           </el-form-item>
-          <el-form-item label="引擎端口（0 = 默认端口）">
+          <el-form-item label="引擎端口">
             <el-input-number v-model="editForm.engine_port" :min="0" :max="65535" style="width: 100%" />
           </el-form-item>
         </div>
         <div class="form-grid">
-          <el-form-item label="引擎类型（默认自动识别）">
+          <el-form-item label="引擎类型">
             <div class="etype-row">
-              <el-select v-model="editForm.engine_type" style="flex: 1" placeholder="自动检测">
+              <el-select v-model="editForm.engine_type" style="flex: 1" placeholder="自动检测（按端口识别）">
                 <el-option v-for="e in engineOptions" :key="e.type"
                            :label="e.display" :value="e.type" />
               </el-select>
               <el-button size="small" :loading="detecting" @click="probeEngine">检测</el-button>
             </div>
           </el-form-item>
-          <el-form-item label="API Key（部分引擎需要，留空 = 不修改；加密存储不回传）">
-            <el-input v-model="editForm.engine_api_key" type="password" show-password placeholder="留空保持原 Key" />
+          <el-form-item label="API Key">
+            <el-input v-model="editForm.engine_api_key" type="password" show-password
+                      placeholder="部分引擎需要；留空保持原 Key" />
           </el-form-item>
         </div>
         <div v-if="detectText" class="detect-result">
@@ -348,7 +349,11 @@ async function testNotify() {
   }
 }
 async function remove(row) {
-  await ElMessageBox.confirm(`确定删除主机 ${row.alias || row.host} 吗？`, '删除确认', { type: 'warning' })
+  // 取消不是错误：ElMessageBox 用 reject 表达「取消」，不接住就是一屏
+  // 「Unhandled error during execution of component event handler」（2026-11-10 用户 console 截图）
+  try {
+    await ElMessageBox.confirm(`确定删除主机 ${row.alias || row.host} 吗？`, '删除确认', { type: 'warning' })
+  } catch { return }
   await http.delete(`/hosts/${row.db_id}`)
   ElMessage.success('已删除')
   hosts.value = await store.fetchHosts()
@@ -406,9 +411,10 @@ async function submitCreate() {
 .hint {
   color: var(--lc-text-secondary);
   font-size: 12px;
-  line-height: 1.6;
-  margin: -6px 0 10px;
+  line-height: 1.5;
+  margin: -10px 0 12px;
 }
+.detect-result b { color: var(--lc-text); }
 .etype-row { display: flex; gap: 8px; width: 100%; align-items: center; }
 .detect-result {
   font-size: 12px;

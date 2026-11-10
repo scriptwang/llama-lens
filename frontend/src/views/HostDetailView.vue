@@ -286,7 +286,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useHostStream } from '../stream'
@@ -366,6 +366,31 @@ const currentTab = computed(() =>
 function switchTab(t) {
   if (t === tab.value) return
   router.replace({ query: t === 'monitor' ? {} : { tab: t } })
+}
+
+// ---------------- Tab 滚动位置记忆（2026-11-10 用户：切走再切回又在首页，趋势又要翻很久）----
+// 根因：监控 Tab 用 v-show 留在 DOM，但 display:none 让文档高度塌缩，浏览器顺手把 scrollY 夹回 0，
+// 切回来就“回到顶部”。所以离开前先把 y 存下来，回来在 DOM 复原后写回去。
+// 存 sessionStorage 而不是内存：切主机、甚至刷新后都还认得每个 Tab 上次看到哪。
+const scrollKey = (t) => `llmlens.scroll.${props.id}.${t}`
+const ssGet = (k) => { try { return sessionStorage.getItem(k) } catch { return null } }
+const ssSet = (k, v) => { try { sessionStorage.setItem(k, v) } catch { /* 无痕等存不进就算了，不该为它弹窗 */ } }
+
+watch(currentTab, (to, from) => {
+  if (!to || to === from) return
+  if (from) ssSet(scrollKey(from), String(Math.round(window.scrollY)))
+  // 目标 Tab 的内容可能比这一帧矮（图表/文件列表还没撑开），下一帧再补一次，
+  // 否则会被浏览器夹到短内容的底端，位置照样丢。
+  nextTick(() => restoreScroll(to))
+  requestAnimationFrame(() => restoreScroll(to))
+})
+
+function restoreScroll(to) {
+  const raw = ssGet(scrollKey(to))
+  if (!raw) return
+  const y = parseInt(raw, 10)
+  if (!Number.isFinite(y) || y <= 0) return
+  if (Math.abs(window.scrollY - y) > 2) window.scrollTo({ top: y, behavior: 'auto' })
 }
 
 // ---------------- 自动浏览条 sticky 定位（顶栏 56px + tabs 实测高度） ----------------

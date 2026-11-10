@@ -497,8 +497,35 @@ function measureList() {
     return `${name}{display:${cs.display};visibility:${cs.visibility};opacity:${cs.opacity};w:${Math.round(c.getBoundingClientRect().width)};fs:${cs.fontSize}}`
   })
 
+  // 绘制级自检（2026-11-10）：换个浏览器就「只剩分隔线」时，几何与单元格计数都是正常的，
+  // 只有「文字有没有真的画出来」能分辨。三种成因分别钉死：
+  //   ① 文本 run 宽度 0 → 字体没有字形/字体被拦；② 前景色 == 背景色 → 主题色算错；
+  //   ③ -webkit-text-fill-color: transparent → 被谁（多为扩展或 background-clip 类规则）涂透明了。
+  const nameEl = rows[0].querySelector('.fp-name')
+  const paint = (() => {
+    if (!nameEl) return null
+    const cs = getComputedStyle(nameEl)
+    const runW = (() => {
+      try {
+        const r = document.createRange()
+        r.selectNodeContents(nameEl)
+        return Math.round(r.getBoundingClientRect().width)
+      } catch { return -1 }
+    })()
+    const cellW = Math.round(nameEl.getBoundingClientRect().width)
+    let bg = 'rgba(0, 0, 0, 0)'
+    for (let n = nameEl; n && bg === 'rgba(0, 0, 0, 0)'; n = n.parentElement) bg = getComputedStyle(n).backgroundColor
+    return { runW, cellW, color: cs.color, fill: cs.webkitTextFillColor || cs.color, bg,
+             fs: cs.fontSize, fam: cs.fontFamily.slice(0, 40) }
+  })()
+
   const bad = []
   const warn = []
+  if (paint) {
+    if (paint.runW === 0 && paint.cellW > 8) { warn.push('文字未绘制（run 宽度 0）'); bad.push(`字体 { font-size: ${paint.fs}; font-family: ${paint.fam} }`, `document.fonts.check: ${document.fonts && document.fonts.check ? document.fonts.check(paint.fs + ' ' + paint.fam) : 'n/a'}`) }
+    if (paint.fill && paint.fill === paint.bg) { warn.push('文字颜色与背景色相同'); bad.push(`前景 ${paint.fill} == 背景 ${paint.bg}`) }
+    if (/rgba\(0, 0, 0, 0\)|transparent/.test(paint.fill)) { warn.push('text-fill-color 透明'); bad.push(`-webkit-text-fill-color: ${paint.fill}; color: ${paint.color}`) }
+  }
   if (pitch > 34) { bad.push(...findRowStyleCulprits(rows[0], box.height, pitch)); warn.push('行距被外部样式撑高') }
   if (kids.length < want) {
     warn.push(`行内单元格缺失 ${kids.length}/${want}`)
