@@ -228,6 +228,9 @@
         :host-id="props.id"
         :active="currentTab === 'service'"
         :host-label="hostName"
+        :engine="snap?.engine || {}"
+        :identity="procIdentity"
+        :process="process"
       />
 
       <!-- ============ 终端 Tab（xterm.js + WebSocket 交互 shell + 文件管理） ============ -->

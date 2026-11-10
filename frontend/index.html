@@ -19,7 +19,8 @@
       } catch (e) {}
     })()
   </script>
-  <style>html { background: #0a0e17; } html[data-theme='terminal'] { background: #0e0e10; } html[data-theme='light'] { background: #f6f8fa; } html[data-theme='monokai'] { background: #272822; } html[data-theme='nord'] { background: #2e3440; } html[data-theme='dracula'] { background: #282a36; } html[data-theme='synthwave'] { background: #262335; } html[data-theme='tokyonight'] { background: #1a1b26; } html[data-theme='matrix'] { background: #050805; }</style>
+  <!-- data-llmlens：这是我们自己的开机底色块，文件面板的「注入样式」自检靠这个标记跳过它（否则会被当成扩展注入的样式误报） -->
+  <style data-llmlens="theme-bootstrap">html { background: #0a0e17; } html[data-theme='terminal'] { background: #0e0e10; } html[data-theme='light'] { background: #f6f8fa; } html[data-theme='monokai'] { background: #272822; } html[data-theme='nord'] { background: #2e3440; } html[data-theme='dracula'] { background: #282a36; } html[data-theme='synthwave'] { background: #262335; } html[data-theme='tokyonight'] { background: #1a1b26; } html[data-theme='matrix'] { background: #050805; }</style>
 </head>
 <body>
   <div id="app"></div>

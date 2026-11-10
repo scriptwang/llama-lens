@@ -15,7 +15,11 @@
     <div v-loading="loading">
       <el-form label-position="top">
         <el-form-item label="新服务名" required>
-          <el-input v-model="form.name" placeholder="my-llama-server-copy" @input="onNameInput">
+          <el-input
+            v-model="form.name"
+            :placeholder="(service?.name || 'engine').replace(/\.service$/i, '') + '-copy'"
+            @input="onNameInput"
+          >
             <template #append>.service</template>
           </el-input>
         </el-form-item>

@@ -53,7 +53,14 @@
       </el-col>
     </el-row>
     <ConfigDialog v-model="ctlConfigVisible" :service="ctlActiveService" @saved="ctlScan" />
-    <NewServiceDialog v-model="newServiceVisible" @created="ctlScan" />
+    <NewServiceDialog
+      v-model="newServiceVisible"
+      :engine="engine"
+      :identity="identity"
+      :process="process"
+      :host-label="hostLabel"
+      @created="ctlScan"
+    />
     <DuplicateServiceDialog v-model="ctlDupVisible" :service="ctlDupService" @created="ctlScan" />
     <ServiceLogsDrawer v-model="ctlSvcLogsVisible" :service="ctlActiveService" :host-id="ctlDbId" />
     <RuleEditor v-model="ctlRuleDialog" />
@@ -82,6 +89,10 @@ const props = defineProps({
   hostId: { type: String, required: true },   // mid（监控/路由用）
   active: { type: Boolean, default: false },  // 当前是否显示本 Tab（驱动轮询启停）
   hostLabel: { type: String, default: '' },
+  // 转给新建服务向导：默认值按"引擎端口上现在跑的是什么"给，不按 llama.cpp 模板猜
+  engine: { type: Object, default: () => ({}) },
+  identity: { type: Object, default: () => ({}) },
+  process: { type: Object, default: () => ({}) },
 })
 
 const authStore = useAuthStore()

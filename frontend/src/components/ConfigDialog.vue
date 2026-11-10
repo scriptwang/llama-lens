@@ -30,6 +30,10 @@
           </div>
         </el-tab-pane>
         <el-tab-pane label="可视化参数" name="visual" :disabled="!parsed">
+          <div v-if="parsed && !dictCovers" class="dict-note">
+            参数字典目前只收录 <b>llama.cpp</b> 的参数。这个服务的 ExecStart 里没有一个字典里的参数，
+            字典只会添乱——改命令行请用左边的源码模式。
+          </div>
           <div class="visual-layout">
             <VisualPanel
               :parsed="parsed"
@@ -81,6 +85,19 @@ const parsed = ref(null)
 const parseError = ref('')
 const inEtc = ref(true)
 const dict = ref({})
+
+// 字典是 llama.cpp 的参数表。服务不是 llama.cpp 时它只会把陌生参数标成"未知"，
+// 所以要说清楚适用范围，而不是假装所有引擎共用同一套参数。
+const dictCovers = computed(() => {
+  const known = new Set()
+  for (const [flag, entry] of Object.entries(dict.value || {})) {
+    known.add(flag)
+    for (const a of (entry && entry.aliases) || []) known.add(a)
+  }
+  if (!known.size) return true          // 字典还没到，先不下判断
+  const args = (parsed.value && parsed.value.args) || []
+  return args.some((a) => known.has(a.flag))
+})
 const restartAfterSave = ref(false)
 const highlightFlag = ref('')
 const help = ref({ help: '', version: '', executable: '' })
@@ -246,6 +263,11 @@ function onParamClick(flag) {
 
 <style scoped>
 .mb8 { margin-bottom: 8px; }
+.dict-note {
+  margin: 0 0 10px; padding: 7px 10px; font-size: 12px; line-height: 1.6;
+  border: 1px solid var(--lc-warn-border, #6b5320); border-radius: 6px;
+  background: var(--lc-warn-bg, rgba(214, 158, 46, 0.08)); color: var(--lc-text-dim, #b9c4d8);
+}
 .editor-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
 .visual-layout {
   display: flex;

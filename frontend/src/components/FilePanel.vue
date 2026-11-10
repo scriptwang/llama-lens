@@ -472,12 +472,13 @@ function findRowStyleCulprits(row, boxH, pitch) {
   }
   return hits.slice(0, 4)
 }
-// 非应用自身的 <style>：dev 下我们的样式带 data-vite-dev-id，生产在 <link> 里，
-// 剩下的就是别的东西注入的（浏览器自带夜间/护眼/去广告、或扩展），它们能改任何样式。
+// 非应用自身的 <style>：dev 下我们的样式带 data-vite-dev-id，index.html 的开机底色块带
+// data-llmlens，生产样式在 <link> 里，剩下的才是外部注入的（浏览器自带夜间/护眼/去广告、或扩展），
+// 它们能改任何样式。上一版没给 index.html 那块打标记，报告里把它当成"注入样式"报了个假警。
 function foreignStyles() {
   const out = []
   for (const s of document.querySelectorAll('style')) {
-    if (s.hasAttribute('data-vite-dev-id')) continue
+    if (s.hasAttribute('data-vite-dev-id') || s.hasAttribute('data-llmlens')) continue
     const txt = (s.textContent || '').trim().replace(/\s+/g, ' ')
     if (txt) out.push(txt.slice(0, 140))
   }
@@ -495,6 +496,66 @@ function fpCopySelfCheck() {
     else fail()
   } catch { fail() }
 }
+
+// 对照探针（2026-11-10 Cent Browser 现场）：自检报告一切正常（几何、颜色、遮挡、伪元素、
+// 注入样式全干净）却看不见字，剩下的分界线只有两条——
+//   ① 这个子树/合成层不出字；② 整个浏览器的文字光栅坏了。
+// 所以在页面左上角放一块和列表毫无关系的元素（fixed + 全部内联样式 + 自己的 canvas fillText）：
+// 看得见 → 问题只在列表子树；连它都看不见 → 浏览器级问题（显卡光栅/字体渲染路径）。
+function fpControlProbe() {
+  measureList()
+  const old = document.getElementById('fp-control-probe')
+  if (old) { old.remove(); ElMessage.info('对照探针已移除'); return }
+  const rows = listEl.value ? [...listEl.value.querySelectorAll('.fp-row')] : []
+  const first = rows[0] && rows[0].querySelector('.fp-name')
+  const text = ((first && first.textContent) || '对照文字 control 123').trim()
+  const box = document.createElement('div')
+  box.id = 'fp-control-probe'
+  box.setAttribute('data-llmlens', 'probe')
+  // 全部写内联：不依赖任何 class、主题、CSS 变量，也不在组件样式树里
+  box.style.cssText = 'position:fixed;left:10px;top:10px;z-index:2147483647;padding:10px 14px;'
+    + 'background:#000;color:#fff;border:2px solid #fff;font-family:system-ui,sans-serif;'
+    + 'font-size:16px;line-height:1.5;letter-spacing:normal;filter:none;opacity:1;'
+  box.textContent = `对照 ${text}`
+  const cv = document.createElement('canvas')
+  cv.width = 300; cv.height = 32
+  cv.style.cssText = 'display:block;margin-top:6px;width:300px;height:32px;background:#000;border:1px solid #fff'
+  box.appendChild(cv)
+  document.body.appendChild(box)
+  let drawn = 'no-context'
+  try {
+    const x = cv.getContext('2d')
+    if (x) {
+      x.fillStyle = '#fff'; x.font = '16px system-ui, sans-serif'
+      x.fillText('canvas fillText 对照', 6, 21)
+      const d = x.getImageData(0, 0, cv.width, cv.height).data
+      let lit = 0
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 128) lit++
+      drawn = `${lit} 个亮像素`
+    }
+  } catch (e) { drawn = `读取失败：${e.message}` }
+  const r = box.getBoundingClientRect()
+  const txt = ['【对照探针】已放在页面左上角（黑底白字，内联样式，与文件列表无关）：',
+    `  A. DOM 文字：${text}`,
+    '  B. canvas fillText：canvas fillText 对照',
+    `  canvas 像素检查：${drawn}`,
+    `  探针尺寸：${Math.round(r.width)}x${Math.round(r.height)}，dpr ${window.devicePixelRatio}，缩放 ${(window.devicePixelRatio * 100).toFixed(0)}%`,
+    `  UA：${navigator.userAgent.slice(0, 120)}`,
+    '  请回答：A 和 B 你能看见吗？（都看不见 → 浏览器文字光栅整体坏了；能看见 → 问题只在文件列表这棵子树）',
+    '',
+    '—— 列表自检报告 ——',
+    listBox.report || '（无列表可自检）'].join('\n')
+  console.warn('[FilePanel 对照探针]', txt)
+  const done = () => ElMessage.success('对照报告已复制；看完再点一次【对照】撤掉探针')
+  const fail = () => ElMessage.warning('剪贴板不可用，报告已打印到控制台（F12 → Console）')
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, fail)
+    else fail()
+  } catch { fail() }
+}
+
+// 字体对照样本串：canvas 与 DOM 各量一次同一段文字，谁被压窄一眼看出
+const FP_SAMPLE = 'mmm iiiii 口口口'
 
 function measureList() {
   const el = listEl.value
@@ -529,20 +590,63 @@ function measureList() {
   const paint = (() => {
     if (!nameEl) return null
     const cs = getComputedStyle(nameEl)
-    const runW = (() => {
+    const run = (() => {
       try {
         const r = document.createRange()
         r.selectNodeContents(nameEl)
-        return Math.round(r.getBoundingClientRect().width)
-      } catch { return -1 }
+        return r.getBoundingClientRect()
+      } catch { return null }
     })()
-    const cellW = Math.round(nameEl.getBoundingClientRect().width)
+    const cell = nameEl.getBoundingClientRect()
     let bg = 'rgba(0, 0, 0, 0)'
     for (let n = nameEl; n && bg === 'rgba(0, 0, 0, 0)'; n = n.parentElement) bg = getComputedStyle(n).backgroundColor
-    return { runW, cellW, color: cs.color, fill: cs.webkitTextFillColor || cs.color, bg,
-             fs: cs.fontSize, fam: cs.fontFamily.slice(0, 40),
-             vis: cs.visibility, op: cs.opacity, blend: cs.mixBlendMode || 'normal',
-             filter: cs.filter, clip: cs.clipPath, indent: cs.textIndent, ls: cs.letterSpacing }
+    // 字体到底能不能出字形：DOM 之外再用 canvas 量一次。两边都是 0，就不是这个组件的样式问题，
+    // 是浏览器整体的字体光栅出问题（GPU/DirectWrite 那条路）。
+    const fonts = (() => {
+      try {
+        const c = document.createElement('canvas')
+        const x = c.getContext('2d')
+        if (!x) return null
+        x.font = `${cs.fontSize} ${cs.fontFamily}`
+        const w = (s) => Math.round(x.measureText(s).width * 100) / 100
+        return { latin: w('mmm'), cjk: w('口口口'), sample: w(FP_SAMPLE),
+                 check: document.fonts ? document.fonts.check(`${cs.fontSize} ${cs.fontFamily}`) : 'n/a',
+                 status: document.fonts ? document.fonts.status : 'n/a',
+                 stretch: cs.fontStretch, feat: cs.fontFeatureSettings, var: cs.fontVariationSettings,
+                 ws: cs.wordSpacing, weight: cs.fontWeight }
+      } catch { return null }
+    })()
+    // 数字版对照：同一段样本串，用完全内联的样式（不继承任何 class/主题）在 DOM 里量一次。
+    // 和 canvas 的 sample 一比就分开了：两边都窄 → 浏览器字体引擎/字体本身坏了；
+    // canvas 正常而 DOM 窄 → 有 CSS 把字距压掉了（font-stretch、字体替换、扩展改字体）。
+    const domSample = (() => {
+      try {
+        const s = document.createElement('span')
+        s.setAttribute('data-llmlens', 'probe')
+        s.style.cssText = 'position:fixed;left:-9999px;top:0;white-space:pre;font-family:system-ui,'
+          + 'sans-serif;font-size:12px;font-stretch:normal;letter-spacing:normal;word-spacing:normal;'
+          + 'font-feature-settings:normal;font-variation-settings:normal;transform:none;filter:none;opacity:1'
+        s.textContent = FP_SAMPLE
+        document.body.appendChild(s)
+        const r = s.getBoundingClientRect()
+        s.remove()
+        return { w: Math.round(r.width * 100) / 100, h: Math.round(r.height * 100) / 100 }
+      } catch (e) { return { err: String((e && e.message) || e) } }   // 探针自己坏了也要说，不能假装没这事
+    })()
+    return {
+      runW: run ? Math.round(run.width) : -1,
+      runH: run ? Math.round(run.height) : -1,
+      cellW: Math.round(cell.width), cellH: Math.round(cell.height),
+      // run 相对单元格裁剪框的位置：文字被行高/基线推出框外时，宽度、颜色全正常，只有这里看得见
+      runTop: run ? Math.round(run.top - cell.top) : 0,
+      runBottomGap: run ? Math.round(cell.bottom - run.bottom) : 0,
+      lineH: cs.lineHeight, overflow: cs.overflow, cv: cs.contentVisibility || 'n/a',
+      fonts, domSample,
+      color: cs.color, fill: cs.webkitTextFillColor || cs.color, bg,
+      fs: cs.fontSize, fam: cs.fontFamily.slice(0, 40),
+      vis: cs.visibility, op: cs.opacity, blend: cs.mixBlendMode || 'normal',
+      filter: cs.filter, clip: cs.clipPath, indent: cs.textIndent, ls: cs.letterSpacing,
+    }
   })()
   // 遮挡探测（2026-11-10 Cent Browser 现场：单元格都在、颜色也对、run 有宽度，字就是看不见）。
   // elementsFromPoint 会把该点上所有元素按前→后列出；既不含本行、也不被本行包含、
@@ -588,6 +692,29 @@ function measureList() {
     return null
   })()
 
+  // 祖先链上的绘制级属性：合成层（will-change/transform）、backdrop-filter、contain、
+  // content-visibility 在某些显卡驱动上会「只画层不画字」。它们不在 .fp-name 上，
+  // paint 看不见，只能一行行往上量。
+  const ancestors = []
+  for (let n = nameEl || rows[0]; n && n !== document.body; n = n.parentElement) {
+    const a = getComputedStyle(n)
+    const bits = []
+    if (a.mixBlendMode && a.mixBlendMode !== 'normal') bits.push(`blend:${a.mixBlendMode}`)
+    if (a.filter && a.filter !== 'none') bits.push(`filter:${a.filter}`)
+    if (a.backdropFilter && a.backdropFilter !== 'none') bits.push(`backdrop:${a.backdropFilter}`)
+    if (a.willChange && a.willChange !== 'auto') bits.push(`will-change:${a.willChange}`)
+    if (a.contain && a.contain !== 'none') bits.push(`contain:${a.contain}`)
+    if (a.contentVisibility && a.contentVisibility !== 'visible') bits.push(`content-visibility:${a.contentVisibility}`)
+    if (a.transform && a.transform !== 'none') bits.push(`transform:${a.transform}`)
+    if (Number.parseFloat(a.opacity) < 1) bits.push(`opacity:${a.opacity}`)
+    if (a.visibility !== 'visible') bits.push(`visibility:${a.visibility}`)
+    if (bits.length) {
+      const cls = (typeof n.className === 'string' && n.className.trim().split(' ')[0]) || n.tagName.toLowerCase()
+      ancestors.push(`${cls}{${bits.join(';')}}`)
+    }
+    if (ancestors.length >= 6) break
+  }
+
   const bad = []
   const warn = []
   if (paint) {
@@ -602,6 +729,28 @@ function measureList() {
     if (paint.filter && paint.filter !== 'none') { warn.push(`filter:${paint.filter}`); bad.push(`.fp-name { filter: ${paint.filter} }`) }
     if (paint.clip && paint.clip !== 'none') { warn.push(`clip-path 裁掉了文字`); bad.push(`.fp-name { clip-path: ${paint.clip} }`) }
     if (/-[0-9]{3,}px/.test(paint.indent) || /-[0-9]/.test(paint.ls)) { warn.push('文字被 indent/letter-spacing 推出单元格'); bad.push(`.fp-name { text-indent: ${paint.indent}; letter-spacing: ${paint.ls} }`) }
+    // 上一版只量了 run 的宽度：宽度正常、行高塌成 0 或被基线推出裁剪框，照样看不见字。
+    if (paint.runH === 0) { warn.push('文字 run 高度 0（行高塌陷 / 字体没有字形）'); bad.push(`.fp-name { font-size: ${paint.fs}; line-height: ${paint.lineH}; runH: 0; cellH: ${paint.cellH} }`) }
+    if (paint.runH > 0 && (paint.runBottomGap < -2 || paint.runTop > paint.cellH)) { warn.push('文字落在单元格裁剪框外'); bad.push(`.fp-name { overflow: ${paint.overflow}; line-height: ${paint.lineH}; cellH: ${paint.cellH}; runTop: ${paint.runTop}; runBottomGap: ${paint.runBottomGap} }`) }
+    if (paint.cv && paint.cv !== 'visible' && paint.cv !== 'n/a') { warn.push(`content-visibility:${paint.cv}（会整块跳过绘制）`); bad.push(`.fp-name { content-visibility: ${paint.cv} }`) }
+    if (paint.fonts && paint.fonts.latin === 0) { warn.push('canvas 也量不出文字宽度：浏览器字体光栅整体失效'); bad.push(`canvas measureText: ${JSON.stringify(paint.fonts)}`) }
+    // 字被压窄（现场：同一行 runW 从 105 变成 25）：DOM 与 canvas 量同一段文字，谁窄一目了然
+    if (paint.domSample && paint.domSample.err) { warn.push(`DOM 对照探针失败：${paint.domSample.err}`) }
+    if (paint.fonts && paint.domSample && typeof paint.domSample.w === 'number') {
+      const ratio = paint.fonts.sample ? Math.round((paint.domSample.w / paint.fonts.sample) * 100) / 100 : null
+      if (ratio !== null && ratio < 0.6) {
+        warn.push(`同一段文字 DOM 只有 canvas 的 ${Math.round(ratio * 100)}% 宽：字距被 CSS 压掉或字体被替换`)
+        bad.push(`DOM 样本 { width: ${paint.domSample.w}, 内联样式, 12px system-ui }`,
+                 `canvas 样本 { width: ${paint.fonts.sample} }`,
+                 `.fp-name { font-stretch: ${paint.fonts.stretch}; font-feature-settings: ${paint.fonts.feat}; font-variation-settings: ${paint.fonts.var}; word-spacing: ${paint.fonts.ws}; font-weight: ${paint.fonts.weight}; font-family: ${paint.fam} }`)
+      }
+      if (paint.domSample.w < 12) { warn.push('连内联样式的对照文字都量不出宽度：浏览器字体渲染整体坏了'); bad.push(`内联对照样本 width: ${paint.domSample.w}（应为 ~60）`) }
+    }
+  }
+  // 祖先上的 content-visibility / visibility 会让整棵子树不绘制，行盒却仍在（几何自检看不出来）
+  if (ancestors.some((a) => /content-visibility|visibility:hidden/.test(a))) {
+    warn.push('祖先上有跳过绘制的属性（content-visibility / visibility:hidden）')
+    bad.push(...ancestors)
   }
   if (cover || pseudoCover) {
     warn.push(pseudoCover ? '有伪元素铺在页面文字上' : '有元素盖在列表文字上')
@@ -630,7 +779,7 @@ function measureList() {
     ua: navigator.userAgent.slice(0, 140), dpr: window.devicePixelRatio,
     items: (fpPageEntries.value || []).length, detail: fpDetail.value,
     geo: { pitch: listBox.rowH, rows: listBox.rows, cells: listBox.cells },
-    paint, cover, pseudoCover, hidden, foreign: foreignStyles(),
+    paint, ancestors, cover, pseudoCover, hidden, foreign: foreignStyles(),
     warn: listBox.warn || '（自检无异常：DOM/几何/颜色/绘制都正常）',
   }, null, 1)
   if (bad.length && console.warn) {
@@ -831,6 +980,8 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
         <span v-if="listBox.bad.length" class="fp-warn" :title="listBox.bad.join('\n')"> · ⚠ {{ listBox.warn }}（悬停看详情）</span>
         <span class="fp-diag" title="把列表的实际渲染数据（几何/颜色/绘制/遮挡/注入样式）复制到剪贴板，贴给我排障用"
               @click="fpCopySelfCheck"> · 自检复制</span>
+        <span class="fp-diag" title="在页面左上角放一块与文件列表无关的对照文字和 canvas 文字：看得见→问题只在列表；看不见→浏览器整体不画字。再点一次撤掉"
+              @click="fpControlProbe"> · 对照</span>
       </span>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage <= 1" @click="fpPage--">上一页</el-button>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage >= fpPageCount" @click="fpPage++">下一页</el-button>
