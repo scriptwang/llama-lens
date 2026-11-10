@@ -479,6 +479,29 @@ def test_basalt_prefill_state_gives_running_and_prefilling():
     assert e.state["ctx"]["pct"] == 30.8
 
 
+def test_basalt_running_follows_live_summary_not_stale_slot_rows():
+    """Basalt 的 live.slots 是 {total,active,queue_depth} 汇总（1s 一报），/slots 是 30s 慢采。
+    短任务在两次慢采之间结束时，按 /slots 的 is_processing 数槽会谎报 running 最长 30 秒。"""
+    http = FakeHttp(health=BASALT_HEALTH, metrics=METRICS_BASALT_PREFILL,
+                    slots=SLOTS_BASALT_IDLE,          # 慢采快照还停在"空闲"
+                    props={"total_slots": 1})
+    e = _engine(http, "basalt")
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    q = e.state["requests"]
+    assert q["running"] == 1                 # live.slots.active，不是按旧槽行数出来的 0
+    assert q["max_running"] == 1             # live.slots.total
+    assert q["prefilling"] == 1              # live.state=reading（单槽 → 就是那个槽的状态）
+
+    metrics = copy.deepcopy(METRICS_BASALT_PREFILL)
+    metrics["live"] = dict(metrics["live"], state="decoding", queued=None,
+                           slots={"total": 1, "active": 1, "queue_depth": 2})
+    http.metrics = metrics
+    asyncio.run(e._fast_cycle())
+    assert q["prefilling"] == 0              # 已进入 decoding，不能被旧槽表钉在 prefill
+    assert q["waiting"] == 2                 # queued 缺失 → 退 queue_depth
+
+
 def test_strata_without_slot_state_keeps_prefilling_unknown():
     """Strata 0.1.58 的 /slots 没有 state → prefilling 保持 None，不能猜成 0。"""
     http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158_IDLE, slots=SLOTS_IDLE_STALE)

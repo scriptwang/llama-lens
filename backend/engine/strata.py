@@ -438,12 +438,40 @@ class StrataEngine(EngineAdapter):
             req["running"] = running
         if queued is not None:
             req["waiting"] = queued
+        # Basalt 0.3.0：live.slots 不是逐槽数组，而是引擎级汇总 {total,active,queue_depth}。
+        # 它跟着 /metrics 每 1s 报一次，比按 30s 慢采的 /slots 数 is_processing 新鲜得多
+        # （短任务在两次慢采之间结束，槽计数会谎报 running=1 最长 30 秒），所以优先采用。
+        # 明确**不做** per-slot 展开：/slots 本来就只给真实服务槽（实测 total=1、数组长度 1、
+        # /props total_slots=1），而 engine 里的 conversation_cache_slots（驻留对话缓存）、
+        # expert_slots（MoE 专家缓存）、pool_workers（线程池）都不是并行槽，拿它们展开
+        # 等于凭空造槽位。槽位卡显示的就是那个真槽。
+        summ = live.get("slots") if isinstance(live.get("slots"), dict) else None
+        if summ:
+            active = _as_int(summ.get("active"))
+            if active is not None:
+                running = active
+                req["running"] = active
+            total = _as_int(summ.get("total"))
+            if total:
+                req["max_running"] = total
+            if queued is None:
+                depth = _as_int(summ.get("queue_depth"))
+                if depth is not None:
+                    req["waiting"] = depth
         reading = 0
         for s in slots_view:
             if isinstance(s, dict) and s.get("state") == "reading":
                 reading += 1
+        prefill_set = False          # 本轮有没有从 1s 快采拿到 prefilling
         if slots_view:
             req["prefilling"] = reading
+            prefill_set = True
+        elif summ and _as_int(summ.get("total")) == 1 and live.get("state") is not None:
+            # 单槽主机的 live.state 就是那个槽的状态（实测 idle / reading / decoding），
+            # 1s 新鲜，pre-fill 阶段不用等 30s 慢采。多槽主机这个字段代表谁不确定 → 不猜，
+            # 留给下面的 /slots 逐槽 state 计数。
+            req["prefilling"] = 1 if live.get("state") in ("reading", "prefill") else 0
+            prefill_set = True
         par = _as_int(live.get("parallel")) or _as_int(engine.get("batch_slots"))
         if par:
             req["max_running"] = par
@@ -454,13 +482,14 @@ class StrataEngine(EngineAdapter):
         # 这种汇总（不是逐槽数组，所以上面 slots_view 是空），但它的 /slots 每行都带
         # state=idle/prefill/…。慢采最长 30s 一次，值可能滞后，仍然好过永远「—」。
         # Strata 0.1.58 的 /slots 没有 state，那里保持 None，不猜。
-        if not slots_view:
+        if not slots_view and not prefill_set:
             states = [s.get("state") for s in st["slots"]
                       if isinstance(s, dict) and s.get("state")]
             if states:
                 req["prefilling"] = sum(1 for x in states if x in ("reading", "prefill"))
-        # 本轮引擎自己给了哪些汇总值，决定了 /slots 兜底能不能越权（见 fill_from_slot_rows）
-        self._metrics_has_running = live.get("running") is not None
+        # 本轮引擎自己给了哪些汇总值，决定了 /slots 兜底能不能越权（见 fill_from_slot_rows）。
+        # running 只要本轮拿到过就算给了：Strata 来自 live.running，Basalt 来自 live.slots.active。
+        self._metrics_has_running = running is not None
         self._metrics_has_slots = bool(slots_view)
         fill_from_slot_rows(st, live, self._metrics_has_running, self._metrics_has_slots)
 
