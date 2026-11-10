@@ -432,7 +432,7 @@ function onGlobalKey(ev) { if (ev.key === 'Escape') { closeMenu(); if (detail.op
 // （扩展注入、无障碍/行距设置、残留样式）撑高，本机怎么都复现不出来。
 // 与其继续猜，不如把实测读数钉在状态栏里 —— 一张截图就能定位，无需开控制台。
 const listEl = ref(null)
-const listBox = reactive({ rowH: 0, rows: 0, cells: '', bad: [], warn: '' })
+const listBox = reactive({ rowH: 0, rows: 0, cells: '', bad: [], warn: '', report: '' })
 // 行高异常时顺手把「谁干的」揪出来：遍历可访问样式表，找出匹配首行、且声明了 >=40px 的
 // 尺寸/行距的规则（我们的规则是 27px，不会自证）。跨域表读不到 cssRules，记一行来源即可。
 function sheetLabel(sheet) {
@@ -472,6 +472,30 @@ function findRowStyleCulprits(row, boxH, pitch) {
   }
   return hits.slice(0, 4)
 }
+// 非应用自身的 <style>：dev 下我们的样式带 data-vite-dev-id，生产在 <link> 里，
+// 剩下的就是别的东西注入的（浏览器自带夜间/护眼/去广告、或扩展），它们能改任何样式。
+function foreignStyles() {
+  const out = []
+  for (const s of document.querySelectorAll('style')) {
+    if (s.hasAttribute('data-vite-dev-id')) continue
+    const txt = (s.textContent || '').trim().replace(/\s+/g, ' ')
+    if (txt) out.push(txt.slice(0, 140))
+  }
+  return out
+}
+
+function fpCopySelfCheck() {
+  measureList()
+  const txt = listBox.report || '（无列表可自检）'
+  console.warn('[FilePanel 自检]', txt)
+  const done = () => ElMessage.success('自检报告已复制，直接粘贴给我')
+  const fail = () => ElMessage.warning('剪贴板不可用，报告已打印到控制台（F12 → Console）')
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, fail)
+    else fail()
+  } catch { fail() }
+}
+
 function measureList() {
   const el = listEl.value
   const rows = el ? [...el.querySelectorAll('.fp-row')] : []
@@ -516,7 +540,52 @@ function measureList() {
     let bg = 'rgba(0, 0, 0, 0)'
     for (let n = nameEl; n && bg === 'rgba(0, 0, 0, 0)'; n = n.parentElement) bg = getComputedStyle(n).backgroundColor
     return { runW, cellW, color: cs.color, fill: cs.webkitTextFillColor || cs.color, bg,
-             fs: cs.fontSize, fam: cs.fontFamily.slice(0, 40) }
+             fs: cs.fontSize, fam: cs.fontFamily.slice(0, 40),
+             vis: cs.visibility, op: cs.opacity, blend: cs.mixBlendMode || 'normal',
+             filter: cs.filter, clip: cs.clipPath, indent: cs.textIndent, ls: cs.letterSpacing }
+  })()
+  // 遮挡探测（2026-11-10 Cent Browser 现场：单元格都在、颜色也对、run 有宽度，字就是看不见）。
+  // elementsFromPoint 会把该点上所有元素按前→后列出；既不含本行、也不被本行包含、
+  // 且自身有不透明背景的元素，就是盖在文字上面的东西（浏览器注入的遮罩多为此类）。
+  const cover = (() => {
+    const target = nameEl || rows[0]
+    const r = target.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    const cx = Math.round(r.left + Math.min(r.width / 2, 40))
+    const cy = Math.round(r.top + r.height / 2)
+    if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) return null
+    const stack = (document.elementsFromPoint && document.elementsFromPoint(cx, cy)) || []
+    for (const n of stack) {
+      if (n === target || target.contains(n) || n.contains(rows[0])) continue
+      const cs = getComputedStyle(n)
+      if (!cs.backgroundColor || /rgba\(0, 0, 0, 0\)|transparent/.test(cs.backgroundColor)) continue
+      if (Number.parseFloat(cs.opacity) < 0.05) continue   // 正在淡出的遮罩不算（自己的加载遮罩）
+      if (cs.position === 'static' && cs.zIndex === 'auto') continue
+      const cls = (typeof n.className === 'string' ? n.className : '').trim().slice(0, 60)
+      return { tag: n.tagName.toLowerCase(), cls, bg: cs.backgroundColor,
+               pos: cs.position, z: cs.zIndex, pe: cs.pointerEvents,
+               size: `${Math.round(n.getBoundingClientRect().width)}x${Math.round(n.getBoundingClientRect().height)}` }
+    }
+    return null
+  })()
+  // 伪元素遮罩：夜间/护眼类注入常用 body::after 铺一层，elementsFromPoint 看不见伪元素，
+  // 只能直接读伪元素的计算样式：定位脱离文档流 + 不透明背景 + 尺寸盖过半屏就算。
+  const pseudoCover = (() => {
+    for (const n of [document.documentElement, document.body, el, rows[0], nameEl].filter(Boolean)) {
+      for (const pename of ['::before', '::after']) {
+        const cs = getComputedStyle(n, pename)
+        if (!cs || !cs.content || cs.content === 'none') continue
+        if (/rgba\(0, 0, 0, 0\)|transparent/.test(cs.backgroundColor)) continue
+        if (cs.position !== 'fixed' && cs.position !== 'absolute') continue
+        const w = Number.parseFloat(cs.width) || 0
+        const h = Number.parseFloat(cs.height) || 0
+        if (w < innerWidth * 0.5 || h < innerHeight * 0.5) continue
+        return { sel: `${(n.tagName || '').toLowerCase()}${pename}`, bg: cs.backgroundColor,
+                 pos: cs.position, z: cs.zIndex, size: `${Math.round(w)}x${Math.round(h)}`,
+                 content: cs.content.slice(0, 24) }
+      }
+    }
+    return null
   })()
 
   const bad = []
@@ -526,6 +595,19 @@ function measureList() {
     if (paint.fill && paint.fill === paint.bg) { warn.push('文字颜色与背景色相同'); bad.push(`前景 ${paint.fill} == 背景 ${paint.bg}`) }
     if (/rgba\(0, 0, 0, 0\)|transparent/.test(paint.fill)) { warn.push('text-fill-color 透明'); bad.push(`-webkit-text-fill-color: ${paint.fill}; color: ${paint.color}`) }
   }
+  if (paint) {
+    if (paint.vis !== 'visible') { warn.push(`文字 visibility:${paint.vis}`); bad.push(`.fp-name { visibility: ${paint.vis} }`) }
+    if (Number.parseFloat(paint.op) === 0) { warn.push('文字 opacity:0'); bad.push(`.fp-name { opacity: ${paint.op} }`) }
+    if (paint.blend && paint.blend !== 'normal') { warn.push(`mix-blend-mode:${paint.blend}`); bad.push(`.fp-name { mix-blend-mode: ${paint.blend} }` + ` 背景 ${paint.bg}`) }
+    if (paint.filter && paint.filter !== 'none') { warn.push(`filter:${paint.filter}`); bad.push(`.fp-name { filter: ${paint.filter} }`) }
+    if (paint.clip && paint.clip !== 'none') { warn.push(`clip-path 裁掉了文字`); bad.push(`.fp-name { clip-path: ${paint.clip} }`) }
+    if (/-[0-9]{3,}px/.test(paint.indent) || /-[0-9]/.test(paint.ls)) { warn.push('文字被 indent/letter-spacing 推出单元格'); bad.push(`.fp-name { text-indent: ${paint.indent}; letter-spacing: ${paint.ls} }`) }
+  }
+  if (cover || pseudoCover) {
+    warn.push(pseudoCover ? '有伪元素铺在页面文字上' : '有元素盖在列表文字上')
+    if (pseudoCover) bad.push(`伪元素 ${pseudoCover.sel} { content: ${pseudoCover.content}; background: ${pseudoCover.bg}; position: ${pseudoCover.pos}; z-index: ${pseudoCover.z}; size: ${pseudoCover.size} }`)
+  }
+  if (cover) { bad.push(`覆盖层 <${cover.tag} class="${cover.cls}"> { background: ${cover.bg}; position: ${cover.pos}; z-index: ${cover.z}; pointer-events: ${cover.pe}; size: ${cover.size} }`) }
   if (pitch > 34) { bad.push(...findRowStyleCulprits(rows[0], box.height, pitch)); warn.push('行距被外部样式撑高') }
   if (kids.length < want) {
     warn.push(`行内单元格缺失 ${kids.length}/${want}`)
@@ -540,8 +622,17 @@ function measureList() {
   if (warn.length) {
     bad.push(`列表计算样式 { display: ${getComputedStyle(el).display}; visibility: ${getComputedStyle(el).visibility} }`, `行计算样式 { display: ${getComputedStyle(rows[0]).display}; visibility: ${getComputedStyle(rows[0]).visibility}; color: ${getComputedStyle(rows[0]).color}; font-size: ${getComputedStyle(rows[0]).fontSize} }`)
   }
-  listBox.bad = bad.slice(0, 6)
+  listBox.bad = bad.slice(0, 8)
   listBox.warn = warn.join('、')
+  // 一键复制的完整现场报告：远程排障时「你截个图」不如「把这段贴我」
+  listBox.report = JSON.stringify({
+    t: new Date().toISOString(), mid: props.mid, path: fpPath.value,
+    ua: navigator.userAgent.slice(0, 140), dpr: window.devicePixelRatio,
+    items: (fpPageEntries.value || []).length, detail: fpDetail.value,
+    geo: { pitch: listBox.rowH, rows: listBox.rows, cells: listBox.cells },
+    paint, cover, pseudoCover, hidden, foreign: foreignStyles(),
+    warn: listBox.warn || '（自检无异常：DOM/几何/颜色/绘制都正常）',
+  }, null, 1)
   if (bad.length && console.warn) {
     const tag = `${kids.length}/${want}|${Math.round(pitch)}`
     if (tag !== lastBadTag) { lastBadTag = tag; console.warn('[FilePanel] 行渲染自检：', listBox.warn, '\n', rows[0]) }
@@ -738,6 +829,8 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
         <!-- 自检读数：行距、每屏行数、每行单元格数都摆在状态栏，一张截图就能定位问题 -->
         <span v-if="listBox.rowH" class="dim"> · 行距 {{ listBox.rowH }}px · 每屏约 {{ listBox.rows }} 行 · 单元格 {{ listBox.cells }}</span>
         <span v-if="listBox.bad.length" class="fp-warn" :title="listBox.bad.join('\n')"> · ⚠ {{ listBox.warn }}（悬停看详情）</span>
+        <span class="fp-diag" title="把列表的实际渲染数据（几何/颜色/绘制/遮挡/注入样式）复制到剪贴板，贴给我排障用"
+              @click="fpCopySelfCheck"> · 自检复制</span>
       </span>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage <= 1" @click="fpPage--">上一页</el-button>
       <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage >= fpPageCount" @click="fpPage++">下一页</el-button>
@@ -855,6 +948,8 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fp-pager { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--lc-border, #eee); }
 .fp-pager-info { flex: 1; font-size: 11px; color: var(--lc-text-muted, #888); line-height: 1.5; }
 .fp-warn { color: #e6a23c; cursor: help; }
+.fp-diag { color: var(--lc-text-secondary); cursor: pointer; }
+.fp-diag:hover { color: var(--cyan); }
 .fp-pager { flex-wrap: wrap; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .dim { color: var(--lc-text-muted, #888); }
