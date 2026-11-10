@@ -137,15 +137,41 @@
         <span class="m-state">{{ policy.enabled ? '开关 · 开' : '开关 · 关' }}</span>
       </label>
 
-      <!-- 24 小时时间表：停用了就全灰，只有"真会动手"才上色 -->
-      <div class="tl-wrap" :class="{ dimmed: !policy.enabled }">
+      <!-- 24 小时时间表：停用了就全灰，只有"真会动手"才上色。
+           窗口直接在这条上拖（以前只能在下面表单里选 HH:MM，改一次窗口要滚上滚下） -->
+      <div class="tl-wrap" :class="{ dimmed: !policy.enabled, dragging: winDragging }">
         <div class="tl-title">
-          <span class="dim">24 小时检测窗口（鼠标悬停看每个小时）</span>
-          <span class="dim mono">{{ winText() }}</span>
+          <span class="dim">24 小时检测窗口 · 按住条子拖就能划窗口，两端把手微调（15 分钟一档）</span>
+          <span class="tl-ctl">
+            <button v-for="p in WIN_PRESETS" :key="p.label" class="pre-btn" :class="{ on: isPreset(p) }"
+                    :title="`窗口 ${p.start} → ${p.end}`" @click="applyWinPreset(p)">{{ p.label }}</button>
+            <el-popover placement="bottom-end" trigger="click" :width="240" v-model:visible="preciseOpen">
+              <template #reference>
+                <button class="pre-btn" :class="{ on: preciseOpen }" title="精确设定窗口起/止（分钟级表单）">精确</button>
+              </template>
+              <div class="prec">
+                <label>窗口起
+                  <el-time-select v-model="policy.window_start" start="00:00" step="00:15" end="23:45"
+                                  placeholder="00:00" arrow-control />
+                </label>
+                <label>窗口止
+                  <el-time-select v-model="policy.window_end" start="00:15" step="00:15" end="23:45"
+                                  placeholder="09:00" arrow-control />
+                </label>
+                <em class="dim">起点晚于止点 = 跨午夜窗口；要整天请点【全天】（内部记作 00:00 → 24:00）</em>
+              </div>
+            </el-popover>
+            <span class="dim mono">{{ winText() }}</span>
+          </span>
         </div>
-        <div class="tl">
+        <div ref="tlRef" class="tl" @pointerdown="onWinDown">
           <div class="now-lab mono" :style="{ left: `calc(3px + (100% - 6px) * ${nowFrac / 100})` }">现在 {{ nowHM }}</div>
-          <div v-for="i in 24" :key="i" class="cell" :class="cellClass(i - 1)" :title="hourTip(i - 1)"></div>
+          <div v-for="i in 24" :key="i" class="cell" :class="cellClass(i - 1)" :title="winDragging ? '' : hourTip(i - 1)"></div>
+          <!-- 起止把手：微调边界；在格子空白处按下则是重新划一个窗口 -->
+          <div class="hd" data-edge="start" :style="{ left: handleLeft(policy.window_start) }"
+               title="窗口起点 {{ policy.window_start }}（按住左右拖）"></div>
+          <div class="hd" data-edge="end" :style="{ left: handleLeft(policy.window_end) }"
+               title="窗口止点 {{ policy.window_end }}（按住左右拖）"></div>
           <div class="now" :style="{ left: `calc(3px + (100% - 6px) * ${nowFrac / 100})` }" :title="'现在 ' + nowHM"></div>
         </div>
         <div class="tl-x">
@@ -162,32 +188,10 @@
         </div>
       </div>
 
-      <!-- 三个问题分组：什么时候查 / 多久算空闲 / 查到后干什么 -->
+      <!-- 窗口设置已经搬进上方时间轴（拖 + 预设 + 精确弹层），这里只剩两个问题 -->
       <div class="pform" :class="{ dimmed: !policy.enabled }">
         <div class="pgroup">
-          <div class="pg-head"><b>1 · 什么时候检测</b><em class="dim">窗口之外空闲累计清零，进窗口重新计时</em></div>
-          <div class="pg-body">
-            <label class="sw-row">
-              <el-switch v-model="allDay" size="large" />
-              <span class="s-txt"><b>全天检测</b><em class="dim">不设窗口（00:00 → 24:00）</em></span>
-            </label>
-            <label :class="{ off: allDay }">窗口起
-              <el-time-select v-model="policy.window_start" :disabled="allDay" start="00:00" step="00:15"
-                              end="23:45" placeholder="00:00" arrow-control style="width: 100%" />
-            </label>
-            <label :class="{ off: allDay }">窗口止
-              <el-time-select v-model="policy.window_end" :disabled="allDay" start="00:15" step="00:15"
-                              end="23:45" placeholder="09:00" arrow-control style="width: 100%" />
-            </label>
-            <div class="presets">
-              <span class="dim">窗口预设</span>
-              <button v-for="p in WIN_PRESETS" :key="p.label" :class="{ on: isPreset(p) }" @click="applyWinPreset(p)">{{ p.label }}</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="pgroup">
-          <div class="pg-head"><b>2 · 多久算空闲</b><em class="dim">窗口内连续空闲；有负载或退出窗口就清零</em></div>
+          <div class="pg-head"><b>1 · 多久算空闲</b><em class="dim">窗口内连续空闲；有负载或退出窗口就清零</em></div>
           <div class="pg-body">
             <label>连续空闲（分钟）
               <input type="number" min="1" max="1440" v-model.number="policy.idle_minutes" />
@@ -204,7 +208,7 @@
         </div>
 
         <div class="pgroup">
-          <div class="pg-head"><b>3 · 达标后做什么</b><em class="dim">真动手还要主机级【允许自动动作】放行</em></div>
+          <div class="pg-head"><b>2 · 达标后做什么</b><em class="dim">真动手还要主机级【允许自动动作】放行</em></div>
           <div class="pg-body">
             <label>空闲动作
               <el-select v-model="policy.action" style="width: 100%">
@@ -251,18 +255,30 @@
       </div>
 
       <details class="cfg adv">
-        <summary>判定口径与高级项（夜间报告时刻 / 完整判定条件）</summary>
-        <div class="pf-grid adv-grid">
-          <label>夜间报告时刻
+        <summary>判定口径与高级项（夜间功耗报告 / 完整判定条件）</summary>
+
+        <!-- 以前这里只有一个孤零零的下拉框叫「夜间报告时刻」，谁看得懂它管什么：
+             它只管几点生成那张夜间功耗报告，统计区间是写死的一整夜 -->
+        <div class="adv-report">
+          <div class="ar-row">
+            <b>夜间功耗报告 · 几点生成</b>
             <el-time-select v-model="policy.report_at" start="00:00" step="00:05" end="23:55"
-                            placeholder="09:05" arrow-control style="width: 100%" />
-          </label>
+                            placeholder="09:35" arrow-control style="width: 112px" />
+          </div>
+          <p class="dim ar-why">
+            到点自动生成一张【夜间功耗报告】，统计区间固定为<b>前一日 21:00 → 当日 09:30</b>（这一夜机器在干什么、闲了多久、耗了多少电）。
+            这个时刻只决定几点生成，不改变统计区间；到点面板没开着也会在下次启动时补生成，不会整天没有报告。
+          </p>
+          <p class="pf-note warn-text" v-if="reportAtEarly">
+            当前设的 {{ policy.report_at }} 早于统计区间终点 09:30：生成时最后 {{ reportMissMin }} 分钟的数据还没落库，
+            报告会缺这一段。建议改成 09:35 之后再生成。
+          </p>
         </div>
+
         <p class="pf-note dim">
           口径：窗口内连续空闲（CPU ≤ 阈值 且 各 GPU 功耗 &lt; 阈值，可选无真人会话）达到「连续空闲」时长即执行动作；
           未授权主机（未勾选「允许自动动作」）自动降级为 log。离开窗口或负载恢复会立即打断空闲累计。
           上面这张时间表对所有主机共用，会不会真动手由每台主机各自的【允许自动动作】决定（在上方「主机级配置」里）。
-          夜间报告固定统计前一日 21:00 → 当日 09:30，到「报告时刻」自动生成，与策略启停无关。
         </p>
       </details>
     </section>
@@ -344,12 +360,13 @@ const WINDOWS = [
   { s: 2592000, label: '30d' }
 ]
 
-// 常见需求一键设窗（全天用 24:00 作为止点，否则 HH:MM 表达不了整天）
+// 常见需求一键设窗（全天用 24:00 作为止点，否则 HH:MM 表达不了整天）。
+// 标签要短：它们现在挤在时间轴标题行里，长标签会把窗口读数挤下去
 const WIN_PRESETS = [
   { label: '全天', start: '00:00', end: '24:00' },
-  { label: '仅夜间 00:00–09:00', start: '00:00', end: '09:00' },
-  { label: '跨午夜 22:00–06:00', start: '22:00', end: '06:00' },
-  { label: '白天 09:00–21:00', start: '09:00', end: '21:00' }
+  { label: '仅夜间', start: '00:00', end: '09:00' },
+  { label: '跨午夜', start: '22:00', end: '06:00' },
+  { label: '白天', start: '09:00', end: '21:00' }
 ]
 const IDLE_PRESETS = [15, 30, 60, 120, 180]
 
@@ -444,13 +461,9 @@ const winLabel = computed(() =>
 
 // ---------------- 窗口/生效状态（回答"策略到底生效没"）----------------
 
-const allDay = computed({
-  get: () => policy.window_start === '00:00' && policy.window_end === '24:00',
-  set: (v) => {
-    if (v) { policy.window_start = '00:00'; policy.window_end = '24:00' }
-    else if (allDay.value) { policy.window_start = '00:00'; policy.window_end = '09:00' }
-  }
-})
+// 全天 = 00:00 → 24:00（HH:MM 表达不了整天）。现在只有【全天】预设会写它，
+// 所以只读即可（原来配的是下方「全天检测」开关，那个开关已随窗口表单一起移除）
+const allDay = computed(() => policy.window_start === '00:00' && policy.window_end === '24:00')
 
 function hmMin(v) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(v || '').trim())
@@ -498,7 +511,7 @@ function winText() {
 const windowInvalid = computed(() => {
   const s = hmMin(policy.window_start), e = winEndMin()
   if (s == null || e == null) return '窗口时间格式非法（应为 HH:MM，止点可为 24:00）。'
-  if (s === e) return `起止相同（${policy.window_start}→${policy.window_end}）等于永不检测；要全天请勾「全天检测」。`
+  if (s === e) return `起止相同（${policy.window_start}→${policy.window_end}）等于永不检测；要全天请点时间轴上的【全天】预设。`
   return ''
 })
 
@@ -595,6 +608,89 @@ function applyWinPreset(p) {
   policy.window_start = p.start
   policy.window_end = p.end
 }
+
+// ---------------- 直接在时间轴上拖窗口 ----------------
+// 以前只能在下方的 HH:MM 下拉里改，改一次窗口要在表单和预览之间来回滚。
+// 交互约定：
+//   · 在格子上按住拖动 = 划窗口：按下点是起点，拖到哪里就是止点；
+//     往左拖自然得到跨午夜窗口（22:00 → 06:00），不需要额外开关。
+//   · 按住两端的把手 = 微调某一条边，另一个端点不动。
+//   · 步长 15 分钟，与【精确】弹层里的 el-time-select step 一致，避免两边取整打架。
+const tlRef = ref(null)
+const winDragging = ref(false)
+const preciseOpen = ref(false)
+const WIN_STEP = 15
+
+function minsFromEvent(ev) {
+  const el = tlRef.value
+  if (!el) return null
+  const r = el.getBoundingClientRect()
+  const pad = 3                        // .tl 的 padding：格子与把手都画在内边距之内
+  const inner = r.width - pad * 2
+  if (inner <= 0) return null
+  const frac = Math.min(1, Math.max(0, (ev.clientX - r.left - pad) / inner))
+  return Math.round((frac * 1440) / WIN_STEP) * WIN_STEP
+}
+
+function fmtHM(m) {
+  if (m >= 1440) return '24:00'
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+}
+
+function handleLeft(v) {
+  const m = hmMin(v)
+  const f = m === null ? 0 : Math.min(1440, m)
+  return `calc(3px + (100% - 6px) * ${f / 1440})`
+}
+
+function setWinEdge(edge, m) {
+  if (edge === 'start') policy.window_start = fmtHM(Math.min(Math.max(m, 0), 1440 - WIN_STEP))
+  else policy.window_end = fmtHM(Math.min(Math.max(m, WIN_STEP), 1440))
+}
+
+let dragEdge = 'end'
+function onWinMove(ev) {
+  if (!winDragging.value) return
+  const m = minsFromEvent(ev)
+  if (m !== null) setWinEdge(dragEdge, m)
+}
+function onWinUp() {
+  winDragging.value = false
+  window.removeEventListener('pointermove', onWinMove)
+  window.removeEventListener('pointerup', onWinUp)
+}
+function onWinDown(ev) {
+  if (ev.button !== 0) return
+  const m = minsFromEvent(ev)
+  if (m === null) return
+  ev.preventDefault()
+  winDragging.value = true
+  const edge = (ev.target && ev.target.dataset && ev.target.dataset.edge) || ''
+  if (edge) {
+    dragEdge = edge
+    setWinEdge(edge, m)
+  } else {
+    const start = Math.min(m, 1440 - WIN_STEP)
+    policy.window_start = fmtHM(start)
+    dragEdge = 'end'
+    // 只点一下（没拖动）也给一个合法的最小窗口，免得落下「起止相同 = 永不检测」的坑
+    policy.window_end = fmtHM(m === start ? start + WIN_STEP : m)
+  }
+  window.addEventListener('pointermove', onWinMove)
+  window.addEventListener('pointerup', onWinUp)
+}
+
+// 报告统计区间终点固定 09:30（backend/power/report.py 的 WINDOW_END_HM）。
+// 生成时刻早于它，最后那一段样本还没落库 → 报告必然缺一截。
+const REPORT_WIN_END_MIN = 9 * 60 + 30
+const reportAtEarly = computed(() => {
+  const m = hmMin(policy.report_at)
+  return m !== null && m < REPORT_WIN_END_MIN
+})
+const reportMissMin = computed(() => {
+  const m = hmMin(policy.report_at)
+  return m === null ? 0 : REPORT_WIN_END_MIN - m
+})
 
 function stateBadge(x) {
   if (x.suspended) return 'warn'
@@ -795,7 +891,12 @@ watch(() => props.active, (v) => {
   if (v) { load(); startPolling() } else { stopPolling(); reportContent.value = ''; reportDate.value = '' }
 })
 onMounted(() => { if (props.active) load() })
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  stopPolling()
+  // 拖动窗口时监听挂在 window 上，卸载必须摘掉，否则切走 Tab 还在改 policy
+  window.removeEventListener('pointermove', onWinMove)
+  window.removeEventListener('pointerup', onWinUp)
+})
 </script>
 
 <style scoped>
@@ -920,6 +1021,8 @@ onBeforeUnmount(stopPolling)
 .tl {
   display: flex; gap: 2px; height: 30px; padding: 3px; position: relative; margin-top: 16px;
   background: var(--inset-bg); border: 1px solid var(--card-border); border-radius: 7px;
+  cursor: crosshair;            /* 按住就能划窗口 */
+  touch-action: none;           /* 触屏上拖动别被浏览器当成滚页吃掉 */
 }
 .tl .cell { flex: 1; border-radius: 3px; background: rgba(143, 163, 200, 0.10); }
 .tl .cell.on { background: rgba(0, 229, 255, 0.34); box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.65); }
@@ -934,7 +1037,29 @@ onBeforeUnmount(stopPolling)
   position: absolute; top: -15px; transform: translateX(-50%);
   font-size: 10px; color: var(--amber); white-space: nowrap; pointer-events: none;
 }
+/* 窗口起止把手：条上 4px，命中区左右各外扩 6px（不然 4px 根本按不准） */
+.tl .hd {
+  position: absolute; top: -3px; bottom: -3px; width: 4px; margin-left: -2px; z-index: 3;
+  background: var(--cyan); border-radius: 2px; cursor: ew-resize;
+  box-shadow: 0 0 6px rgba(0, 229, 255, 0.55);
+}
+.tl .hd::after { content: ''; position: absolute; left: -6px; right: -6px; top: -3px; bottom: -3px; }
+.tl .hd:hover { background: #fff; }
+.tl-wrap.dragging { user-select: none; }
+.tl-wrap.dragging .tl { cursor: grabbing; }
+.tl-note { margin: 0; font-size: 11px; }
 .tl-x { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-faint); }
+.tl-ctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pre-btn {
+  background: transparent; color: var(--text-dim); border: 1px solid var(--card-border);
+  border-radius: 5px; font-size: 11px; padding: 2px 9px; cursor: pointer; font-family: inherit;
+}
+.pre-btn:hover { color: var(--text); border-color: var(--card-border-hover); }
+.pre-btn.on { color: var(--cyan); border-color: rgba(0, 229, 255, 0.5); background: rgba(0, 229, 255, 0.1); }
+.prec { display: flex; flex-direction: column; gap: 9px; }
+.prec label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+.prec em { font-size: 11px; font-style: normal; line-height: 1.5; }
+.prec :deep(.el-time-select) { width: 100%; }
 .tl-legend { display: flex; gap: 14px; flex-wrap: wrap; }
 .tl-legend b { color: var(--amber); }
 .lg { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim); }
@@ -987,8 +1112,6 @@ onBeforeUnmount(stopPolling)
 /* 授权状态胶囊：把「有没有放行自动动作」写成可读结论，而不是一个 13px 的原生勾 */
 .sw-state { flex: none; font-size: 11px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--card-border); color: var(--text-faint); }
 .sw-state.ok { color: var(--green); border-color: rgba(0, 255, 157, 0.35); background: rgba(0, 255, 157, 0.08); }
-.pf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 16px; }
-.pf-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
 input[type='number'], input[type='text'] {
   background: var(--inset-bg); border: 1px solid var(--card-border); border-radius: 6px;
   padding: 6px 8px; font-size: 13px; color: var(--text); font-family: inherit;
@@ -998,18 +1121,16 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .warn-text { color: var(--amber); }
 
 /* EP 控件在本主题下的贴合（EP 变量已由 ctl-theme.css 统一，这里只调尺寸） */
-.pf-grid :deep(.el-select), .pf-grid :deep(.el-time-select) { width: 100%; }
-.pf-grid :deep(.el-input__wrapper) { background: var(--inset-bg); box-shadow: 0 0 0 1px var(--card-border) inset; }
 .pg-body :deep(.el-select), .pg-body :deep(.el-time-select) { width: 100%; }
 /* EP 2.9 的 select 外壳是 .el-select__wrapper（旧规则只写 .el-input__wrapper，一直没命中，
    导致这几个下拉在暗色主题下发灰、跟卡片不是一个底色） */
-.pform :deep(.el-select__wrapper), .pf-grid :deep(.el-select__wrapper) {
+.pform :deep(.el-select__wrapper), .prec :deep(.el-select__wrapper) {
   background: var(--inset-bg); box-shadow: 0 0 0 1px var(--card-border) inset; min-height: 32px; border-radius: 6px;
 }
-.pform :deep(.el-select__wrapper.is-focused), .pf-grid :deep(.el-select__wrapper.is-focused) { box-shadow: 0 0 0 1px var(--cyan) inset; }
-.pform :deep(.el-select__wrapper.is-disabled), .pf-grid :deep(.el-select__wrapper.is-disabled) { background: transparent; box-shadow: 0 0 0 1px var(--card-border) inset; }
-.pform :deep(.el-select__selected-item), .pf-grid :deep(.el-select__selected-item) { color: var(--text); font-size: 13px; }
-.pform :deep(.el-select__placeholder), .pf-grid :deep(.el-select__placeholder) { color: var(--text-faint); }
+.pform :deep(.el-select__wrapper.is-focused), .prec :deep(.el-select__wrapper.is-focused) { box-shadow: 0 0 0 1px var(--cyan) inset; }
+.pform :deep(.el-select__wrapper.is-disabled), .prec :deep(.el-select__wrapper.is-disabled) { background: transparent; box-shadow: 0 0 0 1px var(--card-border) inset; }
+.pform :deep(.el-select__selected-item), .prec :deep(.el-select__selected-item) { color: var(--text); font-size: 13px; }
+.pform :deep(.el-select__placeholder), .prec :deep(.el-select__placeholder) { color: var(--text-faint); }
 
 /* 手动操作：紧贴策略卡，避免"按钮在哪"的寻宝游戏 */
 .manual {
@@ -1024,8 +1145,12 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .btn.danger { background: rgba(255, 93, 93, 0.12); color: var(--red, #ff5d5d); border-color: rgba(255, 93, 93, 0.35); }
 .btn.danger:hover:not(:disabled) { background: rgba(255, 93, 93, 0.2); color: #ff8585; }
 
-/* 高级项折叠 */
-.adv-grid { margin-top: 12px; }
+/* 夜间功耗报告：说明 + 生成时刻 + 「设太早会缺一截」的实时警告 */
+.adv-report { display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; }
+.ar-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ar-row b { font-size: 13px; color: var(--text); }
+.ar-why { margin: 0; font-size: 12px; line-height: 1.65; }
+.ar-why b { color: var(--text); }
 
 /* 主机级配置 */
 .cfg { margin-top: 14px; border-top: 1px dashed var(--card-border); padding-top: 10px; }

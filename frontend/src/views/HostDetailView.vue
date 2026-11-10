@@ -16,7 +16,9 @@
       @update:mode="setMode"
     />
 
-    <div v-if="!engineOnline && !sshOk" class="banner-danger">主机不可达（{{ engineDisplay }} 离线 + SSH 断开）· 若已按空闲策略挂起/关机，可在 <router-link class="banner-link" :to="'/host/' + props.id + '?tab=power'">功耗 Tab</router-link> 发 WOL 唤醒</div>
+    <!-- 唤醒入口已经在顶栏（TopBar 的【唤醒】），这里不再把人支使到功耗 Tab：
+         横幅就在顶栏下面，跳 Tab 属于让人绕一圈回到原地 -->
+    <div v-if="!engineOnline && !sshOk" class="banner-danger">主机不可达（{{ engineDisplay }} 离线 + SSH 断开）· 若已按空闲策略挂起/关机，用右上角【唤醒】发 WOL</div>
 
     <!-- 平级 Tab：监控 / 服务（?tab=service 可深链） -->
     <nav ref="tabsRef" class="tabs">
@@ -457,7 +459,16 @@ const ctxUsedVal = computed(() => {
 const ctxLevel = computed(() => alertLevel(alerts.value, 'ctx'))
 const ctxBarSub = computed(() => {
   const c = ctx.value
-  if (c.used === null || c.used === undefined) return '等待任务结束'
+  if (c.used === null || c.used === undefined) {
+    // 「等待任务结束」只对 llama.cpp 有意义（占用从任务日志来）；其余引擎没上报就是没上报，
+    // 不该统一甩一句等待任务结束。
+    // 但「没上报 token 数」≠「没上报」：vLLM 只给 gpu_cache_usage_perc 这种百分比，
+    // 顶栏已经退回百分比了，这里也不能装成什么都不知道。
+    if (c.pct !== null && c.pct !== undefined) {
+      return `占用 ${c.pct.toFixed(1)}%（该引擎只报百分比，不报 token 数）`
+    }
+    return eng.value.online ? '该引擎未上报占用' : '引擎离线'
+  }
   if (c.kind === 'kv') {
     // KV 池语义（仿 free -h）：主数=可用余量；副行说清驻留性质、命中率与准入失败累计。
     // 空闲（running=0）时可断言驻留全是可回收缓存；运行中引擎不暴露活跃/缓存拆分，
@@ -1019,8 +1030,7 @@ onBeforeUnmount(() => {
   text-align: center;
   animation: dangerPulse 1.2s infinite;
 }
-.banner-danger .banner-link { color: var(--cyan); text-decoration: none; }
-.banner-danger .banner-link:hover { text-decoration: underline; }
+
 .gauge-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

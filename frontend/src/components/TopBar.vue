@@ -223,18 +223,31 @@ watch([() => props.hostName, () => st.value.gen, () => st.value.prompt], () => {
 }, { immediate: true })
 onBeforeUnmount(() => { tabTitle.value = null })   // 回门户：标题退回全局速度
 
+// 上下文芯片：能拿到剩余/总量就报「剩/总」；拿不到 token 数但引擎给了百分比
+// （vLLM 只有 gpu_cache_usage_perc，没有页数）就退回百分比——手上有数却显示「—」
+// 是显示层的锅，不是引擎的锅。两个都没有才真的是未知。
 const ctxText = computed(() => {
   const s = st.value
   const r = num(s.ctxRemain)
-  return r === null ? '—' : `${fmtTokens(r)}/${fmtTokens(s.ctxTotal)}`
+  const t = num(s.ctxTotal)
+  if (r !== null && t !== null) return `${fmtTokens(r)}/${fmtTokens(t)}`
+  const p = num(s.ctxPct)
+  if (p !== null) return `${p}%`
+  return '—'
 })
 const ctxTip = computed(() => {
   const s = st.value
   const r = num(s.ctxRemain)
-  if (r === null) return '等待任务结束'
-  return `剩余 ${fmtTokens(r)} · 已用 ${fmtTokens(s.ctxUsed)} (${num(s.ctxPct) === null ? '—' : s.ctxPct}%)`
+  const t = num(s.ctxTotal)
+  const p = num(s.ctxPct)
+  if (r !== null && t !== null) {
+    return `剩余 ${fmtTokens(r)} · 已用 ${fmtTokens(s.ctxUsed)} (${p === null ? '—' : p}%)`
+  }
+  if (p !== null) return `已用 ${p}% —— 该引擎只报占用百分比，不报 token 数（vLLM 的 gpu_cache_usage_perc）`
+  return s.online ? '该引擎未上报上下文占用' : offlineText.value
 })
-const ctxLevel = computed(() => (num(st.value.ctxRemain) === null ? 'off' : alertLevel(alerts.value, 'ctx')))
+const ctxLevel = computed(() => (num(st.value.ctxRemain) === null && num(st.value.ctxPct) === null
+  ? 'off' : alertLevel(alerts.value, 'ctx')))
 
 const dotClass = computed(() => {
   if (props.engineOnline && props.sshOk) return 'online'

@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS power_policy (
   idle_minutes INTEGER NOT NULL DEFAULT 180,
   action TEXT NOT NULL DEFAULT 'log',
   check_sessions INTEGER NOT NULL DEFAULT 1,
-  report_at TEXT NOT NULL DEFAULT '09:05'
+  report_at TEXT NOT NULL DEFAULT '09:35'
+    -- 09:35 而不是 09:05：报告统计区间固定 D-1 21:00 → D 09:30（report.py WINDOW_END_HM），
+    -- 生成时刻早于 09:30 就必然缺最后那一段的样本
 );
 CREATE TABLE IF NOT EXISTS power_host_config (
   mid TEXT PRIMARY KEY,
@@ -156,7 +158,7 @@ class PowerStore:
         if action not in ACTIONS:
             raise ValueError("action 必须是 %s" % "/".join(ACTIONS))
         check_sess = 1 if d.get("check_sessions") else 0
-        report_at = str(d.get("report_at", "09:05"))
+        report_at = str(d.get("report_at", "09:35"))
         parse_hhmm(report_at)
         with self._lock:
             self._conn.execute(

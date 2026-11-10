@@ -119,7 +119,8 @@ METRICS_0158_IDLE = {
     "requests": list(METRICS_0158["requests"]),
 }
 SLOTS_BUSY = [{"id": 0, "n_ctx": 262144, "is_processing": True, "n_prompt_tokens": 107984}]
-# 空闲槽照样报 n_prompt_tokens：实测 state=idle 时仍是上一段对话的 126812，不是当前占用
+# 空闲槽照样报 n_prompt_tokens：实测 state=idle 时仍是 126812，那是该槽驻留对话的 prompt
+# 数（conversation_cache parked=2），与下方槽位明细显示的是同一个值
 SLOTS_IDLE_STALE = [{"id": 0, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 126812}]
 
 
@@ -334,58 +335,76 @@ def test_ctx_does_not_drop_when_a_slot_goes_busy():
 
 
 def test_0158_metrics_without_live_slots_backfills_from_slow_slots():
-    """0.1.58 的 /metrics 不给槽位汇总 → 用 /slots 的活跃槽补上，别再显示「—」。"""
+    """0.1.58 的 /metrics 不给槽位汇总 → 用 /slots + live 聚合补上，别再显示「—」。"""
     http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158, slots=SLOTS_BUSY)
     e = _engine(http)
     asyncio.run(e._fast_cycle())
     assert e.state["ctx"]["used"] is None          # /slots 还没采到，此时确实不知道
     asyncio.run(e._slow_cycle())
+    asyncio.run(e._fast_cycle())                   # 稳态：快采带 live 聚合
     ctx = e.state["ctx"]
-    assert ctx["used"] == 107984
+    assert ctx["used"] == 107984 + 120             # live.prompt_total + generated（含已生成）
     assert ctx["total"] == 262144
     assert ctx["pct"] == 41.2
-    assert ctx["remaining"] == 154160
+    assert ctx["remaining"] == 154040
     assert e.state["requests"]["running"] == 1
     assert e.state["requests"]["prefilling"] is None   # /slots 无 state 字段 → 不猜
     blk = e.snapshot_block({}, 95.6, 0.0, "metrics")
-    assert blk["kv"]["used"] == 107984                 # SglangStateCard 那张条也得有数
+    assert blk["kv"]["used"] == 108104                 # SglangStateCard 那张条也得有数
     assert blk["queue"]["running"] == 1
 
 
-def test_idle_engine_does_not_invent_ctx_from_stale_slot_row():
-    """空闲槽的 n_prompt_tokens 是对话残留：只能报 running=0，不能画出 48% 幽灵占用。"""
+def test_idle_slot_reports_parked_conversation_not_blank():
+    """空闲槽照样报 n_prompt_tokens：那是该槽驻留对话的 prompt 数（conversation_cache parked），
+    下方槽位明细显示的就是它。顶栏留「—」会让人以为采集坏了。"""
     http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158_IDLE, slots=SLOTS_IDLE_STALE)
     e = _engine(http)
     asyncio.run(e._fast_cycle())
     asyncio.run(e._slow_cycle())
-    assert e.state["ctx"]["used"] is None
-    assert e.state["requests"]["running"] == 0
+    ctx = e.state["ctx"]
+    assert ctx["used"] == 126812
+    assert ctx["pct"] == 48.4
+    assert ctx["remaining"] == 135332
+    assert e.state["requests"]["running"] == 0       # 空闲：没有活跃槽，但驻留照报
+
+
+def test_zero_live_aggregate_does_not_erase_parked_context():
+    """空闲时 live.prompt_total 实测是 None；万一引擎改成报 0，也不能把槽位里驻留的
+    对话抹成 0%——顶栏必须和下方槽位明细同一个数，否则又是「有数却显示没有」。"""
+    metrics = dict(METRICS_0158_IDLE)
+    metrics["live"] = dict(METRICS_0158_IDLE["live"], prompt_total=0, prompt_tokens=0)
+    http = FakeHttp(health=HEALTH_OK, metrics=metrics, slots=SLOTS_IDLE_STALE)
+    e = _engine(http)
+    asyncio.run(e._slow_cycle())
+    asyncio.run(e._fast_cycle())
+    assert e.state["ctx"]["used"] == 126812
+    assert e.state["ctx"]["pct"] == 48.4
 
 
 def test_backfilled_values_follow_slots_instead_of_freezing():
     """兜底值每轮重算：第一版用 `is None` 守卫，空闲时写死的 running=0 会永久冻结，
-    槽位开跑后「运行中」还是 0，ctx 也一直挂着上次忙时的旧值。"""
+    槽位开跑后「运行中」还是 0。"""
     http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158_IDLE, slots=SLOTS_IDLE_STALE)
     e = _engine(http)
     asyncio.run(e._fast_cycle())
     asyncio.run(e._slow_cycle())
     assert e.state["requests"]["running"] == 0
-    assert e.state["ctx"]["used"] is None
 
     http.metrics = METRICS_0158                 # 引擎开跑（/slots 只有慢采会更新，30s 一次）
     http.slots = SLOTS_BUSY
     asyncio.run(e._fast_cycle())
     assert e.state["requests"]["running"] == 0  # 槽位表还是上一轮的慢采结果
     asyncio.run(e._slow_cycle())
+    asyncio.run(e._fast_cycle())
     assert e.state["requests"]["running"] == 1
-    assert e.state["ctx"]["used"] == 107984
+    assert e.state["ctx"]["used"] == 107984 + 120
 
-    http.metrics = METRICS_0158_IDLE            # 又空了
+    http.metrics = METRICS_0158_IDLE            # 又空了：占用退回驻留值，running 归 0
     http.slots = SLOTS_IDLE_STALE
     asyncio.run(e._slow_cycle())
+    asyncio.run(e._fast_cycle())
     assert e.state["requests"]["running"] == 0
-    assert e.state["ctx"]["used"] is None
-    assert e.state["ctx"]["pct"] is None
+    assert e.state["ctx"]["used"] == 126812
 
 
 def test_engine_reported_summary_is_never_overridden():

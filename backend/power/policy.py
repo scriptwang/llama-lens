@@ -166,9 +166,11 @@ class PowerScheduler:
         report_at_min = parse_hhmm(policy["report_at"])
         cur_min = now_local.hour * 60 + now_local.minute
         today = now_local.strftime("%Y-%m-%d")
-        # >= 而不是 ==：报告窗口（D-1 21:00 → D 09:30）在 report_at 之前就已闭合，
-        # 所以 report_at 之后任何时刻补生成都是正确的。用 == 等于把当天的报告
-        # 押在"面板正好活着且正好跑过那一分钟"上——09:05 前后重启一次，那天就永远没报告。
+        # >= 而不是 ==：用 == 等于把当天的报告押在"面板正好活着且正好跑过那一分钟"上
+        # ——report_at 前后重启一次，那天就永远没有报告。窗口（D-1 21:00 → D 09:30）在
+        # report_at 之后补生成的时刻早已闭合，补出来的内容与准点生成一致（save_report 幂等）。
+        # 注意 report_at 必须 ≥ 09:30，否则生成时最后那一段（09:30 之前）的样本还没落库：
+        # 默认值已改为 09:35，UI 侧对早于 09:30 的设置会给警告。
         # 同日重复生成由 save_report 的 ON CONFLICT(date) upsert 兜底，不会堆重复行。
         if cur_min >= report_at_min and self._last_report_date != today:
             self._last_report_date = today
