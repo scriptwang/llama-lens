@@ -219,13 +219,20 @@ const phaseClass = computed(() => {
 })
 const cardClass = computed(() => (phase.value === 'decoding' && props.online ? 'active' : ''))
 
-// 解码进度 / ETA（n_remain > 0 表示设了上限；-1/0 为不限）
-const nRemain = computed(() => {
-  const s = activeSlot.value
-  const n = s && s.n_remain
-  return typeof n === 'number' && n > 0 ? n : null
+// 解码进度 / ETA。`n_remain` 是引擎自报的键，三态必须分清：
+//   >0    = 这次请求设了 token 上限 → 能算进度和 ETA
+//   -1 / 0 = 引擎明说「不限」
+//   缺失   = 这个引擎压根不报（sglang / basalt / strata 的 /slots 里没有这个键）——
+//            这时替它显示「不限」是在替引擎撒谎，得显示「未知」
+const nRemainRaw = computed(() => {
+  const n = activeSlot.value ? activeSlot.value.n_remain : null
+  return typeof n === 'number' ? n : null
 })
-const nRemainText = computed(() => (nRemain.value === null ? '不限' : fmtNum(nRemain.value)))
+const nRemain = computed(() => (nRemainRaw.value !== null && nRemainRaw.value > 0 ? nRemainRaw.value : null))
+const nRemainText = computed(() => {
+  if (nRemainRaw.value === null) return '未知'
+  return nRemain.value === null ? '不限' : fmtNum(nRemain.value)
+})
 const genProgress = computed(() => {
   if (nRemain.value === null) return null
   const d = state.value.n_decoded || 0
