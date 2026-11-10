@@ -72,6 +72,11 @@ class FakeClient:
     async def __aexit__(self, *a):
         return False
 
+    async def aclose(self):
+        # httpx.AsyncClient 有这个契约方法，适配器 EngineAdapter.close() 会调它。
+        # 假件少了这个方法，测出来的就是"假件不完整"，不是产品行为。
+        return None
+
     def stream(self, method, url, json=None):
         self.calls += 1
         assert url.endswith("/v1/chat/completions")
