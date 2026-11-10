@@ -145,6 +145,10 @@ class Settings:
     port: int = _resolve_port()
     db_path: str = str(_get("LLAMACTL_DB_PATH", _server.get("db_path"), str(DATA_DIR / "llama_ctl.db")))
     ssh_timeout: int = int(_get("LLAMACTL_SSH_TIMEOUT", _server.get("ssh_timeout"), 10))
+    # 操作审计（session_logs）保留天数：0 = 永久保留。审计行没人看的时候只剩体积，
+    # 默认 90 天后自动清（启动后的写入路径上每 6h 清一次，不额外起定时任务）。
+    session_logs_retention_days: int = int(
+        _get("LLAMACTL_SESSION_LOGS_RETENTION_DAYS", _server.get("session_logs_retention_days"), 90))
     auth_enabled: bool = str(_get("LLAMACTL_AUTH_ENABLED", _server.get("auth_enabled"), "true")).lower() != "false"
     admin_user: str = str(_get("LLAMACTL_ADMIN_USER", _server.get("admin_user"), "admin"))
     admin_password: str = str(_get("LLAMACTL_ADMIN_PASSWORD", _server.get("admin_password"), ""))

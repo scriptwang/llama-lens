@@ -1,6 +1,8 @@
 import logging
 import sqlite3
 import threading
+import time
+from typing import Optional
 
 from .config import settings
 
@@ -296,6 +298,20 @@ def _migrate_drop_legacy_addr(conn) -> int:
     return moved
 
 
+def _cleanup_orphan_chat_sessions(conn) -> int:
+    """删掉 host_id 已经不在 hosts.mid 里的聊天记录。
+
+    chat_sessions.host_id 存的是 mid（TEXT），没有外键约束：删主机时如果不清，这些会话就
+    变成选不到的孤儿——试玩 Tab 是按现有主机列会话的，行还在库里占空间、还在被备份，但界面上
+    永远看不到。删除主机现在会顺带清（routers/hosts.py: delete_host），这里兜住历史遗留与
+    中途崩溃的缺口。必须在 mid 补号之后跑，否则会把刚补出来的 mid 当孤儿。
+    """
+    cur = conn.execute(
+        "DELETE FROM chat_sessions WHERE host_id NOT IN"
+        " (SELECT mid FROM hosts WHERE mid IS NOT NULL AND mid <> '')")
+    return cur.rowcount or 0
+
+
 def init_db() -> None:
     conn = get_conn()
     with _lock:
@@ -314,6 +330,9 @@ def init_db() -> None:
         idx = [r["name"] for r in conn.execute("PRAGMA index_list(hosts)").fetchall()]
         if "idx_hosts_mid" not in idx:
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_hosts_mid ON hosts(mid)")
+        orphans = _cleanup_orphan_chat_sessions(conn)
+        if orphans:
+            log.info("chat_sessions: 清掉 %d 条主机已不存在的聊天记录（界面上再也选不到）", orphans)
         conn.commit()
 
 
@@ -340,3 +359,32 @@ def log_action(host_id, user: str, action: str, service_name: str = "", detail: 
         "INSERT INTO session_logs (host_id, user, action, service_name, detail, ip) VALUES (?,?,?,?,?,?)",
         (host_id, user, action, service_name, detail, ip),
     )
+    _maybe_prune_session_logs()
+
+
+# 操作审计保留期：这行表只在被人看的时候有用，「谁在什么时候点了重启」两年后既没人查也不能查，
+# 只剩体积。默认 90 天，config.yaml 的 server.session_logs_retention_days 可改，0 = 永久保留。
+_last_prune_ts = 0.0
+PRUNE_MIN_INTERVAL_S = 6 * 3600      # 审计写入很频繁，清理不必每次都跑
+
+
+def prune_session_logs(days: Optional[int] = None) -> int:
+    """删掉超过保留期的操作审计；返回删除行数（0 = 无需清理或已关闭）。"""
+    days = int(settings.session_logs_retention_days if days is None else days)
+    if days <= 0:
+        return 0
+    cur = execute("DELETE FROM session_logs WHERE created_at < datetime('now', ?)",
+                  ("-%d days" % days,))
+    return cur.rowcount or 0
+
+
+def _maybe_prune_session_logs() -> None:
+    global _last_prune_ts
+    now = time.time()
+    if now - _last_prune_ts < PRUNE_MIN_INTERVAL_S:
+        return
+    _last_prune_ts = now
+    n = prune_session_logs()
+    if n:
+        log.info("session_logs: 清理 %d 条超过 %d 天的操作审计", n,
+                 settings.session_logs_retention_days)

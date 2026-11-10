@@ -543,16 +543,32 @@ def connectivity_test(host_id: int, request: Request, user: str = Depends(get_cu
 
 @router.delete("/{host_id}")
 async def delete_host(host_id: int, request: Request, user: str = Depends(get_current_user)):
+    """删主机：主机行 + 挂在它 mid 上的从属数据一起删。
+
+    `chat_sessions.host_id` 与 `power_host_config.mid` 都是 TEXT 中键，不是外键，SQLite 不会级联。
+    只删 hosts 行的话这两份东西就变成选不到的孤儿：聊天记录永远躺在库里占空间，功耗配置
+    （WOL MAC、功率模型、动作授权）在下一次同名 mid 复用时还会悄悄生效。
+    `session_logs.host_id` 是 FK ON DELETE SET NULL——故意留着，审计要能追到已删除的主机。
+    """
     row = get_host_row(host_id)
+    mid = (row["mid"] or "").strip()
     await apply_monitor_async(request, "stop", row)
     pool.close_host(host_id)
+    chat_removed = db.execute("DELETE FROM chat_sessions WHERE host_id = ?", (mid,)).rowcount if mid else 0
+    power_removed = False
+    power_store = getattr(request.app.state, "power_store", None)
+    if mid and power_store is not None:
+        power_removed = power_store.delete_host_config(mid)
     db.log_action(
         host_id, user, "delete_host", "",
-        json.dumps({"host": row["host"], "port": row["port"]}, ensure_ascii=False),
+        json.dumps({"host": row["host"], "port": row["port"],
+                    "chat_sessions": chat_removed, "power_config": power_removed},
+                   ensure_ascii=False),
         request.client.host if request.client else "",
     )
     db.execute("DELETE FROM hosts WHERE id = ?", (host_id,))
-    return ok({"deleted": host_id})
+    return ok({"deleted": host_id, "chat_sessions_removed": chat_removed,
+               "power_config_removed": power_removed})
 
 
 @router.post("/{host_id}/poweroff")

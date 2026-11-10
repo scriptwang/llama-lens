@@ -13,6 +13,8 @@ server:
   admin_user: root          # 管理员用户名（env LLAMACTL_ADMIN_USER）
   admin_password: 123456      # 初始管理员密码，仅首次启动（users 表为空）生效（env LLAMACTL_ADMIN_PASSWORD）
   ssh_timeout: 10            # SSH 命令超时秒数（env LLAMACTL_SSH_TIMEOUT）
+  session_logs_retention_days: 90   # 操作审计（谁在何时重启/改配置）保留天数，0 = 永久保留
+                                    # （env LLAMACTL_SESSION_LOGS_RETENTION_DAYS）
   # jwt_secret: ""           # JWT 签名密钥；留空则用 data/jwt.secret 自动生成（env LLAMACTL_JWT_SECRET）
   # fernet_key: ""           # 凭证加密密钥；留空则用 data/fernet.key 自动生成（env LLAMACTL_FERNET_KEY）
 

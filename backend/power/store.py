@@ -199,6 +199,19 @@ class PowerStore:
                 list(clean.values()) + [mid])
             self._conn.commit()
 
+    def delete_host_config(self, mid: str) -> bool:
+        """删主机时一并清掉它的功耗配置。
+
+        `power_host_config.mid` 是 TEXT 主键，跟 hosts 之间没有外键级联；不删的后果不是
+        「多一行难看」：WOL MAC、广播地址、功率模型、动作授权都按 mid 存，同名 mid 再建一次
+        主机就会继承上一台的配置（换了网卡还照旧往旧 MAC 发 magic packet）。
+        power_actions 是审计流水，保留。返回是否真删掉一行。
+        """
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM power_host_config WHERE mid=?", (mid,))
+            self._conn.commit()
+        return bool(cur.rowcount)
+
     # ------------------------------------------------------------------
     # 动作审计
     # ------------------------------------------------------------------
