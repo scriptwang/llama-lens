@@ -111,15 +111,20 @@ echo ==PIDMETA==
 # 单元名不靠表单猜：/proc/<pid>/cgroup 写什么就是什么；表单填了则以表单为准。
 SVC={systemd_unit_q}
 CG=""
+EXE=""
 if [ -n "$PID" ]; then
   echo "PID:$PID"
   cat /proc/$PID/comm 2>/dev/null
   tr '\0' '\n' < /proc/$PID/cmdline 2>/dev/null | head -n 1
   CG=$(grep -m1 -e '/system.slice/' -e '/system\.scope/' /proc/$PID/cgroup 2>/dev/null)
+  # /proc/<pid>/exe 是内核记的绝对路径：argv[0] 可以是相对/被改写，这个不会。
+  # 新建服务向导要往 ExecStart 填绝对路径，只有这个可靠。
+  EXE=$(readlink /proc/$PID/exe 2>/dev/null || true)
 fi
 if [ -z "$SVC" ]; then
   SVC=${{CG##*/}}
 fi
+printf 'EXE:%s\n' "$EXE"
 printf 'CG:%s\n' "$CG"
 printf 'SVC:%s\n' "$SVC"
 printf 'PSRC:%s\n' "$PSRC"
@@ -525,11 +530,16 @@ def parse_pidmeta(section: str) -> Dict[str, Any]:
 
     身份不由表单猜，而是 OS 侧按引擎端口反查得到：
       pid / psrc（port|name|cmdline|argv0，怎么找到这个 pid 的）
-      comm / argv0（内核进程名、可执行文件）
+      comm / argv0 / exe（内核进程名、argv[0]、/proc/<pid>/exe 的绝对路径）
       cgroup / unit（该进程真正归属的 systemd 单元）
+
+    exe 与 argv0 的差别：argv[0] 是进程自己写的（可以是 ./foo、也可以被改名），
+    exe 是内核记录的绝对路径，且已解析符号链接。二者不等价：venv 启动时
+    argv0=/share/AI/basalt/.venv/bin/python，而 exe=/usr/bin/python3.12——照 exe 起服务会丢 venv。
+    所以新建服务向导优先照 argv0（绝对路径时），只有它是相对/被改名时才退回 exe。
     """
     out: Dict[str, Any] = {"pid": None, "psrc": "", "comm": "", "argv0": "",
-                           "cgroup": "", "unit": ""}
+                           "exe": "", "cgroup": "", "unit": ""}
     bare: List[str] = []
     for line in section.splitlines():
         s = line.strip()
@@ -537,6 +547,8 @@ def parse_pidmeta(section: str) -> Dict[str, Any]:
             continue
         if s.startswith("PID:"):
             out["pid"] = _i(s[4:], None)
+        elif s.startswith("EXE:"):
+            out["exe"] = s[4:].strip()
         elif s.startswith("CG:"):
             out["cgroup"] = s[3:].strip()
         elif s.startswith("SVC:"):

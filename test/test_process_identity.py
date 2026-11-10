@@ -35,6 +35,7 @@ def _cfg(**kw):
 PIDMETA = """PID:4242
 strata-host
 /opt/strata/bin/strata-host
+EXE:/opt/strata/bin/strata-host
 CG:0::/system.slice/strata-iq3-2p.service
 SVC:strata-iq3-2p.service
 PSRC:port"""
@@ -45,9 +46,24 @@ def test_parse_pidmeta_reads_where_identity_came_from():
     assert ident["pid"] == 4242
     assert ident["comm"] == "strata-host"
     assert ident["argv0"] == "/opt/strata/bin/strata-host"
+    # exe 来自 /proc/<pid>/exe：内核记的绝对路径，新建服务向导的 ExecStart 用它
+    assert ident["exe"] == "/opt/strata/bin/strata-host"
     assert ident["unit"] == "strata-iq3-2p.service"
     assert ident["psrc"] == "port"
     assert ident["unit_source"] == "cgroup"
+
+
+def test_parse_pidmeta_relative_argv0_is_not_mistaken_for_a_path():
+    """argv[0] 可以是 ./foo 或被改名；exe 才是绝对路径。二者不能混用。"""
+    ident = parse_pidmeta("PID:7\nbasalt\n./basalt-host\nEXE:/share/AI/basalt/bin/basalt-host\n")
+    assert ident["argv0"] == "./basalt-host"
+    assert ident["exe"] == "/share/AI/basalt/bin/basalt-host"
+
+
+def test_parse_pidmeta_missing_exe_is_harmless():
+    """无权限读 /proc/<pid>/exe（非属主）时不能编造路径。"""
+    ident = parse_pidmeta("PID:7\nbasalt\n./basalt-host\nEXE:\n")
+    assert ident["exe"] == ""
 
 
 def test_parse_pidmeta_empty_section_is_harmless():
@@ -101,6 +117,9 @@ def test_port_lookup_finds_the_process_listening_on_the_port():
         assert ident["pid"] == os.getpid(), sec["PIDMETA"]
         assert ident["psrc"] == "port"
         assert ident["comm"]                                    # 本进程名
+        # exe 是内核记的绝对路径（新建服务向导把它写进 ExecStart）：这里就是跑测试的 python
+        assert ident["exe"].startswith("/") and os.path.exists(ident["exe"])
+        assert "python" in os.path.basename(ident["exe"])
         # 同一个 pid 也喂给了进程指标段（P:<pid>），不是只喂给身份段
         assert sec["PROC"].strip().startswith("P:%d" % os.getpid())
     finally:
