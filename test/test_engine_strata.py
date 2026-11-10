@@ -19,7 +19,9 @@ import copy
 import types
 
 from backend.engine.spec import SRC_JSON, get_spec
-from backend.engine.strata import BasaltEngine, StrataEngine, merge_slot_rows, slot_held_tokens
+from backend.engine.strata import (
+    BasaltEngine, StrataEngine, merge_slot_rows, slot_draft_totals, slot_held_tokens,
+)
 
 # 2026-11-09 2080ai /health 原样（免鉴权）
 HEALTH_OK = (True, 200, {
@@ -477,6 +479,36 @@ def test_basalt_prefill_state_gives_running_and_prefilling():
     assert q["prefilling"] == 1
     assert e.state["ctx"]["used"] == 80618      # live.prompt_tokens 与槽位 ctx_used 同源
     assert e.state["ctx"]["pct"] == 30.8
+
+
+def test_basalt_mtp_is_on_and_must_not_display_as_unknown():
+    """tvai 上 MTP 是开着的（engine.spec=4 / mtp_max=4，/slots 计数 832/619 还在涨），
+    但 /metrics 没有 totals，接受率以前只能留 null → MTP 卡片显示「—」，
+    等于把在跑的功能判了死刑。计数在 /slots 里，就去那儿取。"""
+    http = FakeHttp(health=BASALT_HEALTH, metrics=METRICS_BASALT_IDLE,
+                    slots=SLOTS_BASALT_IDLE, props={"total_slots": 1})
+    e = _engine(http, "basalt")
+    asyncio.run(e._fast_cycle())      # 填 spec_blk 的 num_draft_tokens / mtp_max
+    asyncio.run(e._slow_cycle())      # /slots 的 drafts_* 在这里
+    spec = e.state["speculative"]
+    assert spec["draft_tokens"] == 832 and spec["accepted_tokens"] == 619
+    assert spec["accept_rate"] == 0.744        # 619/832 累计口径（跨两次采样的窗口差分会假 >100%）
+    assert spec["kind"] == "mtp"               # 前端按 kind==='mtp' 门控卡片与趋势图
+    assert e.state["slots"][0]["speculative"] is True   # 槽位卡「投机解码」不再显示「—」
+    asyncio.run(e._fast_cycle())              # 快采每秒重建槽行，标记必须在快采侧也补上
+    assert e.state["slots"][0]["speculative"] is True
+    assert e.state["speculative"]["accept_rate"] == 0.744
+    assert e.ring_extras() == {"mtp_acceptance": 0.744}  # 趋势图有数据可画
+
+
+def test_slot_draft_totals_tells_mirrored_from_independent():
+    """多槽时无法自证 drafts_* 是每槽独立还是引擎级镜像：两侧数值各自完全相同按镜像取一份
+    （求和会翻倍、接受率假低一半），否则按各槽求和。单槽时两条路等价。"""
+    assert slot_draft_totals([{"drafts_offered": 100, "drafts_accepted": 60},
+                              {"drafts_offered": 100, "drafts_accepted": 60}]) == (100, 60)
+    assert slot_draft_totals([{"drafts_offered": 100, "drafts_accepted": 60},
+                              {"drafts_offered": 40, "drafts_accepted": 30}]) == (140, 90)
+    assert slot_draft_totals([{"n_ctx": 262144}]) == (None, None)
 
 
 def test_basalt_running_follows_live_summary_not_stale_slot_rows():

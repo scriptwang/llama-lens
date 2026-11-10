@@ -29,8 +29,10 @@ Basalt（github.com/jesdga95/basalt）README 明说 fork 自 Strata（Niko1221/S
   requests / swap，**没有 totals / conversation_cache / requests_kept / time**
   （累计计数器与缓存块换名或消失：`totals` 窗口差分那一套在 Basalt 上取不到，
   生成速度退回引擎自报的 `live.tok_s`，预填充退回 `live.prefill_tok_s_mean`；
-  缓存命中率 / MTP 接受率因为没有 totals 而是 null——但 Basalt 的 /slots 里有逐槽累计
-  drafts_offered/drafts_accepted（实测 832/619），要用它得另立基线，尚未做）；
+  缓存命中率因为没有 reused / prompt 累计而保持 null；MTP 接受率改从 /slots 的
+  逐槽 drafts_offered / drafts_accepted 取（实测同一快照 832/619 → 74.4%），
+  且**只用同一次快照的比值**——实测这两个计数会回落（832/619 → 390/335），
+  不是单调累计，立基线做差分会算出负数或 >100%）；
 - live = {state, load, queued, slots:{total,active,queue_depth}, queue, prompt_tokens,
   generated, elapsed_s, tok_s, prefill_tok_s_mean}：slots 是**汇总对象**不是逐槽数组，
   而且只有 prompt_tokens（没有 prompt_total / prompt_read）；
@@ -199,6 +201,40 @@ def merge_slot_rows(metrics_slots: List[Dict[str, Any]],
         if held is not None and n_ctx:
             row["ctx_pct"] = round(held / n_ctx * 100.0, 2)
     return [rows[i] for i in sorted(order)]
+
+
+def slot_draft_totals(rows: List[Dict[str, Any]]) -> Tuple[Optional[int], Optional[int]]:
+    """把 /slots 的 drafts_offered / drafts_accepted 汇总成引擎级累计值。
+
+    Basalt 0.3.0 只有一个服务槽，看不出这两个计数是"每槽独立"还是"引擎级镜像"，
+    所以按可自证的方式处理：多行且两侧数值各自完全相同 → 判为镜像只取一份
+    （求和会把它翻倍、接受率假低一半），否则按各槽求和。只有一行时两条路等价。
+    """
+    offs = [_as_int(r.get("drafts_offered")) for r in rows if isinstance(r, dict)]
+    accs = [_as_int(r.get("drafts_accepted")) for r in rows if isinstance(r, dict)]
+    offs = [v for v in offs if v is not None]
+    accs = [v for v in accs if v is not None]
+    if not offs or not accs:
+        return None, None
+    if len(offs) > 1 and len(set(offs)) == 1 and len(accs) > 1 and len(set(accs)) == 1:
+        return offs[0], accs[0]
+    return sum(offs), sum(accs)
+
+
+def mark_speculative(rows: List[Dict[str, Any]], num_draft: Optional[int],
+                     mtp_max: Optional[int]) -> None:
+    """把「投机解码开着」抄进每个槽行——SlotTable 的「投机解码」一行读的是槽行里的布尔位，
+    而 Strata/Basalt 的槽里没有这个位，开关在 engine.spec / mtp_max 上
+    （llama.cpp 侧同样是把引擎级 params.speculative 抄进槽行，口径一致）。
+
+    每次重建槽行后都要调用：快采每秒 merge 会重新生成槽行，只在慢采侧写会被冲掉
+    （2026-11-10 实测踩过——API 里 speculative 又变回 null）。
+    """
+    if not (num_draft or mtp_max):
+        return
+    for row in rows:
+        if isinstance(row, dict):
+            row["speculative"] = True
 
 
 def fill_from_slot_rows(st: Dict[str, Any], live: Dict[str, Any],
@@ -478,6 +514,13 @@ class StrataEngine(EngineAdapter):
 
         # --- 槽位明细：/metrics 快采 + /slots 慢采合并 ---
         st["slots"] = merge_slot_rows(slots_view, self._slot_api)
+        # 槽位卡「投机解码」那一行读的是槽行里的布尔位，而 Strata/Basalt 的槽里没有这个位；
+        # 开关在 engine.spec / mtp_max 上（llama.cpp 侧同样是把引擎级 params.speculative 抄进
+        # 槽行，口径一致）。必须放在这里而不是慢采里：快采每秒重建槽行，慢采写的标记会被冲掉
+        # （2026-11-10 就踩过，实测 API 里 speculative 又变回 null）。
+        mark_speculative(st["slots"],
+                         _as_int(engine.get("spec")) or _as_int(spec_blk.get("num_draft_tokens")),
+                         _as_int(engine.get("mtp_max")) or _as_int(spec_blk.get("mtp_max")))
         # prefilling 的退路：Basalt 0.3.0 的 live.slots 是 {total,active,queue_depth}
         # 这种汇总（不是逐槽数组，所以上面 slots_view 是空），但它的 /slots 每行都带
         # state=idle/prefill/…。慢采最长 30s 一次，值可能滞后，仍然好过永远「—」。
@@ -625,6 +668,27 @@ class StrataEngine(EngineAdapter):
             # 1 秒后的快采会自动升级到 live 聚合（含已生成的 output）
             fill_from_slot_rows(self.state, {}, self._metrics_has_running,
                                 self._metrics_has_slots)
+            # 投机解码接受率：Basalt 0.3.0 的 /metrics 没有 totals（所以那套窗口差分全取不到），
+            # 但 /slots 每行都带 drafts_offered / drafts_accepted（2026-11-10 实测 tvai 832/619
+            # 且随流量上涨，engine.spec=4 / mtp_max=4）。以前只用 totals，于是 MTP 明明开着，
+            # 卡片却显示「—」——功能被显示层判了死刑。
+            # 只用同一次快照里的比值，不做跨采样窗口差分：实测这两个计数会回落
+            # （2026-11-10 同一槽 832/619 → 390/335），说明它们不是开机以来单调累计，
+            # 跨两次独立响应相减既可能负、也可能出现 accepted 增量 > offered 增量（>100%）。
+            # 口径提醒：Basalt 还有 lookup=3（n-gram 起草），这两个计数混算了 MTP 与 lookup 草稿，
+            # 严格说是「投机接受率」；kind 仍按 mtp 走前端卡片与趋势图（那里按 mtp 门控显示）。
+            off, acc = slot_draft_totals(self._slot_api)
+            spec_blk = self.state["speculative"]
+            if off is not None and acc is not None and off > 0:
+                spec_blk["draft_tokens"] = off
+                spec_blk["accepted_tokens"] = acc
+                spec_blk["accept_rate"] = round(acc / off, 4)
+                if not spec_blk.get("kind"):
+                    spec_blk["kind"] = "mtp"
+            # 槽行是这次慢采刚重建的，标记要重新补一遍（快采侧也会补，两边都补才不被冲掉）
+            mark_speculative(self.state["slots"],
+                             _as_int(spec_blk.get("num_draft_tokens")),
+                             _as_int(spec_blk.get("mtp_max")))
 
     # ------------------------------------------------------------------
     def speeds(self) -> Tuple[float, float, str]:
