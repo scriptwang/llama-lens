@@ -176,7 +176,11 @@ SPECS: Dict[str, EngineSpec] = {
         default_port=8080,
         # 依据 jesdga95/basalt@main 源码（README 明说 fork 自 Strata）：serve/handler.py 路由 =
         # /health /api/health /metrics /slots /props /status /v1/models /models /v1/status；
-        # serve/service.py::metrics 形态同 Strata。/health 的 service=basalt 为免凭据自证。
+        # /health 的 service=basalt 为免凭据自证。
+        # 注意：路由同源 ≠ 返回同形。2026-11-10 11:07 实抓 tvai（Basalt 0.3.0）：
+        # /metrics 没有 totals / conversation_cache，live.slots 是 {total,active,queue_depth}
+        # 汇总而非逐槽数组，但 /slots 比 Strata 多 ctx_used / state / drafts_*。
+        # 逐键差异见 strata.py 模块 docstring，适配器按「谁给了用谁」取数。
         probe=Probe(path="/health", json_field="status", json_equals="ok"),
         info=Probe(path="/v1/models"),
         ctx_kind=CTX_KIND_CTX,

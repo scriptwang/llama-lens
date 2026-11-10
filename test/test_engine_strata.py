@@ -123,6 +123,42 @@ SLOTS_BUSY = [{"id": 0, "n_ctx": 262144, "is_processing": True, "n_prompt_tokens
 # 数（conversation_cache parked=2），与下方槽位明细显示的是同一个值
 SLOTS_IDLE_STALE = [{"id": 0, "n_ctx": 262144, "is_processing": False, "n_prompt_tokens": 126812}]
 
+# --- Basalt 0.3.0：2026-11-10 11:06–11:07 tvai.lan:8080 实抓（hardware/history 等无关块略去）
+# 路由与 Strata 同源，返回却不同形：/metrics 没有 totals/conversation_cache，
+# live.slots 是 {total,active,queue_depth} 汇总对象；/slots 反而多 ctx_used/state/drafts_*。
+BASALT_HEALTH = (True, 200, {
+    "status": "ok", "max_context": 262144,
+    "model": "5070TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S",
+    "images": True, "api_key": True, "loaded": True, "service": "basalt",
+})
+BASALT_ENGINE = {"model": "5070TI-Qwen3.8-Flash-Next GSQ-RCO IQ3_S", "max_context": 262144,
+                 "version": "0.3.0", "context": 262144, "kv": "int8", "kv_resident": 0,
+                 "spec": 4, "mtp_max": 4, "lookup": 3, "arena_mib": 48711}
+SLOTS_BASALT_IDLE = [{"id": 0, "n_ctx": 262144, "is_processing": False, "state": "idle",
+                      "api": None, "model": None, "tok_s": 0.0, "generated": 0,
+                      "max_tokens": None, "prompt_tokens": 0, "prefill_done": 0,
+                      "reused": None, "ttft_s": None, "draft_len": None,
+                      "ctx_used": 80550, "drafts_offered": 832, "drafts_accepted": 619}]
+SLOTS_BASALT_PREFILL = [dict(SLOTS_BASALT_IDLE[0], is_processing=True, state="prefill",
+                             api="openai", max_tokens=32768, prompt_tokens=80618,
+                             ctx_used=80618)]
+METRICS_BASALT_IDLE = {
+    "engine": dict(BASALT_ENGINE),
+    "live": {"state": "idle", "load": None, "queued": 0,
+             "slots": {"total": 1, "active": 0, "queue_depth": 0}, "queue": [],
+             "prompt_tokens": None, "generated": None, "elapsed_s": None,
+             "tok_s": None, "prefill_tok_s_mean": None},
+    "requests": [], "models": [],
+}
+METRICS_BASALT_PREFILL = {
+    "engine": dict(BASALT_ENGINE),
+    "live": {"state": "reading", "load": None, "queued": 0,
+             "slots": {"total": 1, "active": 1, "queue_depth": 0}, "queue": [],
+             "prompt_tokens": 80618, "generated": 0, "elapsed_s": 0.2,
+             "tok_s": None, "prefill_tok_s_mean": None},
+    "requests": [], "models": [],
+}
+
 
 class FakeEvents:
     def __init__(self):
@@ -405,6 +441,52 @@ def test_backfilled_values_follow_slots_instead_of_freezing():
     asyncio.run(e._fast_cycle())
     assert e.state["requests"]["running"] == 0
     assert e.state["ctx"]["used"] == 126812
+
+
+def test_basalt_reports_ctx_from_slots_ctx_used():
+    """Basalt 0.3.0 的 /slots 用 ctx_used 报占用（Strata 那边叫 n_prompt_tokens）。
+    2026-11-10 的 bug：merge_slot_rows 的 /slots 侧只抄 n_ctx / n_prompt_tokens，
+    ctx_used 直接被丢掉，于是它一边推理顶栏一边显示「上下文 —」。"""
+    http = FakeHttp(health=BASALT_HEALTH, metrics=METRICS_BASALT_IDLE,
+                    slots=SLOTS_BASALT_IDLE, props={"total_slots": 1})
+    e = _engine(http, "basalt")
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    ctx = e.state["ctx"]
+    assert ctx["used"] == 80550
+    assert ctx["pct"] == 30.7
+    assert ctx["remaining"] == 181594
+    row = e.state["slots"][0]
+    # 槽位卡「上下文占用」那一行吃的是 ctx_used + ctx_pct，ctx_pct 只有 llama.cpp 侧在算，
+    # 这里不补就会永远显示「—」（分子分母都是引擎自己给的，不算造数）
+    assert row["ctx_used"] == 80550 and row["ctx_pct"] == 30.73
+    assert row["n_prompt_tokens"] == 0          # Basalt 空闲时 prompt_tokens 就是 0，别外推
+
+
+def test_basalt_prefill_state_gives_running_and_prefilling():
+    """Basalt 的 live.slots 是 {total,active,queue_depth} 汇总（不是逐槽数组），
+    逐槽 state 只在 /slots 有 → prefilling 必须从槽位状态退回计数，不能永远「—」。"""
+    http = FakeHttp(health=BASALT_HEALTH, metrics=METRICS_BASALT_PREFILL,
+                    slots=SLOTS_BASALT_PREFILL, props={"total_slots": 1})
+    e = _engine(http, "basalt")
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    asyncio.run(e._fast_cycle())
+    q = e.state["requests"]
+    assert q["running"] == 1
+    assert q["prefilling"] == 1
+    assert e.state["ctx"]["used"] == 80618      # live.prompt_tokens 与槽位 ctx_used 同源
+    assert e.state["ctx"]["pct"] == 30.8
+
+
+def test_strata_without_slot_state_keeps_prefilling_unknown():
+    """Strata 0.1.58 的 /slots 没有 state → prefilling 保持 None，不能猜成 0。"""
+    http = FakeHttp(health=HEALTH_OK, metrics=METRICS_0158_IDLE, slots=SLOTS_IDLE_STALE)
+    e = _engine(http)
+    asyncio.run(e._fast_cycle())
+    asyncio.run(e._slow_cycle())
+    asyncio.run(e._fast_cycle())
+    assert e.state["requests"]["prefilling"] is None
 
 
 def test_engine_reported_summary_is_never_overridden():

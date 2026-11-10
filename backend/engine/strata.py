@@ -22,10 +22,25 @@
 - 不存在（404，勿照抄 sglang）：/v1/loads、/get_server_info
 - 鉴权：Authorization: Bearer <api_key>；401 体 {"error":{"type":"authentication_error",…}}
 
-Basalt（github.com/jesdga95/basalt）README 明说 fork 自 Strata（Niko1221/Strata），serve 层同源：
-路由与 /metrics 形态一致（读其 serve/handler.py GET 路由表 + serve/service.py::metrics，
-2026-11-09），差别是 /health 的 service=basalt、多 loading/percent/swap（模型热切换中）。
-故两型共用本适配器，差别只在规格（spec.SPECS）与显示名。
+Basalt（github.com/jesdga95/basalt）README 明说 fork 自 Strata（Niko1221/Strata），serve 层同源，
+故两型共用本适配器。但**别把「同源」读成「同形」**：2026-11-10 11:07 在 tvai.lan:8080
+（Basalt 0.3.0）实抓，差别足够咬人——
+- /metrics 顶层 = best / engine / hardware / hardware_static / history / live / models /
+  requests / swap，**没有 totals / conversation_cache / requests_kept / time**
+  （累计计数器与缓存块换名或消失：`totals` 窗口差分那一套在 Basalt 上取不到，
+  生成速度退回引擎自报的 `live.tok_s`，预填充退回 `live.prefill_tok_s_mean`；
+  缓存命中率 / MTP 接受率因为没有 totals 而是 null——但 Basalt 的 /slots 里有逐槽累计
+  drafts_offered/drafts_accepted（实测 832/619），要用它得另立基线，尚未做）；
+- live = {state, load, queued, slots:{total,active,queue_depth}, queue, prompt_tokens,
+  generated, elapsed_s, tok_s, prefill_tok_s_mean}：slots 是**汇总对象**不是逐槽数组，
+  而且只有 prompt_tokens（没有 prompt_total / prompt_read）；
+- /slots 反而比 Strata 详细：{id,n_ctx,is_processing,state,api,model,tok_s,generated,
+  max_tokens,prompt_tokens,prefill_done,reused,ttft_s,draft_len,**ctx_used**,
+  drafts_offered,drafts_accepted}。ctx_used 就是该槽的上下文占用（实测空闲 80550、
+  开跑时 80618，与 live.prompt_tokens 同源），state 里有 prefill → prefilling 也能给。
+结论：两家按「哪家给了哪个键就用哪个键」取数，缺的留 None，不做跨家外推。
+（2026-11-10 的 bug 就是把这句当常识：merge_slot_rows 只抄 n_ctx/n_prompt_tokens，
+Basalt 自报的 ctx_used 被丢掉，面板上「上下文」永远「—」。）
 
 速度口径（关键：别把缓存命中算成速度）：
 - totals = 开机以来累计（requests / prompt_tokens / reused / output_tokens /
@@ -124,10 +139,31 @@ def merge_slot_rows(metrics_slots: List[Dict[str, Any]],
         if idx is None:
             continue
         row = touch(idx)
-        for key in ("n_ctx", "n_prompt_tokens"):
-            v = _as_int(s.get(key))
-            if v is not None:
-                row[key] = v
+        v = _as_int(s.get("n_ctx"))
+        if v is not None:
+            row["n_ctx"] = v
+        # /slots 的键名两家不一样：Strata 0.1.58 只给 n_prompt_tokens；
+        # Basalt 0.3.0 给 prompt_tokens + ctx_used + state（2026-11-10 11:07 实抓 tvai：
+        # 空闲槽 ctx_used=80550、开跑时 prompt_tokens=ctx_used=80618、state=prefill）。
+        # 以前这里只抄 n_ctx / n_prompt_tokens，等于把 Basalt 自报的占用直接丢掉，
+        # 结果是它一边跑 prefill 一边在顶栏显示「上下文 —」。
+        pt = _as_int(s.get("n_prompt_tokens"))
+        if pt is None:
+            pt = _as_int(s.get("prompt_tokens"))
+        if pt is not None:
+            row["n_prompt_tokens"] = pt
+        gn = _as_int(s.get("n_decoded"))
+        if gn is None:
+            gn = _as_int(s.get("generated"))
+        if gn:
+            row["n_decoded"] = gn
+        held = _as_int(s.get("ctx_used"))
+        if held is None and (pt or gn):
+            held = (pt or 0) + (gn or 0)
+        if held is not None:
+            row["ctx_used"] = held
+        if s.get("state") is not None:
+            row["state"] = s.get("state")
         if s.get("is_processing") is not None:
             row["is_processing"] = bool(s.get("is_processing"))
 
@@ -154,6 +190,14 @@ def merge_slot_rows(metrics_slots: List[Dict[str, Any]],
             v = _as_float(s.get(key))
             if v is not None:
                 row[dst] = v
+    # 每槽占用百分比：SlotTable 的「上下文占用」一行等的是 ctx_pct，
+    # 而 ctx_pct 只有 llama.cpp 侧在算（pollers/llama_api.py:232），
+    # 这里不补就会常年显示「—」——分子分母都是引擎自己给的，不算造数。
+    for row in rows.values():
+        n_ctx = row.get("n_ctx")
+        held = row.get("ctx_used")
+        if held is not None and n_ctx:
+            row["ctx_pct"] = round(held / n_ctx * 100.0, 2)
     return [rows[i] for i in sorted(order)]
 
 
@@ -177,7 +221,8 @@ def fill_from_slot_rows(st: Dict[str, Any], live: Dict[str, Any],
        那是该槽驻留对话的 prompt 数（conversation_cache parked=2，可续用），不是垃圾残值；
        面板下方的槽位明细本来就在显示同一个数，顶栏留「—」只会让人以为采集坏了。
     分母用 engine.context（= n_ctx），与槽位的 n_ctx 同一口径。
-    prefilling 需要 reading/decoding 状态，/slots 没有该字段，所以继续不猜（保持 None）。
+    prefilling：Strata 0.1.58 的 /slots 没有状态字段，不猜（保持 None）；
+    Basalt 0.3.0 的 /slots 有 state（实测 idle/prefill），由调用处按槽位状态计数。
     """
     rows = [s for s in (st.get("slots") or []) if isinstance(s, dict)]
     active = [s for s in rows if s.get("is_processing")]
@@ -193,7 +238,7 @@ def fill_from_slot_rows(st: Dict[str, Any], live: Dict[str, Any],
         # 单槽：live 的聚合就是那一个请求，含正在生成的 output，比 30s 慢采的槽表新。
         # 只在这个聚合真有值时用它：实测空闲时它是 None，万一引擎改成报 0，
         # 也不该把槽位表里驻留着的对话抹成 0%（那正是「有数却显示没有」那类假象）。
-        pt = _as_int(live.get("prompt_total"))
+        pt = _as_int(live.get("prompt_total")) or _as_int(live.get("prompt_tokens"))
         if pt:
             used = pt + (_as_int(live.get("generated")) or 0)
     if used is None and rows:
@@ -405,6 +450,15 @@ class StrataEngine(EngineAdapter):
 
         # --- 槽位明细：/metrics 快采 + /slots 慢采合并 ---
         st["slots"] = merge_slot_rows(slots_view, self._slot_api)
+        # prefilling 的退路：Basalt 0.3.0 的 live.slots 是 {total,active,queue_depth}
+        # 这种汇总（不是逐槽数组，所以上面 slots_view 是空），但它的 /slots 每行都带
+        # state=idle/prefill/…。慢采最长 30s 一次，值可能滞后，仍然好过永远「—」。
+        # Strata 0.1.58 的 /slots 没有 state，那里保持 None，不猜。
+        if not slots_view:
+            states = [s.get("state") for s in st["slots"]
+                      if isinstance(s, dict) and s.get("state")]
+            if states:
+                req["prefilling"] = sum(1 for x in states if x in ("reading", "prefill"))
         # 本轮引擎自己给了哪些汇总值，决定了 /slots 兜底能不能越权（见 fill_from_slot_rows）
         self._metrics_has_running = live.get("running") is not None
         self._metrics_has_slots = bool(slots_view)
