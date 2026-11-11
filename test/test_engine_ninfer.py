@@ -293,9 +293,11 @@ def test_cache_hit_rate_window_then_cumulative():
     e._apply_metrics(parse(METRICS_2))
     # Δreused 2000 / (Δreused 2000 + Δevaluated 2000)
     assert e.state["cache_hit_rate"] == 0.5
+    assert e.state["cache_hit_source"] == "counters"
     e._apply_metrics(parse(METRICS_3))          # 无新完成 → 累计比值
     # 28544346 / (28544346 + 1395450)
     assert e.state["cache_hit_rate"] == 0.9534
+    assert e.state["cache_hit_source"] == "totals"
 
 
 def test_kv_exhausted_delta_is_admission_harm_signal():
@@ -317,6 +319,7 @@ def test_snapshot_block_exposes_cache_fields():
     e._apply_metrics(parse(METRICS_2))
     b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
     assert b["cache_hit_rate"] == 0.5
+    assert b["cache_hit_source"] == "counters"
     assert b["ctx"]["exhausted_delta"] == 0 and b["kv"]["exhausted_delta"] == 0
 
 

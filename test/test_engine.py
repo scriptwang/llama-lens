@@ -156,6 +156,7 @@ def test_sglang_apply_loads():
     assert st["gen_speed_tps"] == 20.0
     assert st["prompt_speed_tps"] == 0.0     # 首次无差分
     assert st["cache_hit_rate"] == 0.85
+    assert st["cache_hit_source"] == "engine_reported"   # 引擎自报值取采样均值，不是差分
     assert st["utilization"] == 0.75
     assert st["speculative"]["accept_length"] == 3.2
     assert st["memory"]["weight_gb"] == 20.0

@@ -294,7 +294,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { useHostStream } from '../stream'
 import { totalSpeed as globalSpeed } from '../speed'
-import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs } from '../utils'
+import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs, cacheHitTag } from '../utils'
 import { chartTheme } from '../theme'
 import { useEngineCaps } from '../composables/useEngineCaps'
 import TopBar from '../components/TopBar.vue'
@@ -506,7 +506,10 @@ const ctxBarSub = computed(() => {
     if (running === 0) parts.push(`缓存 ${fmtTokens(c.used)} 可回收`)
     else parts.push(`驻留 ${fmtTokens(c.used)}（含活跃）`)
     const hit = eng.value.cache_hit_rate
-    if (hit !== null && hit !== undefined) parts.push(`命中 ${(hit * 100).toFixed(1)}%`)
+    if (hit !== null && hit !== undefined) {
+      const tag = cacheHitTag(eng.value.cache_hit_source)
+      parts.push(`命中 ${(hit * 100).toFixed(1)}%${tag ? `（${tag}）` : ''}`)
+    }
     const ex = c.exhausted_total
     parts.push(`准入失败 ${ex === null || ex === undefined ? '—' : ex}`)
     return parts.join(' · ')

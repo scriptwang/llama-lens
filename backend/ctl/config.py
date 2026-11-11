@@ -149,6 +149,10 @@ class Settings:
     # 默认 90 天后自动清（启动后的写入路径上每 6h 清一次，不额外起定时任务）。
     session_logs_retention_days: int = int(
         _get("LLAMACTL_SESSION_LOGS_RETENTION_DAYS", _server.get("session_logs_retention_days"), 90))
+    # 空闲终端会话（tmux）自动回收天数：0 = 关闭。判定四条见 ctl/terminal_reaper.py，
+    # 只动 llama- 前缀、只动无人连接且 pane 停在 shell 的、只动建了超过这个天数的。
+    terminal_idle_reap_days: int = int(
+        _get("LLAMACTL_TERMINAL_IDLE_REAP_DAYS", _server.get("terminal_idle_reap_days"), 7))
     auth_enabled: bool = str(_get("LLAMACTL_AUTH_ENABLED", _server.get("auth_enabled"), "true")).lower() != "false"
     admin_user: str = str(_get("LLAMACTL_ADMIN_USER", _server.get("admin_user"), "admin"))
     admin_password: str = str(_get("LLAMACTL_ADMIN_PASSWORD", _server.get("admin_password"), ""))

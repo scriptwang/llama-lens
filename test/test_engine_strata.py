@@ -573,6 +573,96 @@ def test_cache_hit_rate_from_totals_window():
     e._apply_metrics(METRICS_IDLE, 0.0)
     e._apply_metrics(METRICS_BUSY, 2.0)
     assert e.state["cache_hit_rate"] == round(66410 / 67453, 4)
+    assert e.state["cache_hit_source"] == "counters"
+
+
+def test_cache_hit_zero_reuse_stays_in_counters_tier():
+    """这一轮 prompt 涨了但一次没复用：就是 0，不能跳去借累计值把面板刷好看。"""
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    busy = dict(METRICS_BUSY,
+                totals=dict(METRICS_BUSY["totals"], reused=METRICS_IDLE["totals"]["reused"]))
+    e._apply_metrics(busy, 2.0)
+    assert e.state["cache_hit_rate"] == 0.0
+    assert e.state["cache_hit_source"] == "counters"
+
+
+def test_cache_hit_falls_back_to_requests_window_without_baseline():
+    """首轮没有差分基线 → 用 requests[] 在时间窗内的 Σreused/Σprompt_tokens。"""
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    assert e.state["cache_hit_rate"] == round(66410 / 67453, 4)
+    assert e.state["cache_hit_source"] == "requests"
+
+
+def test_requests_window_anchors_at_the_newest_row():
+    """窗口锚在最新一行的 time（引擎时钟），跨窗的旧请求不进分母。"""
+    old = dict(METRICS_IDLE["requests"][0], time=1794200000.0,
+               reused=9000, prompt_tokens=90000)      # 651s 前，出窗
+    new = dict(METRICS_IDLE["requests"][0], time=1794200651.9,
+               reused=50, prompt_tokens=100)
+    e = _engine()
+    e._apply_metrics(dict(METRICS_IDLE, requests=[old, new]), 0.0)
+    assert e.state["cache_hit_rate"] == round(50 / 100, 4)
+    assert e.state["cache_hit_source"] == "requests"
+
+
+def test_idle_engine_keeps_last_requests_instead_of_clearing():
+    """引擎空闲时窗口里剩的就是最近那几条旧请求：值仍然成立（所以前端标签是
+    「近期请求」而不是「刚刚两分钟」）。锚引擎时钟而非采集端 now，才不会因为
+    两边时钟差把命中率清成未知。"""
+    old = dict(METRICS_IDLE["requests"][0], time=1794100000.0, reused=100, prompt_tokens=200)
+    e = _engine()
+    e._apply_metrics(dict(METRICS_IDLE, requests=[old]), 10 ** 9)   # 采集端时间比它晚一天
+    assert e.state["cache_hit_rate"] == 0.5
+    assert e.state["cache_hit_source"] == "requests"
+
+
+def test_cache_hit_falls_back_to_cumulative_totals():
+    """requests[] 里没有 reused 键（另一版自报口径）→ 退到 totals 累计值。"""
+    rows = [{k: v for k, v in r.items() if k != "reused"} for r in METRICS_IDLE["requests"]]
+    e = _engine()
+    e._apply_metrics(dict(METRICS_IDLE, requests=rows), 0.0)
+    assert e.state["cache_hit_rate"] == round(61165863 / 62490571, 4)
+    assert e.state["cache_hit_source"] == "totals"
+
+
+def test_cache_hit_falls_back_to_slots_api_for_basalt():
+    """Basalt 0.3.0 的 /metrics 顶层没有 totals/conversation_cache：只剩 /slots 自报的比值。"""
+    e = _engine(etype="basalt")
+    e._slot_api = [dict(SLOTS_BASALT_PREFILL[0], reused=60000)]
+    e._apply_metrics(METRICS_BASALT_IDLE, 0.0)
+    assert e.state["cache_hit_rate"] == round(60000 / 80618, 4)
+    assert e.state["cache_hit_source"] == "slots"
+
+
+def test_cache_hit_unknown_when_engine_reports_no_cache_keys():
+    """2026-11-11 复采 tvai：/slots 的 reused 至今是 null，四档全空 → 保持未知，不编数。"""
+    e = _engine(etype="basalt")
+    e._slot_api = [dict(SLOTS_BASALT_PREFILL[0])]      # reused: None
+    e._apply_metrics(METRICS_BASALT_IDLE, 0.0)
+    assert e.state["cache_hit_rate"] is None
+    assert e.state["cache_hit_source"] is None
+
+
+def test_cache_hit_does_not_keep_a_stale_number():
+    """换引擎/换版本后键没了：清成未知，不能继续挂上一轮那个百分比。"""
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    assert e.state["cache_hit_rate"] is not None
+    e._apply_metrics(METRICS_BASALT_IDLE, 3.0)
+    assert e.state["cache_hit_rate"] is None
+    assert e.state["cache_hit_source"] is None
+
+
+def test_cache_hit_source_is_exported_in_the_engine_block():
+    e = _engine()
+    e._apply_metrics(METRICS_IDLE, 0.0)
+    e._apply_metrics(METRICS_BUSY, 2.0)
+    block = e.build_block({}, 80.0, 1200.0, "engine")
+    assert block["cache_hit_source"] == "counters"
+    assert block["cache_hit_rate"] == round(66410 / 67453, 4)
 
 
 def test_ring_extras_uses_mtp_acceptance_series_unscaled():

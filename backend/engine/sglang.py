@@ -87,6 +87,7 @@ class SglangEngine(EngineAdapter):
             "requests": {"running": None, "waiting": None, "max_running": None},
             "kv": {"used": None, "total": None, "pct": None, "remaining": None},
             "cache_hit_rate": None,
+            "cache_hit_source": None,      # engine_reported：/health 自报值的采样均值
             "utilization": None,
             "speculative": {
                 "algorithm": None,
@@ -293,6 +294,7 @@ class SglangEngine(EngineAdapter):
             "remaining": max(0, total - used) if total else None,
         }
         st["cache_hit_rate"] = round(sum(hits) / len(hits), 4) if hits else None
+        st["cache_hit_source"] = "engine_reported" if hits else None
         st["utilization"] = round(sum(utils) / len(utils), 4) if utils else None
         if accepts:
             st["speculative"]["accept_length"] = round(accepts[0], 2)
@@ -392,6 +394,7 @@ class SglangEngine(EngineAdapter):
             "requests": dict(st["requests"]),
             "kv": dict(st["kv"]),
             "cache_hit_rate": st["cache_hit_rate"],
+            "cache_hit_source": st.get("cache_hit_source"),
             "utilization": st["utilization"],
             "speculative": dict(st["speculative"]),
             "memory": dict(st["memory"]),

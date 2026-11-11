@@ -214,6 +214,17 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
         app.state.power = power_scheduler
         app.state.power_store = power_store
 
+        # 空闲终端会话回收：终端会话名存在浏览器 localStorage，换浏览器 / 清缓存之后，
+        # 远端那批 llama-* tmux 会话就再没人引用，只会一直堆在主机上（判定与护栏见
+        # ctl/terminal_reaper.py 的 docstring）。
+        terminal_reaper = None
+        try:
+            from .ctl.terminal_reaper import TerminalReaper
+            terminal_reaper = TerminalReaper()
+        except Exception:
+            log.exception("终端会话回收初始化失败，空闲终端会话不会自动清理")
+        app.state.terminal_reaper = terminal_reaper
+
         # 启动时从历史 DB 回填环形缓冲：容器重启后内存缓冲为空，短窗口（≤1h）
         # 否则只能看到重启后的数据。回填最近 1h，消除缺口（一次性、启动前完成）。
         if history_store is not None:
@@ -225,9 +236,13 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
         await registry.start()
         if power_scheduler is not None:
             await power_scheduler.start()
+        if terminal_reaper is not None:
+            await terminal_reaper.start()
         try:
             yield
         finally:
+            if terminal_reaper is not None:
+                await terminal_reaper.stop()
             if power_scheduler is not None:
                 await power_scheduler.stop()
             if power_store is not None:

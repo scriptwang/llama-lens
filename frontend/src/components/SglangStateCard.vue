@@ -31,8 +31,9 @@
       </div>
 
       <div class="kv-grid">
-        <div class="kv">
-          <span class="k">缓存命中率</span><span class="v mono">{{ cacheHitText }}</span>
+        <div class="kv" :title="cacheHitTitle">
+          <span class="k">缓存命中率</span><span class="v mono">{{ cacheHitText }}<span
+            v-if="cacheHitTagText" class="dim small"> {{ cacheHitTagText }}</span></span>
         </div>
         <div class="kv">
           <span class="k">投机接受长度</span><span class="v mono">{{ acceptText }}</span>
@@ -68,7 +69,7 @@
 
 <script setup>
 import { computed } from 'vue'
-import { fmtNum, alertLevel } from '../utils'
+import { fmtNum, alertLevel, cacheHitTag, cacheHitTip } from '../utils'
 
 const props = defineProps({
   engine: { type: Object, default: () => ({}) },
@@ -127,6 +128,13 @@ const cacheHitText = computed(() => {
   if (v === null) return '—'
   return (v <= 1 ? v * 100 : v).toFixed(1) + '%'
 })
+// 口径标注：同一个「命中率」在不同引擎可能是窗口差分 / 开机累计 / 上一条任务自报，
+// 后端取到哪一档就写进 engine.cache_hit_source，前端只翻译，不猜。
+const cacheHitTagText = computed(() => {
+  if (cacheHit.value === null) return ''
+  return cacheHitTag(e.value.cache_hit_source)
+})
+const cacheHitTitle = computed(() => cacheHitTip(e.value.cache_hit_source))
 const acceptText = computed(() => {
   const a = spec.value.accept_length
   return a === null || a === undefined ? '—' : `${a.toFixed(2)} tok/step`

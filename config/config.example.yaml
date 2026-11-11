@@ -15,6 +15,9 @@ server:
   ssh_timeout: 10            # SSH 命令超时秒数（env LLAMACTL_SSH_TIMEOUT）
   session_logs_retention_days: 90   # 操作审计（谁在何时重启/改配置）保留天数，0 = 永久保留
                                     # （env LLAMACTL_SESSION_LOGS_RETENTION_DAYS）
+  terminal_idle_reap_days: 7        # 空闲 tmux 终端会话自动回收天数，0 = 关闭自动回收
+                                    # （env LLAMACTL_TERMINAL_IDLE_REAP_DAYS）。只杀 llama- 前缀、
+                                    # 无人连接、pane 停在 shell、且建了超过这个天数的会话
   # jwt_secret: ""           # JWT 签名密钥；留空则用 data/jwt.secret 自动生成（env LLAMACTL_JWT_SECRET）
   # fernet_key: ""           # 凭证加密密钥；留空则用 data/fernet.key 自动生成（env LLAMACTL_FERNET_KEY）
 

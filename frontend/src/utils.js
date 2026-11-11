@@ -38,6 +38,27 @@ export function fmtTokens(n) {
   return String(Math.round(n))
 }
 
+// ---------------- 缓存命中率口径 ----------------
+// 「命中率 96%」在不同引擎里根本不是一回事：有的是一次采集周期的差分，有的是开机
+// 以来的累计，有的是上一条请求自报。后端取到哪一档就把档名写进 engine.cache_hit_source，
+// 前端只翻译成人话；字段缺失（旧后端）就不加标注，不替引擎猜口径。
+const CACHE_HIT_SRC = {
+  counters: ['本周期', '相邻两次采集的引擎累计计数器差分'],
+  requests: ['近期请求', '最近 2 分钟内全部请求的 Σ复用 token / Σprompt token（窗口按引擎自己的时钟锚定，引擎空闲时这几条可能是早先的）'],
+  totals: ['开机以来', '进程开机以来的累计比值（长驻会被历史抹平，只在窗口没数据时兜底）'],
+  slots: ['上次任务', '引擎 /slots 逐槽自报的比值，代表当前或上一次任务，不是窗口平均'],
+  engine_reported: ['引擎自报', '引擎每次 /health 自报的百分比取采样均值'],
+}
+
+export function cacheHitTag(src) {
+  return (CACHE_HIT_SRC[src] || [])[0] || ''
+}
+
+export function cacheHitTip(src) {
+  const d = CACHE_HIT_SRC[src]
+  return d ? `口径：${d[1]}` : ''
+}
+
 export function fmtGB(mb) {
   if (mb === null || mb === undefined || Number.isNaN(mb)) return '—'
   return `${(mb / 1024).toFixed(1)}G`

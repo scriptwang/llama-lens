@@ -29,7 +29,10 @@ Basalt（github.com/jesdga95/basalt）README 明说 fork 自 Strata（Niko1221/S
   requests / swap，**没有 totals / conversation_cache / requests_kept / time**
   （累计计数器与缓存块换名或消失：`totals` 窗口差分那一套在 Basalt 上取不到，
   生成速度退回引擎自报的 `live.tok_s`，预填充退回 `live.prefill_tok_s_mean`；
-  缓存命中率因为没有 reused / prompt 累计而保持 null；MTP 接受率改从 /slots 的
+  缓存命中率没有 totals 累计，改按 requests[] / /slots 自报的 reused 取
+  （四档口径见 _apply_metrics，取到的档名写进 cache_hit_source 供前端标注；
+  实测 Basalt 0.3.0 的 /slots 自报 reused 至今是 null（2026-11-10、2026-11-11 两次），
+  四档全空时保持 null，不替它编一个数）；MTP 接受率改从 /slots 的
   逐槽 drafts_offered / drafts_accepted 取（实测同一快照 832/619 → 74.4%），
   且**只用同一次快照的比值**——实测这两个计数会回落（832/619 → 390/335），
   不是单调累计，立基线做差分会算出负数或 >100%）；
@@ -78,6 +81,8 @@ SERVICE_OF_TYPE = {"strata": "strata", "basalt": "basalt"}
 
 # 预填充聚合窗口（秒）：/metrics 的 requests[] 保留最近若干条，按时间取这段做跨请求聚合
 _PREFILL_WINDOW_S = 60.0
+# 缓存命中率窗口聚合（秒）：比预填充窗放宽，命中率是比值不是速率，样本多更稳
+_CACHE_WINDOW_S = 120.0
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -97,6 +102,66 @@ def _as_float(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return f if f == f else None      # NaN 过滤
+
+
+def _window_ratio(rows: List[Dict[str, Any]], num_key: str, den_key: str,
+                  window_s: float) -> Optional[float]:
+    """requests[] 在时间窗内的 Σnum / Σden。
+
+    锚点取最新一行的 `time`（引擎自己的时钟），不用采集端 now：两边时钟差几分钟
+    也不会把窗口清空（与预填充速度同一手法）。
+    行里缺 num/den 任一键就整行跳过；一条都不完整 → None。缺就说缺，不拿半套分母凑数。
+    """
+    newest: Optional[float] = None
+    for r in rows:
+        if isinstance(r, dict):
+            ts = _as_float(r.get("time"))
+            if ts is not None and (newest is None or ts > newest):
+                newest = ts
+    if newest is None:
+        return None
+    cutoff = newest - max(1.0, float(window_s))
+    num = den = 0.0
+    seen = False
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        ts = _as_float(r.get("time"))
+        if ts is None or ts < cutoff:
+            continue
+        n = _as_float(r.get(num_key))
+        d = _as_float(r.get(den_key))
+        if n is None or d is None:
+            continue
+        seen = True
+        num += n
+        den += d
+    if not seen or den <= 0:
+        return None
+    return num / den
+
+
+def _slot_api_ratio(rows: List[Dict[str, Any]]) -> Optional[float]:
+    """/slots 逐槽 reused / prompt_tokens 的比值（2026-11-11 实抓 Basalt 0.3.0：
+    /metrics 顶层没有 totals、也没有 conversation_cache，但 /slots 每槽自报
+    {reused, prompt_tokens} → 这是它唯一自报的缓存口径，代表当前/上一次任务，不是窗口平均）。
+
+    槽行缺任一键就跳过；没有任何完整槽 → None。"""
+    num = den = 0.0
+    seen = False
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        n = _as_float(r.get("reused"))
+        d = _as_float(r.get("prompt_tokens"))
+        if n is None or d is None:
+            continue
+        seen = True
+        num += n
+        den += d
+    if not seen or den <= 0:
+        return None
+    return num / den
 
 
 def slot_held_tokens(s: Dict[str, Any]) -> Optional[int]:
@@ -329,6 +394,9 @@ class StrataEngine(EngineAdapter):
                          "prefilling": None, "paused": None, "max_running": None},
             "ctx": {"used": None, "total": None, "pct": None, "remaining": None, "unit": "tokens"},
             "cache_hit_rate": None,
+            # 命中率的口径来源：counters | requests | totals | slots（前端据此标注，
+            # 因为「窗口平均」和「最近一次任务」是两个不同的数，不标就是在骗人）
+            "cache_hit_source": None,
             "speculative": {"draft_tokens": None, "accepted_tokens": None,
                             "accept_rate": None, "kind": None},
             "server": {},
@@ -593,14 +661,39 @@ class StrataEngine(EngineAdapter):
         if prompt_rate is not None:
             st["prompt_speed_tps"] = round(prompt_rate, 2)
 
-        # --- 上下文缓存命中率：reused / prompt_tokens（窗口优先，退回累计）---
-        if d_reused is not None and d_prompt is not None and (d_reused + 0.0) > 0:
-            st["cache_hit_rate"] = round(d_reused / d_prompt, 4)
+        # --- 上下文缓存命中率：四档口径，取到哪档就把档名写进 cache_hit_source，全缺留 None ---
+        # 1) totals 窗口差分：本采集周期的 Δreused / Δprompt_tokens（Strata 有，最贴「刚刚」）
+        # 2) requests[] 窗口聚合：Σreused / Σprompt_tokens（跨请求，样本比一档多）
+        # 3) totals 累计：开机以来（长驻进程会被历史抹平，只作兜底）
+        # 4) /slots 逐槽 reused / prompt_tokens：Basalt 0.3.0 的顶层没有累计块，只有这个
+        #    （语义 = 当前/上一次任务的比值，不是窗口平均，所以必须靠 source 区分，
+        #     不能让它冒充一/二档的口径）
+        hit: Optional[float] = None
+        hit_src: Optional[str] = None
+        if d_reused is not None and d_prompt is not None and d_prompt > 0:
+            # 分母>0 就按窗口算，哪怕分子是 0：这一轮没复用就是 0，不该跳过档 1 去借累计值
+            hit, hit_src = d_reused / d_prompt, "counters"
         else:
-            tr = _as_float(totals.get("reused"))
-            tp = _as_float(totals.get("prompt_tokens"))
-            if tr is not None and tp and tp > 0:
-                st["cache_hit_rate"] = round(tr / tp, 4)
+            wr = _window_ratio(requests, "reused", "prompt_tokens", _CACHE_WINDOW_S)
+            if wr is not None:
+                hit, hit_src = wr, "requests"
+            else:
+                tr = _as_float(totals.get("reused"))
+                tp = _as_float(totals.get("prompt_tokens"))
+                if tr is not None and tp and tp > 0:
+                    hit, hit_src = tr / tp, "totals"
+                else:
+                    sr = _slot_api_ratio(self._slot_api)
+                    if sr is not None:
+                        hit, hit_src = sr, "slots"
+        if hit is None:
+            # 这一轮四档都拿不到就清空，不保留上一轮的数字：面板上的「—」比一个
+            # 来历不明的旧百分比诚实（引擎换版本 / 键名变了都会走到这里）
+            st["cache_hit_rate"] = None
+            st["cache_hit_source"] = None
+        else:
+            st["cache_hit_rate"] = round(hit, 4)
+            st["cache_hit_source"] = hit_src
 
         # --- 投机解码（MTP）：接受率 = accepted / offered ---
         off = _as_float(totals.get("drafts_offered"))
@@ -721,6 +814,7 @@ class StrataEngine(EngineAdapter):
             # 与 ninfer 同一做法（同一份数据，ctx 口径仍由 spec.ctx_kind 决定标题）。
             "kv": dict(ctx),
             "cache_hit_rate": st.get("cache_hit_rate"),
+            "cache_hit_source": st.get("cache_hit_source"),
             "queue": dict(st["requests"]),
             "speculative": dict(st["speculative"]),
             "server": dict(st["server"]),

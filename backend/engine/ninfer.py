@@ -102,6 +102,7 @@ class NinferEngine(EngineAdapter):
             "kv": {"used": None, "total": None, "pct": None, "remaining": None,
                    "unit": "tokens", "exhausted_delta": None},
             "cache_hit_rate": None,
+            "cache_hit_source": None,      # counters（窗口差分）| totals（开机累计）
             "speculative": {"rounds": None, "draft_tokens": None, "accepted_tokens": None,
                             "accept_rate": None, "accept_length": None},
             "server": {},
@@ -184,8 +185,10 @@ class NinferEngine(EngineAdapter):
             d_eval = counter_delta(self._counters.get(M_PROMPT_TOK), evaluated)
             if d_reused is not None and d_eval is not None and (d_reused + d_eval) > 0:
                 st["cache_hit_rate"] = round(d_reused / (d_reused + d_eval), 4)
+                st["cache_hit_source"] = "counters"
             elif reused + evaluated > 0:
                 st["cache_hit_rate"] = round(reused / (reused + evaluated), 4)
+                st["cache_hit_source"] = "totals"
 
         # KV 池准入压力的权威信号：缓存池放不下而失败的请求数。
         # 高水位本身不是伤害（缓存满属正常），该计数器递增才是真问题 → 交给 alerts。
@@ -316,6 +319,7 @@ class NinferEngine(EngineAdapter):
             "ctx": kv,
             "kv": kv,
             "cache_hit_rate": st.get("cache_hit_rate"),
+            "cache_hit_source": st.get("cache_hit_source"),
             "queue": queue,
             "speculative": dict(st["speculative"]),
             "server": dict(st["server"]),
