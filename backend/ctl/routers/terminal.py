@@ -79,11 +79,16 @@ def _tmux_boot_cmds(name: str) -> tuple:
     （tmux 占着备用屏），两头失灵。mouse 只给本面板的会话开（set -t 会话级，
     **绝不 set -g**——那是用户自己 tmux 的全局偏好，面板无权改）。
     attach 命令不能带尾巴（tmux 的 \\; 要等 attach 退出才执行后续），所以先走
-    _tmux_exec 独立通道保证会话存在 + 开 mouse，再 attach；-D 保持
-    「本连接是唯一客户端」的既有语义。name 已过 _TMUX_NAME_RE 白名单。
+    _tmux_exec 独立通道保证会话存在 + 开 mouse，再 attach；-d 保持
+    「本连接是唯一客户端」的既有语义（attach-session -d = detach 其他客户端，
+    从 tmux 0.x 一路活到 3.6，2026-11-12 在 tvai 3.4 / 2080ai 3.6 双机实测存活。
+    **不要想用 -D/-k**：attach -D 是 tmux 3.6 才加的 flag，3.4 报
+    「unknown flag -D」exit 1；-k 从来没进过 attach-session——两者都曾把终端
+    秒断成「会话已结束」（同日晚实锤两轮）。new-session -d 撞已存在会话时
+    stderr 吞掉，与旧命令 new-session -A 容错等价）。name 已过白名单。
     """
     return ("tmux new-session -d -s %s 2>/dev/null; tmux set -t %s mouse on" % (name, name),
-            "tmux attach -D -t %s" % name)
+            "tmux attach -d -t %s" % name)
 
 
 def _norm_path(path: str) -> str:
