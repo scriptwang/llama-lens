@@ -2,7 +2,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel
 
-from ..engine.spec import AUTO_TYPE, DEFAULT_ENGINE_TYPE
+from ..engine.spec import AUTO_TYPE
 
 
 class LoginReq(BaseModel):

@@ -12,7 +12,7 @@ from typing import Optional, List, Dict, Any
 
 import yaml
 
-from .engine.spec import DEFAULT_ENGINE_TYPE, default_port, get_spec, is_auto, type_choices
+from .engine.spec import AUTO_TYPE, default_port, get_spec, is_auto, type_choices
 
 log = logging.getLogger("llmlens.config")
 
@@ -214,11 +214,11 @@ def engine_http_base(cfg) -> str:
     ecfg = getattr(cfg, "engine", None)
     host = ""
     port = 0
-    etype = DEFAULT_ENGINE_TYPE
+    etype = AUTO_TYPE
     if ecfg is not None:
         host = (getattr(ecfg, "host", "") or "").strip()
         port = int(getattr(ecfg, "port", 0) or 0)
-        etype = (getattr(ecfg, "type", "") or "").strip() or DEFAULT_ENGINE_TYPE
+        etype = (getattr(ecfg, "type", "") or "").strip() or AUTO_TYPE
     if not host:
         ssh = getattr(cfg, "ssh", None)
         host = (getattr(ssh, "host", "") or "").strip() if ssh is not None else ""
@@ -244,7 +244,7 @@ def _build_llama(d: dict) -> LlamaCfg:
 def _build_engine(d: dict, llama_d: Optional[dict]) -> EngineCfg:
     d = d or {}
     llama_d = llama_d or {}
-    etype = str(d.get("type", "")).strip().lower() or DEFAULT_ENGINE_TYPE
+    etype = str(d.get("type", "")).strip().lower() or AUTO_TYPE
     # 端口优先级：显式 engine.port > 旧配置里的 llama.port（已废弃，见 _build_llama 的警告）
     # > 该引擎规格的默认端口。auto 走占位规格的默认端口（auto 是指令，不是规格）。
     # 规则只有一条，且与 ctl.routers.hosts.resolve_engine_port、engine_http_base 共用

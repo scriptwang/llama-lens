@@ -71,6 +71,21 @@ def _has_tmux(client) -> bool:
     return bool(out and out.strip())
 
 
+def _tmux_boot_cmds(name: str) -> tuple:
+    """attach 前的两步准备，返回 (独立通道预置命令, 主通道命令)。
+
+    滚轮滚动（2026-11-12 用户报「输出超过屏幕高度没法滚动」）：tmux 的 mouse 默认
+    off，attach 之后滚轮既不会被转发给 tmux 翻页、也不会落到 xterm 自己的回滚缓冲
+    （tmux 占着备用屏），两头失灵。mouse 只给本面板的会话开（set -t 会话级，
+    **绝不 set -g**——那是用户自己 tmux 的全局偏好，面板无权改）。
+    attach 命令不能带尾巴（tmux 的 \\; 要等 attach 退出才执行后续），所以先走
+    _tmux_exec 独立通道保证会话存在 + 开 mouse，再 attach；-D 保持
+    「本连接是唯一客户端」的既有语义。name 已过 _TMUX_NAME_RE 白名单。
+    """
+    return ("tmux new-session -d -s %s 2>/dev/null; tmux set -t %s mouse on" % (name, name),
+            "tmux attach -D -t %s" % name)
+
+
 def _norm_path(path: str) -> str:
     p = os.path.normpath(path or "/")
     if not p.startswith("/"):
@@ -125,8 +140,12 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
         channel = client.get_transport().open_session()
         channel.get_pty(term="xterm-256color", width=80, height=24)
         if tmux_name and await asyncio.to_thread(_has_tmux, client):
-            # -A 存在则附着、不存在则新建；-D 踢掉其他客户端（保证本连接是唯一客户端）
-            channel.exec_command(f"tmux new-session -A -D -s {tmux_name}")
+            # 滚轮滚动（2026-11-12 用户报「输出超过屏幕高度没法滚动」）：tmux 的 mouse
+            # 默认 off，attach 后滚轮既不被转发也不落 xterm 回滚缓冲（备用屏），全盘失灵。
+            # attach 不能带尾巴（\; 要等 attach 退出才执行后续），先独立通道备好再 attach。
+            pre_cmd, exec_cmd = _tmux_boot_cmds(tmux_name)
+            await asyncio.to_thread(_tmux_exec, client, pre_cmd)
+            channel.exec_command(exec_cmd)
             persist = True
         else:
             channel.invoke_shell()

@@ -199,7 +199,11 @@ SPECS: Dict[str, EngineSpec] = {
 
 
 # 未显式配置引擎时的默认类型（DB 列默认值与 Python 侧默认值的单一真相）
-DEFAULT_ENGINE_TYPE = "llama_cpp"
+# 探测结论出来之前的**占位规格**（只决定探活路径与默认端口），不是引擎身份兜底：
+# auto 主机先按 llama.cpp 这层最通用的面探活，探测出结论立刻由 _swap_engine 换掉。
+# 2026-11-12 起从 DEFAULT_ENGINE_TYPE 改名——原名让人以为「认不出就当 llama.cpp」，
+# 而那正是 ninfer 在 tvai 被认成 llama-cpp 时，占位与误判搅在一起的地方。
+PLACEHOLDER_ENGINE_TYPE = "llama_cpp"
 
 # 「不指定类型，按端口探测」的哨兵值（2026-11-10 用户裁决：一个端口只可能跑一个引擎，
 # 类型不该由人手选，见 engine/detect.py）。它**不是** SPECS 的一条，因此 get_spec 会拒绝它：
@@ -246,7 +250,7 @@ def placeholder_spec_for(etype: str) -> EngineSpec:
     auto 不是 SPECS 的一条，get_spec('auto') 会抛错（有意如此）：任何要拿端口/单位
     兜底值的地方都得先过这里，别把哨兵往下传。
     """
-    return get_spec(DEFAULT_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
+    return get_spec(PLACEHOLDER_ENGINE_TYPE) if is_auto(etype) else get_spec(etype)
 
 
 def capabilities_of(etype: str) -> FrozenSet[str]:

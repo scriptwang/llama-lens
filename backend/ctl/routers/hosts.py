@@ -20,7 +20,7 @@ from ..ssh_pool import pool, run, exec_cmd
 from ..core.systemctl import cmd_prefix
 from ...engine.httpbase import base_url as _base_url
 from ...engine.detect import detect_endpoint, display_of
-from ...engine.spec import (AUTO_TYPE, DEFAULT_ENGINE_TYPE, SPECS, Probe, default_port,
+from ...engine.spec import (AUTO_TYPE, SPECS, Probe, default_port,
                             get_spec, is_auto, placeholder_spec_for, type_choices)
 
 router = APIRouter(prefix="/api/hosts", tags=["hosts"])
@@ -119,7 +119,7 @@ def _public(row) -> dict:
         "notify_type": row["notify_type"] or "wecom",
         "notify_url": row["notify_url"] or "",
         "gateway_excluded": bool(row["gateway_excluded"]),
-        "engine_type": row["engine_type"] or DEFAULT_ENGINE_TYPE,
+        "engine_type": row["engine_type"] or AUTO_TYPE,
         "engine_host": row["engine_host"] or "",
         "engine_port": row["engine_port"] or 0,
         "process_cmdline": row["process_cmdline"] or "",
@@ -205,7 +205,7 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         1 if req.log_follow else 0, req.log_catchup_sec,
         json.dumps(req.disk_mounts) if req.disk_mounts else '["/"]',
         json.dumps(req.thresholds) if req.thresholds else None,
-        req.engine_type or DEFAULT_ENGINE_TYPE, req.engine_host or "", req.engine_port or 0,
+        req.engine_type or AUTO_TYPE, req.engine_host or "", req.engine_port or 0,
         req.engine_interval, req.engine_slow_interval, req.engine_timeout,
         (req.process_cmdline or "").strip(),
     )
@@ -499,7 +499,7 @@ def connectivity_test(host_id: int, request: Request, user: str = Depends(get_cu
         ssh["latency_ms"] = int((time.time() - t0) * 1000)
         ssh["detail"] = type(e).__name__
 
-    etype = row["engine_type"] or DEFAULT_ENGINE_TYPE
+    etype = row["engine_type"] or AUTO_TYPE
     # auto：表单没告诉我们是哪种引擎，探活只能按默认规格试；真实类型由 HostMonitor 探测，
     # 结果在快照 engine.detected_type / detect_evidence 里（表单【检测】按钮走 /api/hosts/detect）。
     espec = placeholder_spec_for(etype)

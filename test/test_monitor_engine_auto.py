@@ -89,7 +89,7 @@ def test_explicit_type_is_not_probed(fake_factory, monkeypatch):
     """手动指定类型 = 用户覆盖，不该再被探测结果改写。"""
     calls = []
 
-    def spy(http):
+    def spy(http, proc=None):
         calls.append(http)
         return None
     monkeypatch.setattr(mon, "detect_engine", spy)
@@ -100,7 +100,7 @@ def test_explicit_type_is_not_probed(fake_factory, monkeypatch):
 
 
 def test_resolved_type_swaps_adapter(monkeypatch, fake_factory):
-    async def fake_detect(http):
+    async def fake_detect(http, proc=None):
         return Detection("strata", "/health 自报 service=strata", ("/health→200(service=strata)",))
     monkeypatch.setattr(mon, "detect_engine", fake_detect)
 
@@ -119,7 +119,7 @@ def test_resolved_type_swaps_adapter(monkeypatch, fake_factory):
 
 def test_unresolved_keeps_placeholder_and_says_so(monkeypatch, fake_factory):
     """端口上没有引擎自证：保留占位探活，但界面必须显示「未识别」而不是 llama.cpp。"""
-    async def none_detect(http):
+    async def none_detect(http, proc=None):
         return None
     monkeypatch.setattr(mon, "detect_engine", none_detect)
 
@@ -138,7 +138,7 @@ def test_unresolved_keeps_placeholder_and_says_so(monkeypatch, fake_factory):
 
 
 def test_resolved_snapshot_carries_evidence(monkeypatch, fake_factory):
-    async def fake_detect(http):
+    async def fake_detect(http, proc=None):
         return Detection("basalt", "/health 自报 service=basalt")
     monkeypatch.setattr(mon, "detect_engine", fake_detect)
 
@@ -154,6 +154,72 @@ def test_detect_http_uses_engine_endpoint_not_ssh_only():
     m = mon.HostMonitor(_cfg("auto"), GlobalConfig())
     http = m._detect_http()
     assert "e2e.lan:8080" in str(http._client.base_url)
+
+
+def test_resolve_passes_process_identity_to_detect(monkeypatch, fake_factory):
+    """端口反查到的进程身份必须参与判定（ninfer 冒充 llama 形状时的正解来源）。"""
+    seen = []
+
+    async def fake_detect(http, proc=None):
+        seen.append(proc)
+        return None
+    monkeypatch.setattr(mon, "detect_engine", fake_detect)
+
+    m = mon.HostMonitor(_cfg("auto"), GlobalConfig())
+    m.ssh_poller.identity = {"pid": 7, "comm": "ninfer-serve", "psrc": "port"}
+    run(m._resolve_engine())
+    assert seen and seen[0] and seen[0]["comm"] == "ninfer-serve"
+
+
+def test_recheck_reruns_even_when_identified_online(monkeypatch, fake_factory):
+    """识别过 + 在线不再免检：2026-11-12 用户换服务后顶栏抱旧结论的根因修复。"""
+    calls = []
+
+    async def fake_detect(http, proc=None):
+        calls.append(1)
+        return Detection("basalt", "/health 自报 service=basalt")
+    monkeypatch.setattr(mon, "detect_engine", fake_detect)
+
+    m = mon.HostMonitor(_cfg("auto"), GlobalConfig())
+    m.engine.online = True
+    m.detect = Detection("basalt", "x")
+    m._last_detect = 0.0          # 距上次探测远超 60s
+
+    n = [0]
+
+    async def fake_sleep(_s):
+        n[0] += 1
+        if n[0] >= 2:
+            m._stopped = True
+    monkeypatch.setattr(mon.asyncio, "sleep", fake_sleep)
+    run(m._auto_recheck_loop())
+    assert len(calls) == 1
+
+
+def test_identity_change_reprobes_bypassing_throttle(monkeypatch, fake_factory):
+    """端口进程换人（服务被切换）：不等 60s 节流，下一拍立刻重探。"""
+    calls = []
+
+    async def fake_detect(http, proc=None):
+        calls.append(proc)
+        return Detection("basalt", "端口进程自证：comm=basalt")
+    monkeypatch.setattr(mon, "detect_engine", fake_detect)
+
+    m = mon.HostMonitor(_cfg("auto"), GlobalConfig())
+    m._identity_sig = (111, "basalt", "/usr/bin/basalt", "/usr/bin/basalt", "", "")
+    m._last_detect = __import__("time").time() + 10**6   # 节流窗口内
+    m.ssh_poller.identity = {"pid": 222, "comm": "ninfer-serve",
+                             "argv0": "/usr/bin/ninfer-serve"}
+
+    n = [0]
+
+    async def fake_sleep(_s):
+        n[0] += 1
+        if n[0] >= 2:
+            m._stopped = True
+    monkeypatch.setattr(mon.asyncio, "sleep", fake_sleep)
+    run(m._auto_recheck_loop())
+    assert len(calls) == 1 and calls[0]["comm"] == "ninfer-serve"
 
 
 if __name__ == "__main__":

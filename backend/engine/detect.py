@@ -7,15 +7,21 @@
 
 判据强度（先强后弱，只用引擎自报的东西，绝不外推）：
 
+0. **端口进程的自证** —— 调用方（HostMonitor）把 SSH 按端口反查到的
+   comm / argv[0] / exe / cmdline 里的 --engine-bin / python -m 模块名传进来。
+   二进制不会对自己的名字撒谎，HTTP 会：2026-11-12 tvai 实锤——ninfer-server
+   照抄了 llama 家族的 /props + /slots 形状，被 HTTP 指纹判成 llama_cpp，而同一时刻
+   端口反查早已拿到进程名 ninfer-serve。内核证据排在第一，接口形状垫底。
 1. `GET /health` 的 `service` 字段 —— Strata / Basalt 会直接自报
-   （2026-11-09 2080ai、2026-11-10 tvai 实抓，免鉴权）。这是唯一不会误判的判据，排第一。
+   （2026-11-09 2080ai、2026-11-10 tvai 实抓，免鉴权）。
 2. `GET /metrics` 的指标族前缀 —— `vllm:` → vLLM、`ninfer_` → NInfer、`sglang:` → SGLang
-   （依 2026-10-09 官方文档面；本机没有 vLLM / NInfer 实例，这两条未实机复验，
-   命中时证据串会写明是前缀判定，便于事后核对）。
+   （依 2026-10-09 官方文档面；2026-11-12 实测 ninfer 的 /metrics 在带 key 时也没能命中
+   `ninfer_` 前缀，所以它只是兜底判据，主判据是第 0 步的进程自证）。
 3. SGLang 专属端点 —— `/get_server_info`、`/v1/loads`（文档面）。
 4. llama.cpp —— `/props` 有 total_slots / model_alias / default_generation_settings
-   且 `/slots` 是数组。Strata/Basalt 也模仿了 /props+/slots，但它们在第 1 步就被认走，
-   不会走到这里。
+   且 `/slots` 是数组。Strata/Basalt/ninfer 都模仿了 /props+/slots：前三种要么在第 0 步
+   被进程自证认走，要么在第 1 步自报被认走；走到这一步且端口进程又不自证的，
+   才按 llama.cpp 报告（证据串里写清这是形状判定）。
 5. 只命中 `/v1/models`（OpenAI 兼容层，各家都有）→ **判不出，返回 None**。
    把未知当 llama.cpp 是这套面板早年最大的错误来源，宁可显示「未识别」。
 
@@ -39,6 +45,23 @@ PROM_PREFIXES = (("vllm:", "vllm"), ("ninfer_", "ninfer"), ("sglang:", "sglang")
 # SGLang 独有端点（文档面：/get_server_info /get_model_info /v1/loads）
 SGLANG_ONLY_PATHS = ("/get_server_info", "/v1/loads")
 
+# 进程自证：comm / argv[0] basename / exe basename / cmdline --engine-bin basename
+# 的精确名字 → 类型。只列「这名字基本不可能属于别家」的；改名跑的进程认不出就走 HTTP。
+# ninfer-serve 与 ninfer-server 两种写法都收（ps 里的 comm 与实抓 ExecStart 各见过一种）。
+PROCESS_EXACT = {
+    "llama-server": "llama_cpp",
+    "ninfer-serve": "ninfer",
+    "ninfer-server": "ninfer",
+    "ninfer": "ninfer",
+    "basalt": "basalt",
+    "strata": "strata",
+    "sglang": "sglang",
+    "vllm": "vllm",
+}
+
+# python 壳起的服务：`python -m sglang.launch_server` / `-m vllm…` 的模块名前缀 → 类型
+MODULE_PREFIXES = (("sglang", "sglang"), ("vllm", "vllm"))
+
 
 @dataclass(frozen=True)
 class Detection:
@@ -47,6 +70,36 @@ class Detection:
     evidence: str
     # 探测过程访问过的端点与结果，排障用（哪个端点 404、哪个 401 一目了然）
     trace: Tuple[str, ...] = ()
+
+
+def _basename(p: str) -> str:
+    return (p or "").strip().rsplit("/", 1)[-1]
+
+
+def type_from_process(proc: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """按端口反查到的进程身份判类型；判不出返回 None。
+
+    proc 来自 SshPoller.identity（pid 是按引擎端口找到的 socket 主人）：
+      comm / argv0 / exe：内核进程名、argv[0]、/proc/<pid>/exe；
+      engine_bin：cmdline 里 --engine-bin 后面那个路径的 basename（basalt 的 python
+        壳起引擎就是这个形态，完整 cmdline 可能带 API key，绝不回传，只回传抠出的名字）；
+      module：cmdline 里 `-m <模块>` 的模块名（sglang/vllm 常用 python 壳）。
+    返回 (类型, 证据串)。
+    """
+    if not proc:
+        return None
+    for key, src in (("comm", "comm"), ("argv0", "argv0"), ("exe", "exe"),
+                     ("engine_bin", "--engine-bin")):
+        name = _basename(str(proc.get(key) or ""))
+        etype = PROCESS_EXACT.get(name.lower())
+        if etype:
+            return etype, "端口进程自证：%s=%s" % (src, name)
+    module = str(proc.get("module") or "").strip().lower()
+    if module:
+        for prefix, etype in MODULE_PREFIXES:
+            if module == prefix or module.startswith(prefix + "."):
+                return etype, "端口进程自证：python -m %s" % module
+    return None
 
 
 def _looks_like_sglang(data: Any) -> bool:
@@ -59,7 +112,7 @@ def _looks_like_sglang(data: Any) -> bool:
 
 
 def _looks_like_llama_props(data: Any) -> bool:
-    """llama-server 的 /props 形状（Strata/Basalt 也照抄了这份，见模块 docstring 第 4 条）。"""
+    """llama-server 的 /props 形状（Strata/Basalt/ninfer 都照抄了这份，见模块 docstring）。"""
     if not isinstance(data, dict):
         return False
     return ("total_slots" in data or "model_alias" in data) and "default_generation_settings" in data
@@ -73,14 +126,24 @@ def _prom_type(text: str) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-async def detect_engine(http: EngineHttp) -> Optional[Detection]:
+async def detect_engine(http: EngineHttp,
+                        proc: Optional[Dict[str, Any]] = None) -> Optional[Detection]:
     """探测 (host, port) 上跑的是哪种引擎；判不出返回 None（不猜）。
 
-    只用免鉴权或一次请求就能定性的端点，顺序按判据强度排；每步都记 trace。
+    proc：调用方按端口反查到的进程身份（可缺省，缺省时退化为纯 HTTP 探测，
+    表单【检测】按钮就是这个路径）。只用免鉴权或一次请求就能定性的端点，
+    顺序按判据强度排；每步都记 trace。
     """
     trace: List[str] = []
 
-    # 1) /health 自报 service（最强，且 Strata/Basalt 免 key）
+    # 0) 端口进程自证（内核记录：谁拥有这个 socket、它的二进制叫什么）
+    hit = type_from_process(proc)
+    if hit:
+        etype, why = hit
+        trace.append("进程自证→%s" % why)
+        return Detection(etype, why, tuple(trace))
+
+    # 1) /health 自报 service（Strata/Basalt 免 key）
     ok, status, data = await http.get("/health")
     if ok and isinstance(data, dict):
         svc = str(data.get("service") or "").strip().lower()
@@ -114,7 +177,8 @@ async def detect_engine(http: EngineHttp) -> Optional[Detection]:
         if ok2 and _looks_like_sglang(d2):
             return Detection("sglang", "%s 返回 SGLang 专属键" % path, tuple(trace))
 
-    # 4) llama.cpp：/props 形状 + /slots 数组
+    # 4) llama.cpp：/props 形状 + /slots 数组。这形状 ninfer/strata/basalt 都会——
+    #    能走到这里说明进程侧与自报侧都没自证，形状是最后一根稻草，证据串要说实话。
     ok_p, st_p, props = await http.get("/props")
     trace.append("/props→%s" % st_p)
     if ok_p and _looks_like_llama_props(props):
@@ -122,7 +186,7 @@ async def detect_engine(http: EngineHttp) -> Optional[Detection]:
         trace.append("/slots→%s" % st_s)
         if ok_s and isinstance(slots, list):
             return Detection("llama_cpp",
-                             "/props(total_slots/model_alias) + /slots 数组",
+                             "/props+/slots 呈 llama 家族形状（进程与自报均未自证）",
                              tuple(trace))
 
     # 5) 只剩 OpenAI 兼容层 → 判不出
@@ -135,11 +199,12 @@ async def detect_engine(http: EngineHttp) -> Optional[Detection]:
 
 
 async def detect_endpoint(host: str, port: int, api_key: Optional[str] = None,
-                          timeout: float = 3.0) -> Optional[Detection]:
-    """给表单/接口用：对指定 (host, port) 单独探测一次。"""
+                          timeout: float = 3.0,
+                          proc: Optional[Dict[str, Any]] = None) -> Optional[Detection]:
+    """给表单/接口用：对指定 (host, port) 单独探测一次（proc 可选带进程自证）。"""
     http = EngineHttp(host, port, timeout=timeout, api_key=api_key)
     try:
-        return await detect_engine(http)
+        return await detect_engine(http, proc)
     finally:
         await http.close()
 
@@ -149,4 +214,5 @@ def display_of(etype: str) -> str:
     return spec.display if spec else etype
 
 
-__all__ = ["Detection", "detect_engine", "detect_endpoint", "SERVICE_TYPES", "display_of"]
+__all__ = ["Detection", "detect_engine", "detect_endpoint", "SERVICE_TYPES",
+           "PROCESS_EXACT", "type_from_process", "display_of"]

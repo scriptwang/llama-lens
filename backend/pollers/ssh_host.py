@@ -112,6 +112,8 @@ echo ==PIDMETA==
 SVC={systemd_unit_q}
 CG=""
 EXE=""
+EB=""
+MOD=""
 if [ -n "$PID" ]; then
   echo "PID:$PID"
   cat /proc/$PID/comm 2>/dev/null
@@ -120,11 +122,17 @@ if [ -n "$PID" ]; then
   # /proc/<pid>/exe 是内核记的绝对路径：argv[0] 可以是相对/被改写，这个不会。
   # 新建服务向导要往 ExecStart 填绝对路径，只有这个可靠。
   EXE=$(readlink /proc/$PID/exe 2>/dev/null || true)
+  # 引擎自证的两条 cmdline 线索（basalt 的 python 壳、sglang/vllm 的 python -m 壳）：
+  # 完整 cmdline 可能带 --api-key，绝不整条回传，只在远端抠出要用的那个 token。
+  EB=$(tr '\0' '\n' < /proc/$PID/cmdline 2>/dev/null | grep -A1 -x -- '--engine-bin' | head -n 2 | tail -n 1 | sed 's#.*/##')
+  MOD=$(tr '\0' '\n' < /proc/$PID/cmdline 2>/dev/null | grep -A1 -x -- '-m' | head -n 2 | tail -n 1)
 fi
 if [ -z "$SVC" ]; then
   SVC=${{CG##*/}}
 fi
 printf 'EXE:%s\n' "$EXE"
+printf 'EB:%s\n' "$EB"
+printf 'MOD:%s\n' "$MOD"
 printf 'CG:%s\n' "$CG"
 printf 'SVC:%s\n' "$SVC"
 printf 'PSRC:%s\n' "$PSRC"
@@ -539,7 +547,8 @@ def parse_pidmeta(section: str) -> Dict[str, Any]:
     所以新建服务向导优先照 argv0（绝对路径时），只有它是相对/被改名时才退回 exe。
     """
     out: Dict[str, Any] = {"pid": None, "psrc": "", "comm": "", "argv0": "",
-                           "exe": "", "cgroup": "", "unit": ""}
+                           "exe": "", "engine_bin": "", "module": "",
+                           "cgroup": "", "unit": ""}
     bare: List[str] = []
     for line in section.splitlines():
         s = line.strip()
@@ -549,6 +558,10 @@ def parse_pidmeta(section: str) -> Dict[str, Any]:
             out["pid"] = _i(s[4:], None)
         elif s.startswith("EXE:"):
             out["exe"] = s[4:].strip()
+        elif s.startswith("EB:"):
+            out["engine_bin"] = s[3:].strip()
+        elif s.startswith("MOD:"):
+            out["module"] = s[4:].strip()
         elif s.startswith("CG:"):
             out["cgroup"] = s[3:].strip()
         elif s.startswith("SVC:"):

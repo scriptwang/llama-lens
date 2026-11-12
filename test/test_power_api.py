@@ -349,16 +349,20 @@ def test_reports_flow(client):
     assert r.json()[0]["date"] == "2026-11-04"
     r = client.get("/api/power/reports/2026-11-04")
     assert r.json()["content"] == "# 报告内容"
-    # 重新生成（fake history 有 1m 数据）
-    r = client.post("/api/power/reports/2026-11-03/regenerate")
+    # 重新生成（fake history 有 1m 数据）。报告日期必须相对 now 取「今天」：
+    # FakeHistory 的小时行以 now 为锚往回 200 行，而报告窗口是日历日 (D-1 21:00, D 09:30)。
+    # 写死日历日期是定时炸弹——2026-11-11 起 fake 数据再也盖不住写死的 2026-11-03 窗口，
+    # total_wh 恒 0，测试每天起床准时变红（2026-11-12 全量套件实锤）。
+    today = time.strftime("%Y-%m-%d")
+    r = client.post("/api/power/reports/%s/regenerate" % today)
     assert r.status_code == 200
     assert r.json()["total_wh"] > 0
-    assert client.get("/api/power/reports/2026-11-03").status_code == 200
+    assert client.get("/api/power/reports/%s" % today).status_code == 200
     # 非法日期：400 而不是 500，且不往 power_reports 里种幽灵行
     for bad in ("2026-13-45", "yesterday", "2026-11-03-11"):
         assert client.post("/api/power/reports/%s/regenerate" % bad).status_code == 400
     dates = [r["date"] for r in client.get("/api/power/reports").json()]
-    assert all(d in ("2026-11-04", "2026-11-03") for d in dates), dates
+    assert all(d in ("2026-11-04", today) for d in dates), dates
 
 
 def test_actions_endpoint(client):

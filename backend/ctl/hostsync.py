@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from ..config import (EngineCfg, HostConfig, LlamaCfg, LogCfg, SshCfg,
                       merge_thresholds)
-from ..engine.spec import DEFAULT_ENGINE_TYPE, default_port
+from ..engine.spec import AUTO_TYPE, default_port
 from . import database as db
 from .security import decrypt_secret, encrypt_secret
 
@@ -92,8 +92,8 @@ def row_to_host_config(row, global_thresholds: Optional[dict] = None) -> HostCon
         host_t = json.loads(row["thresholds"]) if row["thresholds"] else {}
     except (ValueError, TypeError):
         host_t = {}
-    etype = (row["engine_type"] or DEFAULT_ENGINE_TYPE) \
-        if "engine_type" in row.keys() else DEFAULT_ENGINE_TYPE
+    etype = (row["engine_type"] or AUTO_TYPE) \
+        if "engine_type" in row.keys() else AUTO_TYPE
     ehost = (row["engine_host"] or row["host"]) if "engine_host" in row.keys() else row["host"]
     eport = int(row["engine_port"]) if "engine_port" in row.keys() else 0
     eint = float(row["engine_interval"]) if "engine_interval" in row.keys() else 1.0

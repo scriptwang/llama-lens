@@ -18,7 +18,7 @@ from .diff import DiffEngine
 from .engine import create_engine
 from .engine.detect import Detection, detect_engine
 from .engine.httpbase import EngineHttp
-from .engine.spec import DEFAULT_ENGINE_TYPE, is_auto
+from .engine.spec import PLACEHOLDER_ENGINE_TYPE, is_auto
 from .store import RingBuffer, downsample
 from .pollers.ssh_conn import SshConnection
 from .pollers.ssh_host import SshPoller
@@ -57,8 +57,9 @@ class HostMonitor:
         self.ring_engine = RingBuffer(global_cfg.engine_points, sink=self._engine_sink)
         self.ring_host = RingBuffer(global_cfg.host_points, sink=self._host_sink)
         self.ssh = SshConnection(cfg.ssh, self.events, cfg.id)
-        # engine_type=auto：构造适配器时还没有探测结果，先挂默认规格的占位适配器
-        # （只决定探活路径与展示名），start() 里探测到真类型后由 _swap_engine 换掉。
+        # engine_type=auto：构造适配器时还没有探测结果，先挂占位规格（PLACEHOLDER，
+        # 只决定探活路径与默认端口；界面不拿它当身份，认不出就显示「未识别」），
+        # start() 里探测到真类型后由 _swap_engine 换掉。
         self._auto = is_auto(cfg.engine.type)
         self.detect: Optional[Detection] = None
         self._last_detect = 0.0
@@ -66,9 +67,11 @@ class HostMonitor:
         self._unidentified_emitted = False
         # 进程身份（端口反查）变化时才记一条日志，避免每 2s 刷屏
         self._identity_key: Optional[tuple] = None
+        # 自动重探用的进程身份快照：变了就立刻重探（换服务的即时信号）
+        self._identity_sig: Optional[tuple] = None
         if self._auto:
             log.info("[%s] engine_type=auto：按端口 %d 探测推理引擎", self.cfg.id, cfg.engine.port)
-            cfg.engine.type = DEFAULT_ENGINE_TYPE
+            cfg.engine.type = PLACEHOLDER_ENGINE_TYPE
         self.engine = create_engine(cfg, self.events, self.ssh, self.ring_engine)
         self.ssh_poller = SshPoller(cfg, self.ssh, self.diff, self.ring_host, self.events)
         self._tasks: List[asyncio.Task] = []
@@ -151,7 +154,9 @@ class HostMonitor:
         http = self._detect_http()
         self._last_detect = time.time()
         try:
-            det = await detect_engine(http)
+            # 端口反查到的进程身份是最强判据（comm/exe/--engine-bin/-m 模块名），
+            # SSH 还没连上时 identity 为空，自动退化为纯 HTTP 探测。
+            det = await detect_engine(http, self.ssh_poller.identity or None)
         except Exception:
             log.exception("[%s] 引擎探测异常", self.cfg.id)
         finally:
@@ -161,11 +166,11 @@ class HostMonitor:
             self.detect = None
             if not self._unidentified_emitted:
                 self._unidentified_emitted = True
-                log.warning("[%s] %s:%d 认不出推理引擎（占位按 %s 探活，将持续重试）",
-                            self.cfg.id, self.cfg.ssh.host, ecfg.port, DEFAULT_ENGINE_TYPE)
+                log.warning("[%s] %s:%d 认不出推理引擎（占位探活中，未认定类型，每 60s 重探）",
+                            self.cfg.id, self.cfg.ssh.host, ecfg.port)
                 self.events.emit(time.time(), "warn", "engine_unidentified",
-                                 "端口 %d 无引擎自证，暂按 %s 探活；可在主机表单里手动指定类型"
-                                 % (ecfg.port, DEFAULT_ENGINE_TYPE))
+                                 "端口 %d 无引擎自证；仅占位探活，未认定类型；"
+                                 "可在主机表单里手动指定类型" % ecfg.port)
             return None
 
         self.detect = det
@@ -195,15 +200,27 @@ class HostMonitor:
                          "端口 %d 识别为 %s（%s）" % (self.cfg.engine.port, det.type, det.evidence))
 
     async def _auto_recheck_loop(self) -> None:
-        """未识别或引擎离线时定期重探：换引擎、重启引擎都不该需要人来改表单。"""
+        """定期重探：识别过 != 永远作数。
+
+        旧逻辑有一条「已识别且在线 → 不再探测」的捷径，被 2026-11-12 现实打脸：
+        用户把 8080 上的 basalt 换成 ninfer 又换回来，端口没断过线，顶栏就抱着
+        旧结论不放（用户原话：「我切换了服务上面还是旧的，这不扯淡」）。
+        现在无条件每 60s 至少重探一次；端口进程身份（pid/comm/argv0/exe/
+        engine_bin/module）一变，不等节流窗口，下一拍立刻重探——换服务后徽章
+        该在秒级跟上，而不是等一次偶然的离线。
+        """
         while not self._stopped:
-            await asyncio.sleep(30)
+            await asyncio.sleep(10)
             if self._stopped:
                 return
             try:
-                if self.detect is not None and self.engine.online:
-                    continue          # 已识别且在线，不重复探测
-                if time.time() - self._last_detect < 60:
+                ident = self.ssh_poller.identity or {}
+                sig = (ident.get("pid"), ident.get("comm"), ident.get("argv0"),
+                       ident.get("exe"), ident.get("engine_bin"), ident.get("module"))
+                ident_changed = (self._identity_sig is not None
+                                 and sig != self._identity_sig and any(sig))
+                self._identity_sig = sig
+                if not ident_changed and time.time() - self._last_detect < 60:
                     continue
                 await self._resolve_engine()
             except Exception:

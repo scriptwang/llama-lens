@@ -5,6 +5,8 @@ fixture 全部取自实抓/官方文档面，键名照抄真实响应，不做�
 - vllm / ninfer / sglang：/metrics 指标族前缀（文档面，本机无实例）
 - llama.cpp：/props + /slots 形状
 - 只有 /v1/models：判不出，必须返回 None（不许把未知当 llama.cpp）
+- 进程自证（2026-11-12 tvai 实锤后新增）：ninfer-server 照抄 /props+/slots 形状，
+  纯 HTTP 分不开；端口反查的 comm/--engine-bin/-m 模块名是唯一能分开的证据
 """
 import asyncio
 
@@ -56,8 +58,8 @@ class FakeHttp:
         pass
 
 
-def run_detect(http):
-    return asyncio.run(detect_engine(http))
+def run_detect(http, proc=None):
+    return asyncio.run(detect_engine(http, proc))
 
 
 # 2026-11-10 tvai.lan:8080 实抓（basalt 0.3.0，免鉴权）
@@ -263,6 +265,67 @@ class _Monkeypatch:
     def setattr(self, target, name, value):
         self._undo.append((target, name, getattr(target, name)))
         setattr(target, name, value)
+
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-12 tvai 实锤：ninfer 在 8080 上被 HTTP 指纹判成 llama_cpp，
+# 而端口反查的进程名 ninfer-serve 早就拿到了。进程自证排第一判据。
+
+NINFER_LIKE_LLAMA_HTTP = {          # ninfer 的 HTTP 面与 llama.cpp 同形（实抓）
+    "/health": (200, {"status": "ok"}),
+    "/props": (200, dict(LLAMA_PROPS, model_alias="Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp-vision")),
+    "/slots": (200, LLAMA_SLOTS),
+}
+
+
+def test_process_comm_beats_llama_shaped_http():
+    """comm=ninfer-serve：哪怕 /props+/slots 全副 llama 相，也判 ninfer，且不发 HTTP。"""
+    http = FakeHttp(dict(NINFER_LIKE_LLAMA_HTTP))
+    det = run_detect(http, {"comm": "ninfer-serve", "psrc": "port"})
+    assert det.type == "ninfer"
+    assert "进程自证" in det.evidence and "ninfer-serve" in det.evidence
+    assert http.calls == []          # 内核证据够硬，五个端点一个都不用问
+
+
+def test_python_shell_engine_bin_identifies_basalt():
+    """basalt 的 python 壳：socket 主是 python，正证在 cmdline 的 --engine-bin=basalt。"""
+    proc = {"comm": "python", "argv0": "/share/AI/basalt/.venv/bin/python",
+            "exe": "/usr/bin/python3.12", "engine_bin": "basalt", "module": "serve.server"}
+    det = run_detect(FakeHttp(dict(NINFER_LIKE_LLAMA_HTTP)), proc)
+    assert det.type == "basalt"
+    assert "--engine-bin=basalt" in det.evidence
+
+
+def test_python_module_identifies_sglang():
+    proc = {"comm": "python3", "module": "sglang.launch_server"}
+    det = run_detect(FakeHttp(dict(NINFER_LIKE_LLAMA_HTTP)), proc)
+    assert det.type == "sglang"
+
+
+def test_unknown_process_falls_through_to_http_chain():
+    """进程不自证（裸 python）→ 退回 HTTP 判据链，原有顺序不许坏。"""
+    proc = {"comm": "python", "exe": "/usr/bin/python3.12"}
+    det = run_detect(FakeHttp({"/health": (200, BASALT_HEALTH)}), proc)
+    assert det.type == "basalt" and det.evidence.startswith("/health")
+
+
+def test_llama_shape_evidence_tells_the_truth_without_self_report():
+    """没有任何自证、只有形状：可以报 llama_cpp，但证据串必须写明只是形状判定。"""
+    det = run_detect(FakeHttp({
+        "/health": (200, LLAMA_HEALTH),
+        "/props": (200, LLAMA_PROPS),
+        "/slots": (200, LLAMA_SLOTS),
+    }))
+    assert det.type == "llama_cpp"
+    assert "形状" in det.evidence
+
+
+def test_module_prefix_is_not_loose_substring():
+    """-m 模块名只认整段前缀：vllm_bridge 这种不许蹭成 vllm。"""
+    from backend.engine.detect import type_from_process
+    assert type_from_process({"module": "vllm_bridge.router"}) is None
+    assert type_from_process({"module": "vllm.entrypoints.api_server"})[0] == "vllm"
 
 
 if __name__ == "__main__":
