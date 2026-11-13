@@ -198,7 +198,7 @@
             <div class="trend-group">{{ engineDisplay }}</div>
             <TrendChart title="Token 生成速度" unit="tok/s" :series="chartGen" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="预填充速度" unit="tok/s" :series="chartPrompt" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
-            <TrendChart title="上下文占用" unit="tokens" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
+            <TrendChart :title="ctxKind === 'kv' ? 'KV 池占用（驻留+缓存）' : '上下文占用'" unit="tokens" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart v-if="specKind === 'mtp'" title="MTP 接受率" unit="%" :series="chartMtp" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" :y-min="0" />
             <TrendChart v-else-if="specKind === 'accept_length'" title="投机接受长度" unit="tok/step" :series="chartSpec" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <div class="trend-group">GPU</div>

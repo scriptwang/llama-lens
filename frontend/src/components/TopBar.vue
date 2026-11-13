@@ -240,15 +240,12 @@ watch([() => props.hostName, () => st.value.gen, () => st.value.prompt], () => {
 }, { immediate: true })
 onBeforeUnmount(() => { tabTitle.value = null })   // 回门户：标题退回全局速度
 
-// 上下文芯片：语义跟着 kind 走。有 used/total（llama.cpp 槽位 / ninfer 会话）优先报
-// 「占/总」；只有 KV 池口径（sglang/vllm）才报「剩/总」——标签同步换成「KV 余量」，
-// 否则「0/174k」会被读成「占用 0」（2026-11-13 用户实拍事故：语义与标签打架）。
-// 拿不到 token 数但引擎给了百分比（vLLM gpu_cache_usage_perc）退回百分比；都没有才是未知。
-const ctxLabel = computed(() => {
-  const s = st.value
-  if (num(s.ctxUsed) === null && s.ctxKind === 'kv') return 'KV 余量'
-  return '上下文'
-})
+// 上下文芯片：语义跟着 kind 走，标签不许说谎。
+// kind=ctx（llama.cpp/Strata/Basalt 槽位、NInfer 会话）：used=会话占用 → 「上下文 占/总」。
+// kind=kv（SGLang/VLLM 池）：used=KV 池驻留（含可回收热缓存），叫「上下文」就是假账
+//   → 「KV 池 驻/容」；VLLM 只报百分比时退回百分比。
+// （2026-11-13 两轮事故：0/174k 被读成占用 0；sglang 的 128k 驻留被当会话占用。）
+const ctxLabel = computed(() => (st.value.ctxKind === 'kv' ? 'KV 池' : '上下文'))
 const ctxText = computed(() => {
   const s = st.value
   const u = num(s.ctxUsed)
@@ -266,14 +263,19 @@ const ctxTip = computed(() => {
   const t = num(s.ctxTotal)
   const r = num(s.ctxRemain)
   const p = num(s.ctxPct)
+  if (s.ctxKind === 'kv') {
+    if (u !== null && t !== null) {
+      return `KV 池驻留 ${fmtTokens(u)}/${fmtTokens(t)} (${p === null ? '—' : p}%) · 空闲 ${fmtTokens(Math.max(0, t - u))}（驻留含 LRU 可回收缓存，非会话占用）`
+    }
+    if (p !== null) return `KV 池占用 ${p}% —— 该引擎只报百分比，不报 token 数（vLLM 的 gpu_cache_usage_perc）`
+    return s.online ? '该引擎未上报上下文占用' : offlineText.value
+  }
   if (u !== null && t !== null) {
-    const rest = Math.max(0, t - u)
-    return `已用 ${fmtTokens(u)}/${fmtTokens(t)} (${p === null ? '—' : p}%) · 剩 ${fmtTokens(rest)}`
+    return `已用 ${fmtTokens(u)}/${fmtTokens(t)} (${p === null ? '—' : p}%) · 剩 ${fmtTokens(Math.max(0, t - u))}`
   }
   if (r !== null && t !== null) {
-    return `KV 池剩余 ${fmtTokens(r)}/${fmtTokens(t)} · 驻留 ${fmtTokens(s.ctxUsed)} (${p === null ? '—' : p}%)`
+    return `剩余 ${fmtTokens(r)}/${fmtTokens(t)} · 已用 ${fmtTokens(s.ctxUsed)} (${p === null ? '—' : p}%)`
   }
-  if (p !== null) return `已用 ${p}% —— 该引擎只报占用百分比，不报 token 数（vLLM 的 gpu_cache_usage_perc）`
   return s.online ? '该引擎未上报上下文占用' : offlineText.value
 })
 const ctxLevel = computed(() => (num(st.value.ctxUsed) === null && num(st.value.ctxRemain) === null && num(st.value.ctxPct) === null
