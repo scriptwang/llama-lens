@@ -403,6 +403,36 @@ async function resolveDbId() {
   } catch { dbId.value = null }
 }
 
+// 一次性迁移（2026-11-13 回归修复）：路由 id 从数字 db_id 换成 name 是 4ceb005 做的，
+// 但本组件的 localStorage 条目按 props.hostId 存键——切换当天起，数字键下的标签布局
+// （含 tmuxName，即远端 tmux 会话的名字）全体变孤儿：刷新 = 全新 tmux 窗口，
+// 用户视角就是「会话没保持住」。这里把数字键条目搬到对应 name 键；两边都有布局时
+// 新键为准（用户后来用的那套赢），数字键怎么都是垃圾，一律删。
+async function migrateLegacyKeys() {
+  try {
+    const all = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '{}')
+    const legacy = Object.keys(all).filter((k) => /^\d+$/.test(k))
+    if (!legacy.length) return
+    const hosts = await api.hosts()
+    const byDb = new Map(hosts.filter((h) => h.db_id != null).map((h) => [String(h.db_id), h.id]))
+    for (const k of legacy) {
+      const entry = all[k]
+      const name = byDb.get(k)
+      const keep = all[name] && (all[name].tabs || []).length
+      if (name && entry && !keep) all[name] = entry
+      delete all[k]
+    }
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(all))
+  } catch { /* 忽略：迁移失败最坏维持现状 */ }
+}
+
+async function ensureLoaded() {
+  if (tabs.value.length) return
+  await migrateLegacyKeys()
+  load()
+  if (!tabs.value.length) addTab()
+}
+
 // ---------------- 终端全屏 + 文件面板宽度 ----------------
 // ---------- 全屏（页面级铺满）：终端浮到视口最上层，上下左右贴视口边 ----------
 // 纯 CSS（fixed + inset:0），不测 getBoundingClientRect、不写 calc(100vh − 魔术数)：
@@ -459,17 +489,13 @@ function startFpDrag(ev) {
 onMounted(() => {
   resolveDbId()
   if (props.active) {
-    load()
-    if (!tabs.value.length) addTab()
+    ensureLoaded()
     if (filePanel.value) filePanelRef.value?.reload()
   }
 })
 watch(() => props.active, (a) => {
   if (a) {
-    if (!tabs.value.length) {
-      load()
-      if (!tabs.value.length) addTab()
-    }
+    if (!tabs.value.length) ensureLoaded()
     if (filePanel.value) filePanelRef.value?.reload()
   }
 })
@@ -482,12 +508,9 @@ watch(() => props.hostId, () => {
   for (const k in sessionRefs) delete sessionRefs[k]
   dbId.value = null
   filePanelRef.value?.reset()
-  resolveDbId().then(() => {
-    if (props.active) {
-      load()
-      if (!tabs.value.length) addTab()
-      if (filePanel.value) filePanelRef.value?.reload()
-    }
+  resolveDbId()
+  ensureLoaded().then(() => {
+    if (props.active && filePanel.value) filePanelRef.value?.reload()
   })
 })
 </script>
