@@ -1,23 +1,23 @@
-"""终端 attach 准备命令：滚轮可滚（mouse 会话级开启）+ 命令面不许跑偏。
+"""终端 attach 准备命令：钉会话 prefix、不开 tmux mouse、attach flag 不翻车。
 
-2026-11-12 用户报「命令行窗口没办法滚动」。根因在 tmux mouse 默认 off 且 attach
-带不了尾巴；修法是独立通道先 new -d + set -t mouse on，再 attach -D。
-这里锁住命令形状：谁以后把 set -g（污染用户全局）或把 mouse 配置删了，测试先叫。
+2026-11-12 一天的教训全锁在这：
+- mouse on 会让 tmux 吃掉左键拖拽，xterm.js 拿不到选区（高亮松手即消失、复制
+  失效，用户点名撤回）→ 滚轮由前端合成 C-b [ + PgUp/PgDn，pre_cmd 只钉 prefix。
+- set -t 会话级，绝不 set -g（用户自己 tmux 的全局偏好，面板无权改）。
+- attach -d（0.x→3.6 通用）；-D 是 tmux 3.6 才加的 flag、-k 从来没进过
+  attach-session——两者都实锤把终端秒断成「会话已结束」。
 """
-import pytest
-
 from backend.ctl.routers.terminal import _TMUX_NAME_RE, _tmux_boot_cmds
 
 
-def test_boot_cmds_enable_mouse_per_session_only():
+def test_boot_cmds_pin_prefix_and_never_touch_mouse_or_global():
     pre, attach = _tmux_boot_cmds("llama-abc123")
     assert "tmux new-session -d -s llama-abc123" in pre
-    assert "tmux set -t llama-abc123 mouse on" in pre
+    assert "tmux set -t llama-abc123 prefix C-b" in pre
+    assert "mouse" not in pre, "tmux mouse 会劫持左键选区，2026-11-12 已撤回，别再塞回来"
     assert "set -g" not in pre and "set -g" not in attach, "禁止动用户 tmux 全局"
-    # 单客户端语义用 attach -d（detach 其他客户端，tmux 0.x→3.6 通用；
-    # 2026-11-12 tvai 3.4 / 2080ai 3.6 双机实测存活）。
-    # -D 是 3.6 才加的（3.4 unknown flag 秒断），-k 根本不存在——都实锤翻过车。
     assert attach == "tmux attach -d -t llama-abc123"
+    assert "-D" not in attach and "-k" not in attach, "3.4 unknown flag，实锤秒断"
 
 
 def test_session_name_whitelist_still_gates_shell_metachars():

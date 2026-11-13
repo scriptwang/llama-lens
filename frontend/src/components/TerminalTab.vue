@@ -19,7 +19,7 @@
       </div>
       <span class="toolbar-spacer" />
       <!-- 显示设置：字号 + 配色主题（localStorage，按浏览器各自记忆，对所有终端即时生效） -->
-      <el-popover trigger="click" placement="bottom-end" :width="300">
+      <el-popover trigger="click" placement="bottom-end" :width="330">
         <template #reference>
           <el-button size="small" plain
                      title="终端字号与配色主题（即时生效，记在本浏览器）">Aa 显示</el-button>
@@ -33,6 +33,7 @@
               <button :disabled="termDisplay.fontSize >= FONT_MAX" @click="bumpFont(1)">A＋</button>
             </div>
           </div>
+          <div class="tdp-div" />
           <div class="tdp-label tdp-sub">配色主题</div>
           <div class="tdp-list">
             <button v-for="p in TERM_PALETTES" :key="p.id" class="tdp-item"
@@ -40,10 +41,11 @@
               <i class="tdp-sw"
                  :style="{ background: p.swatch.background, color: p.swatch.foreground, borderColor: p.swatch.cursor }">Aa</i>
               <span>{{ p.label }}</span>
+              <i v-if="termDisplay.palette === p.id" class="tdp-check">✓</i>
             </button>
           </div>
           <p class="tdp-note">
-            「跟随面板主题」= 面板换肤时终端跟着换（浅色面板 → 浅色终端）；选固定配色则与面板无关。
+            「跟随面板主题」= 终端跟着面板换肤；其余配色与面板无关。设置记在本浏览器。
           </p>
         </div>
       </el-popover>
@@ -557,30 +559,39 @@ watch(() => props.hostId, () => {
 .fp-up-bar { flex: 1; }
 
 /* ---------------- 显示设置浮层（字号 + 配色主题） ---------------- */
-.tdp { display: flex; flex-direction: column; gap: 8px; }
+.tdp { display: flex; flex-direction: column; gap: 10px; }
 .tdp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.tdp-label { font-size: 12px; color: var(--lc-text-muted, #888); }
-.tdp-sub { margin-top: 2px; }
-.tdp-fs { display: flex; align-items: center; gap: 6px; }
-.tdp-fs button {
-  background: transparent; color: var(--lc-text, #ddd); border: 1px solid var(--lc-border, #444);
-  border-radius: 5px; font-size: 12px; padding: 2px 8px; cursor: pointer; font-family: inherit;
+.tdp-label { font-size: 12px; color: var(--lc-text-muted, #888); letter-spacing: .02em; }
+.tdp-sub { margin-top: 0; }
+.tdp-div { height: 1px; background: var(--lc-border, rgba(255,255,255,.08)); margin: 1px 0; }
+.tdp-fs {
+  display: flex; align-items: center; gap: 2px; padding: 2px;
+  background: rgba(127,127,127,.08); border: 1px solid var(--lc-border, rgba(255,255,255,.1));
+  border-radius: 8px;
 }
-.tdp-fs button:hover:not(:disabled) { color: var(--lc-primary, #409eff); border-color: var(--lc-primary, #409eff); }
-.tdp-fs button:disabled { opacity: .45; cursor: default; }
-.tdp-fs b { font-size: 12px; min-width: 44px; text-align: center; }
-.tdp-list { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; max-height: 250px; overflow-y: auto; }
+.tdp-fs button {
+  background: transparent; color: var(--lc-text, #ddd); border: 0;
+  border-radius: 6px; font-size: 12px; padding: 3px 10px; cursor: pointer; font-family: inherit;
+  transition: background .12s, color .12s;
+}
+.tdp-fs button:hover:not(:disabled) { background: color-mix(in srgb, var(--lc-primary, #409eff) 16%, transparent); color: var(--lc-primary, #409eff); }
+.tdp-fs button:disabled { opacity: .4; cursor: default; }
+.tdp-fs b { font-size: 12.5px; min-width: 46px; text-align: center; font-weight: 600; }
+.tdp-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; max-height: 268px; overflow-y: auto; }
 .tdp-item {
-  display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid transparent;
-  border-radius: 5px; background: transparent; color: var(--lc-text, #ddd); font-size: 12px;
-  cursor: pointer; text-align: left; font-family: inherit;
+  position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  border: 1px solid var(--lc-border, rgba(255,255,255,.07)); border-radius: 8px;
+  background: rgba(127,127,127,.05); color: var(--lc-text, #ddd); font-size: 12px;
+  cursor: pointer; text-align: left; font-family: inherit; transition: border-color .12s, background .12s;
 }
 .tdp-item:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 10%, transparent); }
 .tdp-item.on { border-color: var(--lc-primary, #409eff); background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
-.tdp-item span { white-space: nowrap; }
+.tdp-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tdp-sw {
-  flex: none; width: 28px; height: 16px; border-radius: 3px; border: 1px solid;
-  font-size: 9px; line-height: 14px; text-align: center; font-style: normal;
+  flex: none; width: 34px; height: 20px; border-radius: 5px; border: 1px solid;
+  font-size: 10px; line-height: 18px; text-align: center; font-style: normal;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.06);
 }
-.tdp-note { margin: 2px 0 0; font-size: 11px; line-height: 1.6; color: var(--lc-text-muted, #888); }
+.tdp-check { position: absolute; right: 8px; font-style: normal; font-size: 11px; color: var(--lc-primary, #409eff); }
+.tdp-note { margin: 0; font-size: 11px; line-height: 1.6; color: var(--lc-text-muted, #888); }
 </style>

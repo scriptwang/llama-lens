@@ -94,6 +94,39 @@ function initTerm() {
   term.onData((d) => {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input', data: d }))
   })
+  // ---------------- tmux 滚轮：合成按键，不走鼠标 ----------------
+  // 刻意不开 tmux mouse（2026-11-12 开过当晚撤回）：mouse on 会把左键拖拽整个
+  // 喂给 tmux，xterm 选区形同虚设——高亮松手即消失、选中即复制失效。
+  // 滚轮 = C-b [ 进 copy-mode + PgUp/PgDn 翻页；停滚 800ms 自动 Esc 回壳，
+  // 不滚动时 arrow/历史键完全属于 shell。prefix 由后端 attach 时钉死 C-b（会话级）。
+  let copyMode = false
+  let copyExit = 0
+  let wheelAcc = 0
+  term.attachCustomWheelEventHandler((ev) => {
+    if (!props.tmuxName) return true // 无 tmux 的会话：走 xterm 自己的 5000 行回滚
+    ev.preventDefault()
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    wheelAcc += ev.deltaY
+    while (Math.abs(wheelAcc) >= 96) {
+      const down = wheelAcc > 0
+      wheelAcc -= down ? 96 : -96
+      if (!copyMode) { term.input('\x02['); copyMode = true }
+      term.input(down ? '\x1b[6~' : '\x1b[5~')
+    }
+    clearTimeout(copyExit)
+    copyExit = setTimeout(() => {
+      if (copyMode) { term.input('\x1b'); copyMode = false }
+    }, 800)
+    return false
+  })
+  term.onKey(({ domEvent }) => {
+    // 用户敲普通键：tmux 对 copy-mode 未绑定的键自己会退出并透传，别注入 Esc 弄脏；
+    // 翻页/方向键视为滚动还在继续，不拆状态。
+    if (!copyMode) return
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(domEvent.key)) return
+    clearTimeout(copyExit)
+    copyMode = false
+  })
   // 选中即复制（鼠标松开时）
   termHost.value.addEventListener('mouseup', () => {
     const sel = term?.getSelection()
@@ -179,8 +212,9 @@ async function copyText(text) {
     return okc
   } catch { return false }
 }
-// http（非安全上下文）兜底：浮层 textarea 走浏览器原生粘贴（Chrome 下唯一可靠路径，
-// 粘贴到输入框始终放行），读值后 term.paste 发给终端 —— 不依赖 Clipboard API
+// http（非安全上下文）兜底：Chrome 在 http 页面把剪贴板读取封死（不是面板懒），
+// 唯一可靠路径是原生粘贴到输入框。这个浮层因此保留，但做成「零步数」：
+// 出现即聚焦，Ctrl+V 落进去的**那一瞬直接送进终端**（不再按 Enter），Esc 取消。
 let pasteBox = null
 let pasteBoxCleanup = null
 function closePasteBox() {
@@ -192,22 +226,34 @@ function openPasteBox() {
   const box = document.createElement('div')
   box.className = 'term-paste-box'
   const ta = document.createElement('textarea')
-  ta.placeholder = '在此按 Ctrl+V 粘贴，Enter 发送到终端（Esc 取消）'
+  ta.placeholder = 'Ctrl+V 粘贴（即刻进终端）· Esc 取消'
   box.appendChild(ta)
+  const hint = document.createElement('span')
+  hint.className = 'term-paste-hint'
+  hint.textContent = 'http 页面浏览器禁读剪贴板'
+  box.appendChild(hint)
   document.body.appendChild(box)
   pasteBox = box
   ta.focus()
+  const submit = (v) => {
+    closePasteBox()
+    if (v) { term?.paste(v); term?.focus() }
+  }
+  // 粘贴事件即提交：这个浮层的唯一使命是把 Ctrl+V 搬运到终端，别逼用户按第二下
+  ta.addEventListener('paste', (ev) => {
+    const t = ev.clipboardData ? ev.clipboardData.getData('text') : ''
+    if (t) { ev.preventDefault(); submit(t) }
+  })
   const onKey = (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault()
-      const v = ta.value
-      closePasteBox()
-      if (v) { term?.paste(v); term?.focus() }
+      submit(ta.value)
     } else if (e.key === 'Escape') {
       closePasteBox()
+      term?.focus()
     }
   }
-  const onDocDown = (e) => { if (!box.contains(e.target)) closePasteBox() }
+  const onDocDown = (e) => { if (!box.contains(e.target)) { closePasteBox(); term?.focus() } }
   pasteBoxCleanup = () => {
     document.removeEventListener('keydown', onKey, true)
     document.removeEventListener('mousedown', onDocDown)
@@ -290,7 +336,9 @@ defineExpose({ clear: clearTerm, reconnect, paste: pasteText, kill })
 </style>
 
 <style>
-.term-paste-box { position: fixed; top: 18%; left: 50%; transform: translateX(-50%); width: min(560px, 82vw); z-index: 3000; background: #1e2230; border: 1px solid #444c66; border-radius: 8px; padding: 10px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5); }
-.term-paste-box textarea { width: 100%; height: 96px; resize: vertical; background: #12141c; color: #d8dce8; border: 1px solid #333a4d; border-radius: 6px; padding: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; outline: none; }
+/* 粘贴兜底层：贴底、贴手边、Ctrl+V 即走人；不挡阅读区，也不摆成舞台中央的告示牌 */
+.term-paste-box { position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%); width: min(440px, 80vw); z-index: 3000; background: color-mix(in srgb, #1e2230 92%, transparent); border: 1px solid #444c66; border-radius: 10px; padding: 8px; box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55); }
+.term-paste-box textarea { width: 100%; height: 56px; resize: none; background: #12141c; color: #d8dce8; border: 1px solid #333a4d; border-radius: 7px; padding: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; outline: none; }
 .term-paste-box textarea:focus { border-color: #7aa2f7; }
+.term-paste-hint { display: block; margin-top: 5px; font-size: 11px; color: #6b7590; text-align: right; }
 </style>

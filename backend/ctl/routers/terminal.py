@@ -74,12 +74,15 @@ def _has_tmux(client) -> bool:
 def _tmux_boot_cmds(name: str) -> tuple:
     """attach 前的两步准备，返回 (独立通道预置命令, 主通道命令)。
 
-    滚轮滚动（2026-11-12 用户报「输出超过屏幕高度没法滚动」）：tmux 的 mouse 默认
-    off，attach 之后滚轮既不会被转发给 tmux 翻页、也不会落到 xterm 自己的回滚缓冲
-    （tmux 占着备用屏），两头失灵。mouse 只给本面板的会话开（set -t 会话级，
-    **绝不 set -g**——那是用户自己 tmux 的全局偏好，面板无权改）。
+    刻意**不开 tmux mouse**（2026-11-12 晚开过一版，当晚撤回）：mouse on 会把
+    左键拖拽整个喂给 tmux，xterm.js 就拿不到选区——高亮松手即消失、复制失效，
+    用户点名「选中后要能消失不了…选中就要能复制」。滚轮改由前端合成 tmux 按键
+    （C-b [ 进 copy-mode + PgUp/PgDn，闲置 800ms 自动 Esc 退出），这里只需把
+    会话 prefix 钉死成 C-b（会话级 set -t，tmux 3.0a+；**绝不 set -g**——用户
+    自己 tmux 的全局偏好面板无权改），前端才不用猜用户 ~/.tmux.conf 把 prefix
+    改成了什么。
     attach 命令不能带尾巴（tmux 的 \\; 要等 attach 退出才执行后续），所以先走
-    _tmux_exec 独立通道保证会话存在 + 开 mouse，再 attach；-d 保持
+    _tmux_exec 独立通道备会话，再 attach；-d 保持
     「本连接是唯一客户端」的既有语义（attach-session -d = detach 其他客户端，
     从 tmux 0.x 一路活到 3.6，2026-11-12 在 tvai 3.4 / 2080ai 3.6 双机实测存活。
     **不要想用 -D/-k**：attach -D 是 tmux 3.6 才加的 flag，3.4 报
@@ -87,7 +90,7 @@ def _tmux_boot_cmds(name: str) -> tuple:
     秒断成「会话已结束」（同日晚实锤两轮）。new-session -d 撞已存在会话时
     stderr 吞掉，与旧命令 new-session -A 容错等价）。name 已过白名单。
     """
-    return ("tmux new-session -d -s %s 2>/dev/null; tmux set -t %s mouse on" % (name, name),
+    return ("tmux new-session -d -s %s 2>/dev/null; tmux set -t %s prefix C-b" % (name, name),
             "tmux attach -d -t %s" % name)
 
 
