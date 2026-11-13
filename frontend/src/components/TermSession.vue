@@ -212,64 +212,39 @@ async function copyText(text) {
     return okc
   } catch { return false }
 }
-// http（非安全上下文）兜底：Chrome 在 http 页面把剪贴板读取封死（不是面板懒），
-// 唯一可靠路径是原生粘贴到输入框。这个浮层因此保留，但做成「零步数」：
-// 出现即聚焦，Ctrl+V 落进去的**那一瞬直接送进终端**（不再按 Enter），Esc 取消。
-let pasteBox = null
-let pasteBoxCleanup = null
-function closePasteBox() {
-  if (pasteBoxCleanup) { pasteBoxCleanup(); pasteBoxCleanup = null }
-  if (pasteBox) { pasteBox.remove(); pasteBox = null }
+// http（非安全上下文）粘贴：Chrome 在 http 页面禁程序化读剪贴板，也禁止网页伪造
+// Ctrl+V（paste 事件必须由真实按键产生）——浏览器手里只剩用户那一键。
+// 所以右键不再弹任何浮层：焦点留在终端，Ctrl+V 直接进 xterm；只给一条 2s 自淡
+// 气泡交代手势。https/localhost 走上面的 readText，连气泡都不出现。
+let pasteHint = null
+let pasteHintTimer = 0
+function showPasteHint(msg) {
+  const wrap = termHost.value?.parentElement
+  if (!wrap) return
+  clearTimeout(pasteHintTimer)
+  if (!pasteHint) {
+    pasteHint = document.createElement('div')
+    pasteHint.className = 'term-paste-hint'
+  }
+  pasteHint.textContent = msg
+  if (!pasteHint.isConnected) wrap.appendChild(pasteHint)
+  pasteHint.classList.add('show')
+  pasteHintTimer = setTimeout(() => pasteHint?.classList.remove('show'), 2200)
 }
-function openPasteBox() {
-  closePasteBox()
-  const box = document.createElement('div')
-  box.className = 'term-paste-box'
-  const ta = document.createElement('textarea')
-  ta.placeholder = 'Ctrl+V 粘贴（即刻进终端）· Esc 取消'
-  box.appendChild(ta)
-  const hint = document.createElement('span')
-  hint.className = 'term-paste-hint'
-  hint.textContent = 'http 页面浏览器禁读剪贴板'
-  box.appendChild(hint)
-  document.body.appendChild(box)
-  pasteBox = box
-  ta.focus()
-  const submit = (v) => {
-    closePasteBox()
-    if (v) { term?.paste(v); term?.focus() }
-  }
-  // 粘贴事件即提交：这个浮层的唯一使命是把 Ctrl+V 搬运到终端，别逼用户按第二下
-  ta.addEventListener('paste', (ev) => {
-    const t = ev.clipboardData ? ev.clipboardData.getData('text') : ''
-    if (t) { ev.preventDefault(); submit(t) }
-  })
-  const onKey = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault()
-      submit(ta.value)
-    } else if (e.key === 'Escape') {
-      closePasteBox()
-      term?.focus()
-    }
-  }
-  const onDocDown = (e) => { if (!box.contains(e.target)) { closePasteBox(); term?.focus() } }
-  pasteBoxCleanup = () => {
-    document.removeEventListener('keydown', onKey, true)
-    document.removeEventListener('mousedown', onDocDown)
-  }
-  document.addEventListener('keydown', onKey, true)
-  setTimeout(() => document.addEventListener('mousedown', onDocDown), 0)
+function hidePasteHint() {
+  clearTimeout(pasteHintTimer)
+  pasteHint?.classList.remove('show')
 }
 async function pasteText() {
   term?.focus()
   try {
     if (navigator.clipboard?.readText) {
       const text = await navigator.clipboard.readText()
-      if (text) { term?.paste(text); return }
+      if (text) term?.paste(text)
+      return
     }
-  } catch { /* 继续回退 */ }
-  // 回退：聚焦 xterm 隐藏输入框触发浏览器原生粘贴（Firefox 可用）
+  } catch { /* 权限被拒 / API 不可用 → 走提示 */ }
+  // Firefox 等允许 execCommand('paste') 的浏览器直接命中
   try {
     const ta = term?.textarea
     if (ta) {
@@ -277,8 +252,9 @@ async function pasteText() {
       if (document.execCommand('paste')) return
     }
   } catch { /* ignore */ }
-  // Chrome + http：Clipboard API 不可用 → 浮层原生粘贴
-  openPasteBox()
+  // Chrome + http：只剩真按键。焦点还给终端，按 Ctrl+V 即刻进终端。
+  term?.focus()
+  showPasteHint('按 Ctrl+V 粘贴进终端（http 页面浏览器禁程序化读取剪贴板）')
 }
 function onContextMenu(e) {
   e.preventDefault()
@@ -316,11 +292,13 @@ watch(() => props.active, (a) => {
       refit()
     })
   } else {
-    closePasteBox()
+    hidePasteHint()
   }
 })
 onBeforeUnmount(() => {
-  closePasteBox()
+  hidePasteHint()
+  pasteHint?.remove()
+  pasteHint = null
   ro?.disconnect()
   if (ws) { try { ws.close() } catch { /* ignore */ } }
   term?.dispose()
@@ -336,9 +314,7 @@ defineExpose({ clear: clearTerm, reconnect, paste: pasteText, kill })
 </style>
 
 <style>
-/* 粘贴兜底层：贴底、贴手边、Ctrl+V 即走人；不挡阅读区，也不摆成舞台中央的告示牌 */
-.term-paste-box { position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%); width: min(440px, 80vw); z-index: 3000; background: color-mix(in srgb, #1e2230 92%, transparent); border: 1px solid #444c66; border-radius: 10px; padding: 8px; box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55); }
-.term-paste-box textarea { width: 100%; height: 56px; resize: none; background: #12141c; color: #d8dce8; border: 1px solid #333a4d; border-radius: 7px; padding: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; outline: none; }
-.term-paste-box textarea:focus { border-color: #7aa2f7; }
-.term-paste-hint { display: block; margin-top: 5px; font-size: 11px; color: #6b7590; text-align: right; }
+/* 粘贴提示气泡：贴底居中，2s 自淡，pointer-events:none——它是提示不是对话框 */
+.term-paste-hint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 30; pointer-events: none; opacity: 0; transition: opacity .3s; background: rgba(20, 24, 36, 0.88); border: 1px solid rgba(122, 162, 247, 0.35); border-radius: 8px; padding: 6px 14px; font-size: 12px; color: #c8d0e0; white-space: nowrap; }
+.term-paste-hint.show { opacity: 1; }
 </style>
