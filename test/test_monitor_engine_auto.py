@@ -222,5 +222,36 @@ def test_identity_change_reprobes_bypassing_throttle(monkeypatch, fake_factory):
     assert len(calls) == 1 and calls[0]["comm"] == "ninfer-serve"
 
 
+def test_identity_arrival_after_shape_guess_reprobes_immediately(monkeypatch, fake_factory):
+    """开机竞态（2026-11-13 tvai 实锤）：首探早于 SSH 身份到位，HTTP 形状把 ninfer
+    判成 llama_cpp；身份下一拍到齐 → 立刻重判，不许顶满 60s 节流。"""
+    calls = []
+
+    async def fake_detect(http, proc=None):
+        calls.append(proc)
+        if proc:
+            return Detection("ninfer", "端口进程自证：comm=ninfer-serve")
+        return Detection("llama_cpp", "/props+/slots 形状")
+    monkeypatch.setattr(mon, "detect_engine", fake_detect)
+
+    m = mon.HostMonitor(_cfg("auto"), GlobalConfig())
+    m._last_detect = __import__("time").time() + 10**6   # 节流窗口内
+    m.ssh_poller.identity = {}                           # 首拍身份还没反查到
+
+    n = [0]
+
+    async def fake_sleep(_s):
+        n[0] += 1
+        if n[0] == 1:
+            m.ssh_poller.identity = {"pid": 971656, "comm": "ninfer-serve",
+                                     "argv0": "/root/ninfer-gsq/build/apps/ninfer-serve"}
+        else:
+            m._stopped = True
+    monkeypatch.setattr(mon.asyncio, "sleep", fake_sleep)
+    run(m._auto_recheck_loop())
+    # 第一拍（身份空）不探；第二拍身份到齐立即探，且带着进程自证
+    assert len(calls) == 1 and calls[0]["comm"] == "ninfer-serve"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

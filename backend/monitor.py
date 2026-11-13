@@ -219,8 +219,14 @@ class HostMonitor:
                        ident.get("exe"), ident.get("engine_bin"), ident.get("module"))
                 ident_changed = (self._identity_sig is not None
                                  and sig != self._identity_sig and any(sig))
+                # 开机竞态（2026-11-13 tvai 实锤）：首探跑在 SSH 端口反查之前，没有
+                # 进程自证可喂，只能按 HTTP 形状判——ninfer 照抄 llama 的 /props+/slots
+                # 就被判成 llama_cpp，徽章错挂到下个节流周期才换（17:20:48 身份到位，
+                # 17:21:47 才纠正，顶满 60s）。身份首次到位不等节流，立刻重判。
+                prev_had_ident = bool(any(self._identity_sig)) if self._identity_sig else False
                 self._identity_sig = sig
-                if not ident_changed and time.time() - self._last_detect < 60:
+                if (not ident_changed and not (any(sig) and not prev_had_ident)
+                        and time.time() - self._last_detect < 60):
                     continue
                 await self._resolve_engine()
             except Exception:
