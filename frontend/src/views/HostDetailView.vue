@@ -920,7 +920,8 @@ const chartCtx = computed(() => {
       silent: true,
       symbol: 'none',
       lineStyle: { color: chartTheme().red, type: 'dashed', width: 1 },
-      label: { color: chartTheme().red, fontSize: 10, formatter: `n_ctx ${fmtNum(total)}` },
+      label: { color: chartTheme().red, fontSize: 10, position: 'insideEndTop',
+               formatter: `n_ctx ${fmtNum(total)}` },
       data: [{ yAxis: total }]
     }
   }
