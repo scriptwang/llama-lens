@@ -114,19 +114,22 @@ SPECS: Dict[str, EngineSpec] = {
         default_port=8080,
         probe=Probe(path="/health", json_field="status", json_equals="ok", version_field="version"),
         info=Probe(path="/health", version_field="version"),
-        ctx_kind=CTX_KIND_KV,
+        ctx_kind=CTX_KIND_CTX,   # 会话口径取 /slots 逐槽 n_prompt_tokens（2026-11-13 实测）；
+                                 # kv gauge 是池分配量（准入即整池划拨），只进 kv 块
         process=ProcessSpec(comm="ninfer-serve", cmdline="ninfer-serve"),
         unit_hint="ninfer.service",
         metrics_source=SRC_PROMETHEUS,
         capabilities=frozenset({
-            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE,
+            CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE, CAP_SLOTS,
             CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_METRICS_SCRAPE, CAP_MODEL_INVENTORY,
         }),
         model_globs=(".ninfer",),
         model_switchable=False,   # 制品在启动时固定 GPU 驻留，切换=重启进程，不做
         log_glob="*.log",
         notes="单卡单模型 1-8 执行道；/metrics 为冒号命名空间 Prometheus"
-              "（llamacpp: 兼容族 + ninfer: 自有族，2026-10-09 tvai 实测）",
+              "（llamacpp: 兼容族 + ninfer: 自有族，2026-10-09 tvai 实测；"
+              "2026-11-13 复测 /metrics 已需 key；kv_cache_* = 池分配量非会话占用，"
+              "会话占用走 /slots n_prompt_tokens）",
     ),
     "vllm": EngineSpec(
         type="vllm",

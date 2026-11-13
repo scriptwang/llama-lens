@@ -5,7 +5,10 @@
 - GET /metrics  → Prometheus，**冒号命名空间**：同时暴露 llama.cpp 兼容族 llamacpp:
                   与 NInfer 自有族 ninfer:（实测 20 个指标，无 label）
 - GET /v1/models→ 模型清单（id / max_model_len / context_window / meta.n_params / status.value）
-- 鉴权：Authorization: Bearer <api-key>；无 key 时 /v1/models 与 /metrics 均 401
+- GET /slots    → llama.cpp 兼容族逐槽数组（n_ctx / n_prompt_tokens，**无 n_decoded**；
+                  2026-11-13 实抓。上下文会话口径由此而来，不是 kv gauge）
+- 鉴权：Authorization: Bearer <api-key>；无 key 时 /v1/models、/metrics、/slots 均 401
+        （仅 /health 免 key；2026-11-13 复测 /metrics 已不再免 key，旧笔记过期）
 
 速度口径（关键，NInfer 的计数器分两种递增方式）：
 - **按请求完成才递增**：llamacpp:tokens_predicted_total、llamacpp:prompt_tokens_total、
@@ -101,6 +104,12 @@ class NinferEngine(EngineAdapter):
                          "prefilling": None, "paused": None},
             "kv": {"used": None, "total": None, "pct": None, "remaining": None,
                    "unit": "tokens", "exhausted_delta": None},
+            # 会话上下文口径（2026-11-13 实测定夺）：llamacpp:kv_cache_tokens 是
+            # **池分配量**——准入即整池划拨，忙时恒 = 池容量（174080 / ratio 恒 1），
+            # 拿它当「当前上下文占用」必然失真：用户 70k 会话被显示成「剩 0」。
+            # 真占用在 /slots 逐槽 n_prompt_tokens（llama.cpp 兼容族，带 key 实抓）。
+            "ctx": {"used": None, "total": None, "pct": None},
+            "slots": [],
             "cache_hit_rate": None,
             "cache_hit_source": None,      # counters（窗口差分）| totals（开机累计）
             "speculative": {"rounds": None, "draft_tokens": None, "accepted_tokens": None,
@@ -142,6 +151,15 @@ class NinferEngine(EngineAdapter):
         if metrics:
             online = True
             self._apply_metrics(metrics)
+
+        # /slots：会话级上下文真占用 + 槽位视图（2026-11-13 带 key 实抓确认存在，
+        # 此前 spec 未声明 CAP_SLOTS 一直没拉）。401/404 不炸，退回 None 不猜。
+        ok_s, _, slots = await self._http.get("/slots")
+        if ok_s and isinstance(slots, list):
+            self._apply_slots(slots)
+        else:
+            self.state["slots"] = []
+            self.state["ctx"] = {"used": None, "total": None, "pct": None}
 
         if online != self.state["online"]:
             self.events.set_engine_online(now, online, self._model_name,
@@ -249,6 +267,37 @@ class NinferEngine(EngineAdapter):
         if new_base:
             self._counters = new_base
 
+    def _apply_slots(self, slots: list) -> None:
+        """llama.cpp 兼容族 /slots → 会话上下文 + 槽位视图（2026-11-13 tvai 实抓形制：
+        {id, is_processing, n_ctx, n_prompt_tokens, n_prompt_tokens_cache, retained,
+        session_digest, speculative, checkpoints}；**无 n_decoded**，故 used 只含
+        prompt 侧，生成驻留部分该 gauge 不暴露——按缺数据处理，不用 decode 计数器猜）。
+        聚合与 llama.cpp 适配器同口径：used = 各槽最大值，total = 各槽 n_ctx 最大值。"""
+        out = []
+        agg_used = None
+        agg_total = 0
+        for slot in slots:
+            if not isinstance(slot, dict):
+                continue
+            n_ctx = slot.get("n_ctx") or 0
+            ctx_used = slot.get("n_prompt_tokens") or 0
+            item = dict(slot)
+            item["ctx_used"] = ctx_used
+            item["ctx_pct"] = round(ctx_used / n_ctx * 100.0, 2) if n_ctx else None
+            item["speculative"] = bool(slot.get("speculative"))
+            out.append(item)
+            if agg_used is None or ctx_used > agg_used:
+                agg_used = ctx_used
+            if n_ctx > agg_total:
+                agg_total = n_ctx
+        self.state["slots"] = out
+        self.state["ctx"] = {
+            "used": agg_used,
+            "total": agg_total or None,
+            "pct": round(agg_used / agg_total * 100.0, 1)
+                   if (agg_used is not None and agg_total) else None,
+        }
+
     async def _slow_cycle(self) -> None:
         ok, _, data = await self._http.get("/v1/models")
         if not ok or not isinstance(data, dict):
@@ -315,8 +364,8 @@ class NinferEngine(EngineAdapter):
             "prompt_speed_tps": round(prompt, 2),
             "speed_source": source,
             "log": None,
-            "slots": [],
-            "ctx": kv,
+            "slots": list(st["slots"]),
+            "ctx": dict(st["ctx"]),
             "kv": kv,
             "cache_hit_rate": st.get("cache_hit_rate"),
             "cache_hit_source": st.get("cache_hit_source"),

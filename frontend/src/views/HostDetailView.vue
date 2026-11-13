@@ -691,6 +691,7 @@ const topStats = computed(() => {
     ctxRemain: ctx.remaining,
     ctxTotal: ctx.total,
     ctxPct: ctx.pct,
+    ctxKind: ctx.kind || '',
     gpus: (hm.gpus || []).map((g) => ({
       idx: g.index,
       util: g.util_pct,

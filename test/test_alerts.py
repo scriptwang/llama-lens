@@ -91,3 +91,27 @@ def test_kv_missing_exhausted_field_still_safe():
     del eng2["ctx"]["exhausted_delta"]
     m2 = {x["metric"]: x["level"] for x in evaluate_alerts(DEFAULT_THRESHOLDS, eng2, _hm())}
     assert m2["ctx"] == "warn"
+
+
+# ---------------- ninfer 2026-11-13：ctx=会话(kind=ctx) + kv=池分离 ----------------
+def _ninfer_engine(ctx_pct, exhausted_delta=0):
+    """ctx 块是会话语义（kind=ctx，走阈值告警），池 exhausted 计数器挪到 kv 块。"""
+    eng = _llama()
+    eng["ctx"] = {"pct": ctx_pct, "kind": "ctx", "used": 70575, "total": 262144}
+    eng["kv"] = {"exhausted_delta": exhausted_delta, "used": 174080, "pct": 100.0}
+    eng["queue"] = {"waiting": 0}
+    return eng
+
+
+def test_ninfer_pool_exhausted_still_danger_via_kv():
+    """会话语义引擎的池准入失败（kv.exhausted_delta>0）仍触发 ctx danger，不因口径切换丢信号。"""
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, _ninfer_engine(26.9, exhausted_delta=1), _hm())
+    m = {x["metric"]: x["level"] for x in a}
+    assert m["ctx"] == "danger"
+
+
+def test_ninfer_session_pct_uses_threshold():
+    """无准入失败时，ctx 按会话占用百分比走阈值（90% → danger），与 llama.cpp 同口径。"""
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, _ninfer_engine(92.0), _hm())
+    m = {x["metric"]: x["level"] for x in a}
+    assert m["ctx"] in ("warn", "danger")

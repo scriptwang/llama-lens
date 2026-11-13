@@ -76,7 +76,14 @@ def evaluate_alerts(thresholds: Dict[str, Dict[str, float]],
             if pct is not None and pct >= 98.0 and waiting > 0:
                 add("ctx", "warn", pct, 98.0)
     else:
-        check("ctx", ctx_blk.get("pct"), "ctx")
+        # 会话语义引擎也可能带缓存池（ninfer 2026-11-13 起 ctx=会话 / kv=池分离）：
+        # 池准入失败仍是 ctx 告警的 danger 证据，从 kv 块补读，不因口径切换丢信号。
+        kv_blk = engine.get("kv") or {}
+        d_ex = kv_blk.get("exhausted_delta")
+        if d_ex is not None and d_ex > 0:
+            add("ctx", "danger", d_ex, 0)
+        else:
+            check("ctx", ctx_blk.get("pct"), "ctx")
 
     # 投机解码接受率（统一字段 speculative.accept_rate；阈值键沿用 mtp，用户配置不变）
     spec = engine.get("speculative") or {}

@@ -313,14 +313,50 @@ def test_kv_exhausted_delta_is_admission_harm_signal():
 
 
 def test_snapshot_block_exposes_cache_fields():
-    """cache_hit_rate 在引擎块顶层（与 sglang 同键），exhausted_delta 在 ctx/kv 块内。"""
+    """cache_hit_rate 在引擎块顶层（与 sglang 同键）；exhausted_delta 只在 kv（池）块——
+    2026-11-13 起 ctx 块是会话语义（/slots），不再挂池计数器。"""
     e = _engine()
     e._apply_metrics(parse(METRICS_1))
     e._apply_metrics(parse(METRICS_2))
     b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
     assert b["cache_hit_rate"] == 0.5
     assert b["cache_hit_source"] == "counters"
-    assert b["ctx"]["exhausted_delta"] == 0 and b["kv"]["exhausted_delta"] == 0
+    assert b["kv"]["exhausted_delta"] == 0
+    assert "exhausted_delta" not in b["ctx"]
+
+
+# ---------------------------------------------------------------- 会话上下文（/slots）
+# 2026-11-13 tvai.lan:8080 带 key 实抓：忙时 kv gauge 恒 = 池容量（174080 / ratio 1），
+# 真实会话占用在 /slots。若再把 kv 当 ctx 用，70k 会话会显示成「剩 0」。
+TVAI_SLOTS_BUSY = [
+    {"checkpoints": [], "id": 0, "is_processing": True, "n_ctx": 262144,
+     "n_prompt_tokens": 70575, "n_prompt_tokens_cache": 65000, "retained": False,
+     "session_digest": "", "speculative": True},
+    {"checkpoints": [], "id": 1, "is_processing": False, "n_ctx": 262144,
+     "n_prompt_tokens": 0, "n_prompt_tokens_cache": 0, "retained": False,
+     "session_digest": "", "speculative": True},
+]
+
+
+def test_slots_drive_session_ctx_not_pool_gauge():
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))     # 池 gauge：kv_cache_tokens=128000 ratio=1
+    e._apply_slots(TVAI_SLOTS_BUSY)
+    b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
+    assert b["ctx"]["used"] == 70575 and b["ctx"]["total"] == 262144
+    assert b["ctx"]["pct"] == 26.9
+    assert b["kv"]["used"] == 128000       # 池口径保留在 kv 块，两个语义不再混用
+    assert len(b["slots"]) == 2 and b["slots"][0]["ctx_used"] == 70575
+    assert b["ctx"]["kind"] == "ctx"
+
+
+def test_slots_missing_keeps_ctx_unknown():
+    """引擎不暴露 /slots（旧版 401/404）：ctx 必须 None，不得回退到池 gauge 造假数。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))
+    b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
+    assert b["ctx"]["used"] is None and b["ctx"]["total"] is None
+    assert b["kv"]["used"] == 128000
 
 
 # ---------------------------------------------------------------- 进程参数补充（仿 free 展示的数据源）
@@ -338,19 +374,19 @@ def test_parse_proc_flags():
 
 def test_build_block_enriches_from_cmdline():
     """--max-concurrency → queue.max_running（任务卡「0 / 2」）；
-    --kv-capacity → 池精确容量（优先于 used/ratio 反推）；exhausted_total 累计展示。"""
+    --kv-capacity → **kv 池**精确容量（优先于 used/ratio 反推；ctx 块是会话口径不吃池容量）。"""
     e = _engine()
     e._apply_metrics(parse(METRICS_1))     # ratio=1 → used/ratio 反推 total=128000
     hm = {"process": {"cmdline": NINFER_CMDLINE}}
     b = e.snapshot_block(hm, 150.0, 1000.0, "metrics")
     assert b["queue"]["max_running"] == 2
-    assert b["ctx"]["total"] == 128000
+    assert b["kv"]["total"] == 128000
     # ratio 精度有限（0.973）：cmdline 容量下 pct/remaining 按精确值重算
     e._apply_metrics(parse(METRICS_IDLE))  # kv 124544 / ratio 0.973
     b2 = e.snapshot_block(hm, 0.0, 0.0, "metrics")
-    assert b2["ctx"]["total"] == 128000
-    assert b2["ctx"]["remaining"] == 128000 - 124544
-    assert b2["ctx"]["pct"] == 97.3
+    assert b2["kv"]["total"] == 128000
+    assert b2["kv"]["remaining"] == 128000 - 124544
+    assert b2["kv"]["pct"] == 97.3
 
 
 def test_no_max_context_metric_and_no_fabricated_field():
@@ -375,8 +411,8 @@ def test_snapshot_block_capabilities_and_semantics():
     b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
     assert b["display"] == "NInfer"
     assert "queue" in b["capabilities"] and "metrics_scrape" in b["capabilities"]
-    assert "slots" not in b["capabilities"]        # ninfer 无 slot 概念
-    assert b["ctx"]["kind"] == "kv"
+    assert "slots" in b["capabilities"]         # /slots 带 key 实抓存在（2026-11-13）
+    assert b["ctx"]["kind"] == "ctx"            # 会话口径；池口径在 b["kv"]
     assert b["speculative"]["kind"] == "mtp"       # 有 accept_rate → 百分比口径
     assert b["queue"]["waiting"] == 3
 
