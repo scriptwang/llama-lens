@@ -64,22 +64,28 @@ export function baseOption() {
 
 export function lineSeries(name, data, color, opts = {}) {
   const t = chartTheme()
+  // 长序列性能预算（2026-11-13，监控页 12 图 × 最多 3600 点 × 每 1-2s 刷新实测卡顿）：
+  // ① canvas 阴影拖影按路径逐帧重算，长路径下是 CPU 黑洞，长序列直接砍掉；
+  // ② smooth 贝塞尔的路径构建同样随点数膨胀，长序列用折线；
+  // ③ LTTB 抽样把绘制点降到像素量级，肉眼无损。
+  const long = data.length > 1200
   const s = {
     name,
     type: 'line',
     data,
-    smooth: opts.step ? false : 0.2,
+    smooth: opts.step || long ? false : 0.2,
     step: opts.step ? 'start' : false,
     symbol: 'none',
     connectNulls: !!opts.connectNulls,
     lineStyle: {
       width: 1.5,
       color,
-      ...(t.glow ? { shadowBlur: 8, shadowColor: `${color}55` } : {})
+      ...(t.glow && !long ? { shadowBlur: 8, shadowColor: `${color}55` } : {})
     },
     itemStyle: { color },
     emphasis: { focus: 'series' }
   }
+  if (long) s.sampling = 'lttb'
   if (opts.stack) s.stack = opts.stack
   if (opts.area) {
     s.areaStyle = t.glow

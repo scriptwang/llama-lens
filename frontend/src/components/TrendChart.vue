@@ -50,16 +50,22 @@ function buildOption() {
     const pal = palette()
     const color = s.color || pal[i % pal.length]
     const data = (s.ts || []).map((t, j) => [t * 1000, s.values[j] === null || s.values[j] === undefined ? null : s.values[j]])
+    let built
     if (s.bar) {
-      return ed.barSeries(s.name, data, color, { barMaxWidth: s.barMaxWidth })
+      built = ed.barSeries(s.name, data, color, { barMaxWidth: s.barMaxWidth })
+    } else {
+      built = ed.lineSeries(s.name, data, color, {
+        step: s.step,
+        area: s.area,
+        stack: s.stack,
+        markLine: s.markLine,
+        connectNulls: s.connectNulls
+      })
     }
-    return ed.lineSeries(s.name, data, color, {
-      step: s.step,
-      area: s.area,
-      stack: s.stack,
-      markLine: s.markLine,
-      connectNulls: s.connectNulls
-    })
+    // 稳定 id：名字没变的更新走 merge 原地换数据，不重建 series（2026-11-13 性能：
+    // 此前每 1-2s 快照全量 replaceMerge，12 图 × 数千点反复重建是页面 CPU 大头）
+    built.id = s.name || ('s' + i)
+    return built
   })
   if (props.yMax !== null) opt.yAxis.max = props.yMax
   if (props.yMin !== null) opt.yAxis.min = props.yMin
@@ -98,9 +104,21 @@ function formatAxisTime(v, span) {
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
 }
 
+let dirty = false
+let lastSig = null
 function render() {
   if (!chart) return
-  chart.setOption(buildOption(), { replaceMerge: ['series'] })
+  if (!hasBox(el.value)) { dirty = true; return } // 非当前 Tab（v-show 隐藏）不做 setOption：
+  // 你在终端页时监控的 12 张图不该每 1-2s 照算不误（2026-11-13 性能）。切回时 RO 补渲染。
+  const opt = buildOption()
+  const sig = opt.series.map((s) => s.id).join('\u0000')
+  if (sig === lastSig && !dirty) {
+    chart.setOption(opt) // 序列名单没变：按 id merge，只换数据
+  } else {
+    chart.setOption(opt, { replaceMerge: ['series'] })
+    lastSig = sig
+  }
+  dirty = false
 }
 
 // echarts-dark 懒加载：echarts 不进首屏 vendor，仅在图表真正挂载时下载
@@ -119,7 +137,7 @@ onMounted(async () => {
       if (el.value && hasBox(el.value)) { chart = ed.initChart(el.value); render() }
       return
     }
-    if (hasBox(el.value)) chart.resize()
+    if (hasBox(el.value)) { chart.resize(); if (dirty) render() }
   })
   ro.observe(el.value)
 })

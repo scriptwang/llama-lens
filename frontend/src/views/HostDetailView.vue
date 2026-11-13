@@ -944,7 +944,11 @@ onMounted(() => {
   loadHistory()
   loadUiCfg()
   resolveFilesDbId()
-  histTimer = setInterval(() => { if (!isCustom.value) loadHistory() }, 5000)  // 自定义范围为静态历史时段，不轮询
+  // 自定义范围是静态历史时段不轮询；非监控子页/页面隐藏也不拉——
+  // 一次 history 200KB+，人在终端页每 5s 解析一次纯属白烧 CPU（2026-11-13 性能）
+  histTimer = setInterval(() => {
+    if (!isCustom.value && currentTab.value === 'monitor' && !document.hidden) loadHistory()
+  }, 5000)
   document.addEventListener('visibilitychange', onVisibilityChange)
   measureTabs()
   window.addEventListener('resize', measureTabs)

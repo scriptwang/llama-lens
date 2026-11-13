@@ -1,7 +1,7 @@
 """REST 路由（架构文档 §6.1）。"""
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -31,12 +31,20 @@ _GPU_1M_KEYS = (("util_avg", "gpu_util_"), ("mem_max", "gpu_mem_"),
                 ("temp_max", "gpu_temp_"), ("power_avg", "gpu_power_"))
 
 
+def _pts_out(pts: List[Tuple[float, Any]]) -> Dict[str, Any]:
+    """ts 保留 0.1s、值保留 3 位小数：曲线图的像素分辨不出更多位数，
+    但 JSON 字节数能少将近一半（2026-11-13 性能：history 一次 295KB 每 5s 一轮，
+    全精度 double 是主要体积来源）。"""
+    return {"ts": [round(t, 1) for t, _ in pts],
+            "values": [(round(v, 3) if isinstance(v, float) else v) for _, v in pts]}
+
+
 def _series_from_rows(rows: List[tuple], colmap: Dict[str, int]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for name, idx in colmap.items():
         pts = downsample([(r[0], r[idx]) for r in rows], 600)
         if pts:
-            out[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
+            out[name] = _pts_out(pts)
     return out
 
 
@@ -60,7 +68,7 @@ def _gpu_series(rows: List[tuple], json_idx: int, keys) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for name, pts in acc.items():
         pts = downsample(pts, 600)
-        out[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
+        out[name] = _pts_out(pts)
     return out
 
 
