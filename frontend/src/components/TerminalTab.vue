@@ -4,6 +4,10 @@
       <span class="term-status" :class="'st-' + activeStatus">
         <span class="st-dot" />{{ activeStatusText }}
       </span>
+      <span v-if="activeNoPersist" class="term-warn"
+            title="主机上没有 tmux 程序：会话不保持——刷新、断线、面板重启都会丢现场（含运行中的程序）。在主机装 tmux（如 apt install tmux）后点「重连」即可保持">
+        ⚠ 主机无 tmux · 不保持
+      </span>
       <span v-if="hostLabel" class="term-host-label">{{ hostLabel }}</span>
       <div class="term-tabs">
         <div v-for="t in tabs" :key="t.id" class="term-tab" :class="{ on: t.id === activeTabId }"
@@ -136,6 +140,9 @@ const activeStatus = computed(() => (activeTab.value ? sessStatus.value[activeTa
 const activeStatusText = computed(() => ({
   idle: '未连接', connecting: '连接中', connected: '已连接', closed: '已断开', error: '连接失败',
 }[activeStatus.value] || ''))
+// 主机无 tmux：后端 ready 帧带 persist=false（tmux 探测失败回退普通 shell），必须说出来
+const activeNoPersist = computed(() =>
+  activeStatus.value === 'connected' && sessPersist.value[activeTab.value?.activeId] === false)
 
 function genTmuxName() { return 'llama-' + Math.random().toString(36).slice(2, 8) }
 function usedSessionNums() {
@@ -528,6 +535,7 @@ watch(() => props.hostId, () => {
 }
 .term-toolbar { display: flex; align-items: center; gap: 6px; margin-bottom: 0; }
 .term-status { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 1px 8px; border-radius: 20px; border: 1px solid var(--lc-border, #333); white-space: nowrap; }
+.term-warn { display: inline-flex; align-items: center; font-size: 11.5px; padding: 1px 8px; border-radius: 20px; border: 1px solid var(--el-color-warning, #b8863b); color: var(--el-color-warning, #e6a23c); background: rgba(230, 162, 60, .08); white-space: nowrap; cursor: help; }
 .st-dot { width: 8px; height: 8px; border-radius: 50%; background: #888; }
 .st-connected { color: #22c55e; } .st-connected .st-dot { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
 .st-connecting { color: #eab308; } .st-connecting .st-dot { background: #eab308; animation: term-pulse 1s infinite; }
