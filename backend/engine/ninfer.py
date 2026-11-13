@@ -110,6 +110,7 @@ class NinferEngine(EngineAdapter):
             # 真占用在 /slots 逐槽 n_prompt_tokens（llama.cpp 兼容族，带 key 实抓）。
             "ctx": {"used": None, "total": None, "pct": None},
             "slots": [],
+            "ctx_last_used": None,
             "cache_hit_rate": None,
             "cache_hit_source": None,      # counters（窗口差分）| totals（开机累计）
             "speculative": {"rounds": None, "draft_tokens": None, "accepted_tokens": None,
@@ -160,6 +161,7 @@ class NinferEngine(EngineAdapter):
         else:
             self.state["slots"] = []
             self.state["ctx"] = {"used": None, "total": None, "pct": None}
+            self.state["ctx_last_used"] = None  # /slots 失联：旧观测不可信，禁止 carry
 
         if online != self.state["online"]:
             self.events.set_engine_online(now, online, self._model_name,
@@ -290,6 +292,17 @@ class NinferEngine(EngineAdapter):
                 agg_used = ctx_used
             if n_ctx > agg_total:
                 agg_total = n_ctx
+        # 请求边界的会话瞬零（2026-11-13 三连实抓 17:02:18/17:02:32/17:03:55：
+        # /slots 在两请求提交点瞬间报 is_processing=False、n_prompt_tokens=0，≤1s 内
+        # 换上新 prompt；KV 池 gauge 全程满额划拨从未释放）。照录 0 会在趋势图画出
+        # 假悬崖、顶栏数字闪零。池仍划拨（kv.used>0，与 /slots 同拍采集）时以最近
+        # 一次观测值为准；池真正释放（空闲窗口 kv.used=0）照实归 0——那才是真零。
+        if agg_used == 0 and self.state["kv"].get("used") and self.state.get("ctx_last_used"):
+            agg_used = self.state["ctx_last_used"]
+        elif agg_used:
+            self.state["ctx_last_used"] = agg_used
+        else:
+            self.state["ctx_last_used"] = None
         self.state["slots"] = out
         self.state["ctx"] = {
             "used": agg_used,

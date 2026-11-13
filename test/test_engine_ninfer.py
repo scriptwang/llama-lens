@@ -359,6 +359,48 @@ def test_slots_missing_keeps_ctx_unknown():
     assert b["kv"]["used"] == 128000
 
 
+# ---------------------------------------------------------------- 请求边界瞬零 carry
+# 2026-11-13 三连实抓（17:02:18/17:02:32/17:03:55）：两请求提交点之间 /slots 瞬间
+# 报 is_processing=False、n_prompt_tokens=0，≤1s 换上新 prompt；KV 池 gauge 全程
+# 满额划拨。照录 0 → 趋势图假悬崖（history 实据：16:52:43 ctx=0 gen=468）。
+FLICKER_SLOT = [{"checkpoints": [], "id": 0, "is_processing": False, "n_ctx": 262144,
+                 "n_prompt_tokens": 0, "n_prompt_tokens_cache": 0, "retained": False,
+                 "session_digest": "", "speculative": True}]
+
+
+def test_flicker_zero_holds_last_while_pool_allocated():
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))     # 池划拨 gauge：kv_cache_tokens=128000
+    e._apply_slots(TVAI_SLOTS_BUSY)        # 会话 70575
+    e._apply_slots(FLICKER_SLOT)           # 边界瞬零拍
+    b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
+    assert b["ctx"]["used"] == 70575       # carry：池仍划拨，沿用最近观测
+    assert b["ctx"]["pct"] == 26.9
+    assert b["slots"][0]["ctx_used"] == 0  # 槽位行保持原始值，不跟着编
+
+
+def test_pool_released_ctx_zero_is_honest():
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))
+    e._apply_slots(TVAI_SLOTS_BUSY)
+    idle_metrics = METRICS_1.replace("llamacpp:kv_cache_tokens 128000",
+                                     "llamacpp:kv_cache_tokens 0")
+    e._apply_metrics(parse(idle_metrics))  # 池真正释放
+    e._apply_slots(FLICKER_SLOT)
+    b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
+    assert b["ctx"]["used"] == 0           # 空闲窗口的 0 是真零，不得 carry 复活
+
+
+def test_empty_slot_list_resets_carry_memory():
+    e = _engine()
+    e._apply_metrics(parse(METRICS_1))
+    e._apply_slots(TVAI_SLOTS_BUSY)
+    e._apply_slots([])                     # 空列表：聚合 None，且清掉旧观测
+    e._apply_slots(FLICKER_SLOT)
+    b = e.snapshot_block({}, 150.0, 1000.0, "metrics")
+    assert b["ctx"]["used"] == 0           # 失联后不得拿陈年值复活
+
+
 # ---------------------------------------------------------------- 进程参数补充（仿 free 展示的数据源）
 NINFER_CMDLINE = ("/root/ninfer-gsq/build/apps/ninfer-serve /share/models/x.ninfer "
                   "--max-context 128000 --kv-capacity 128000 --max-concurrency 2 "
