@@ -263,10 +263,10 @@ function closeTab(tabId) {
   } else doClose()
 }
 
-// 一键关闭所有终端：杀掉全部会话，重置为单个空白标签
+// 一键关闭所有终端：杀掉全部会话，收敛为零标签 + 空状态页
 function closeAll() {
   if (!totalSessions.value) return
-  ElMessageBox.confirm(`将关闭全部 ${totalSessions.value} 个终端会话（含正在运行的命令），并新建一个空白标签，确定？`, '关闭全部终端', {
+  ElMessageBox.confirm(`将关闭全部 ${totalSessions.value} 个终端会话（含正在运行的命令），确定关闭？`, '关闭全部终端', {
     type: 'warning', confirmButtonText: '关闭全部', cancelButtonText: '取消',
   }).then(() => {
     tabs.value.forEach((t) => t.sessions.forEach((s) => {
@@ -276,7 +276,8 @@ function closeAll() {
     }))
     tabs.value = []
     activeTabId.value = null
-    addTab()
+    // 刻意不再 addTab：「关闭全部」= 0 个，空状态页自带【新建标签】。
+    // 曾经这里每次都塞一个空白标签回来，等于按了关闭只换来换皮（2026-11-13 用户点名）。
     save()
   }).catch(() => {})
 }
