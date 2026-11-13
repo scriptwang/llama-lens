@@ -337,7 +337,7 @@ const TAB_DEFS = [
   { key: 'terminal', label: '终端' },
   { key: 'files', label: '文件' },
   { key: 'model', label: '模型' },
-  { key: 'playground', label: '测试' },
+  { key: 'playground', label: '对话' },
   { key: 'gateway', label: '网关' },
   { key: 'power', label: '功耗' },
 ]
