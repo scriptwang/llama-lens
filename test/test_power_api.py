@@ -14,12 +14,15 @@ from backend.store import RingBuffer
 
 
 class FakeSsh:
-    def __init__(self, mac_probe=""):
+    def __init__(self, mac_probe="", wol_flag="g"):
         self.mac_probe = mac_probe
+        self.wol_flag = wol_flag
         self.commands = []
 
     async def exec_command(self, cmd, timeout=None):
         self.commands.append(cmd)
+        if "Wake-on:" in cmd:  # WoL 开关探测（ethtool）
+            return self.wol_flag
         if "address" in cmd:  # MAC 探测
             return self.mac_probe
         if "suspend" in cmd or "poweroff" in cmd:
@@ -238,10 +241,24 @@ def test_wake_with_stored_mac(client):
     assert body["ok"] is True and body["mac"] == "52:54:00:aa:bb:cc"
     mon, pstore = client._test_power
     assert pstore.list_actions()[0]["action"] == "wake"
-    # 无实际 suspend/poweroff 命令
-    assert mon.ssh.commands == []
+    # wake 现在无条件先探一次网卡（戳穿「合法但陈旧」MAC）：fake 探测为空 → 仍用存储值
+    assert len(mon.ssh.commands) == 1 and "address" in mon.ssh.commands[0]
     # 只发 stub 记录的包，且广播目标来自主机配置
     assert client._test_wol_sent == [("52:54:00:aa:bb:cc", ["10.0.0.255"])]
+
+
+def test_wake_corrects_stale_but_valid_mac(client):
+    """换网卡（2026-11-14 tvai 实锤）：存的 MAC 格式合法但已不是现网卡——
+    旧逻辑照发旧 MAC 且审计记「已发送」；现在醒着实测，不符即纠正。"""
+    mon, pstore = client._test_power
+    client.put("/api/power/hosts/ai/config", json={"mac": "30:c5:99:80:bb:68"})
+    mon.ssh.mac_probe = "a0:36:bc:24:68:df"
+    r = client.post("/api/power/hosts/ai/wake")
+    assert r.status_code == 200
+    assert r.json()["mac"] == "a0:36:bc:24:68:df"
+    assert pstore.get_host_config("ai")["mac"] == "a0:36:bc:24:68:df"
+    assert any(a["action"] == "mac_corrected" for a in pstore.list_actions())
+    assert client._test_wol_sent == [("a0:36:bc:24:68:df", ["10.0.0.255"])]
 
 
 def test_wake_auto_probes_mac(client):
@@ -265,6 +282,53 @@ def test_wake_fails_without_mac_unreachable(client):
     assert "MAC" in r.json()["detail"]
     assert pstore.list_actions()[0]["action"] == "wake_error"
     assert client._test_wol_sent == []   # MAC 无效时不得发包
+
+
+# ----------------------------------------------------------------------
+# MAC 刷新（手动，换网卡场景的主入口）
+# ----------------------------------------------------------------------
+def test_mac_refresh_updates_stale_valid_mac(client):
+    mon, pstore = client._test_power
+    client.put("/api/power/hosts/ai/config", json={"mac": "30:c5:99:80:bb:68"})
+    mon.ssh.mac_probe = "a0:36:bc:24:68:df"
+    mon.ssh.wol_flag = "g"
+    r = client.post("/api/power/hosts/ai/mac-refresh")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["changed"] is True and body["new"] == "a0:36:bc:24:68:df"
+    assert body["wol_flag"] == "g" and body["wol_disabled"] is False
+    assert pstore.get_host_config("ai")["mac"] == "a0:36:bc:24:68:df"
+    assert any(a["action"] == "mac_refresh" for a in pstore.list_actions())
+
+
+def test_mac_refresh_flags_wol_disabled(client):
+    """MAC 对但 ethtool Wake-on=d：醒不来不是 MAC 的锅，必须明示。"""
+    mon, pstore = client._test_power
+    mon.ssh.mac_probe = "aa:bb:cc:dd:ee:ff"
+    mon.ssh.wol_flag = "d"
+    r = client.post("/api/power/hosts/ai/mac-refresh")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["wol_flag"] == "d" and body["wol_disabled"] is True
+    assert pstore.get_host_config("ai")["mac"] == "aa:bb:cc:dd:ee:ff"
+
+
+def test_mac_refresh_same_mac_no_write(client):
+    mon, pstore = client._test_power
+    client.put("/api/power/hosts/ai/config", json={"mac": "AA:BB:CC:DD:EE:FF"})
+    mon.ssh.mac_probe = "aa:bb:cc:dd:ee:ff"
+    r = client.post("/api/power/hosts/ai/mac-refresh")
+    body = r.json()
+    assert body["changed"] is False and body["new"] == "aa:bb:cc:dd:ee:ff"
+    assert not any(a["action"] == "mac_refresh" for a in pstore.list_actions())
+
+
+def test_mac_refresh_unreachable_502(client):
+    mon, pstore = client._test_power
+    mon.ssh.mac_probe = ""
+    r = client.post("/api/power/hosts/ai/mac-refresh")
+    assert r.status_code == 502
+    assert pstore.list_actions()[0]["action"] == "mac_refresh_error"
 
 
 # ----------------------------------------------------------------------

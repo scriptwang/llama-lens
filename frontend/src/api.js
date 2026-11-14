@@ -89,6 +89,8 @@ export const api = {
     return request('GET', `/api/power/hosts/${encodeURIComponent(id)}/history${qs ? '?' + qs : ''}`)
   },
   powerWake: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/wake`),
+  // MAC 刷新：SSH 读现网卡真实 MAC 落库（换网卡后旧 MAC 合法但发不出去，只有在线实测能纠正）
+  powerMacRefresh: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/mac-refresh`),
   // 手动挂起/关机：后端限 action ∈ {suspend, poweroff}，并要求该主机已开【允许自动动作】
   powerHostAction: (id, action) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/action`, { action }),
   // 功耗审计：服务端分页（mid 省略 = 全部主机），返回 {rows, total, limit, offset}

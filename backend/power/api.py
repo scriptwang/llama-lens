@@ -17,7 +17,7 @@ from ..store import downsample
 from .estimator import estimate_w, normalize_cfg
 from .report import build_report, today_report_date
 from .store import in_window, parse_hhmm, PowerStore
-from .wol import PROBE_MAC_CMD, send_wol, valid_mac
+from .wol import normalize_mac, PROBE_MAC_CMD, send_wol, valid_mac
 
 log = logging.getLogger("llmlens.power.api")
 
@@ -306,6 +306,43 @@ def _power_series_ring(mon, pstore: PowerStore, mid: str, window: int) -> Dict[s
 # ----------------------------------------------------------------------
 # WOL 唤醒
 # ----------------------------------------------------------------------
+# 读默认路由网卡的 Wake-on 开关（ethtool 第二列：g=开 d=关）
+PROBE_WOL_CMD = (
+    "IF=$(ip -o route show default | awk '{print $5; exit}'); "
+    "[ -n \"$IF\" ] || IF=eth0; ethtool $IF 2>/dev/null | awk '/Wake-on:/{print $2}'"
+)
+
+
+@router.post("/hosts/{mid}/mac-refresh")
+async def host_mac_refresh(request: Request, mid: str, user: str = Depends(get_current_user)):
+    """手动「刷新 MAC」：SSH 读默认路由网卡的真实 MAC 并落库。
+
+    补的是「换网卡」盲区（2026-11-14 tvai 实锤）：唤醒自动纠正只在 MAC **非法**时
+    触发，旧网卡的 MAC 格式合法 → 魔法包永远静默发给一块不存在的网卡，
+    审计还显示「已发送」。格式合法 ≠ 是当前网卡，只有在线时实测才知道。
+    """
+    mon = _monitor(request, mid)
+    pstore = _pstore(request)
+    ps = _power(request)
+    old = (_host_cfg_dict(pstore, mid).get("mac") or "").strip()
+    probed = (await _probe_mac(mon)).strip()
+    if not valid_mac(probed):
+        pstore.record_action(mid, "mac_refresh_error", "MAC 刷新失败：SSH 不可达或未找到默认路由网卡")
+        raise HTTPException(
+            status_code=502,
+            detail="MAC 刷新失败：主机 SSH 不可达（睡着的机器没法自报 MAC）。"
+                   "请先开机/唤醒，上线后再刷新，然后才轮到挂起。")
+    wol = (await _probe_wol(mon)).strip().lower()
+    changed = bool(old) and normalize_mac(old) != normalize_mac(probed)
+    if not old or changed:
+        pstore.upsert_host_config(mid, mac=probed)
+    if changed:
+        pstore.record_action(mid, "mac_refresh", "MAC 刷新：旧网卡 %s → 现网卡 %s" % (old, probed))
+        ps._emit(mid, "info", "power_mac_refresh", "MAC 刷新：%s → %s" % (old, probed))
+    return {"ok": True, "old": old, "new": probed, "changed": changed,
+            "wol_flag": wol, "wol_disabled": bool(wol) and wol != "g"}
+
+
 @router.post("/hosts/{mid}/wake")
 async def host_wake(request: Request, mid: str, user: str = Depends(get_current_user)):
     mon = _monitor(request, mid)
@@ -313,16 +350,16 @@ async def host_wake(request: Request, mid: str, user: str = Depends(get_current_
     ps = _power(request)
     hcfg = _host_cfg_dict(pstore, mid)
     mac = (hcfg.get("mac") or "").strip()
-    if not valid_mac(mac):
-        # MAC 缺失/非法：先经 SSH 探测目标网卡真实 MAC 并自动纠正（idlehub 事故防护）
-        probed = await _probe_mac(mon)
-        if probed and valid_mac(probed):
-            mac = probed
-            pstore.upsert_host_config(mid, mac=probed)
-            pstore.record_action(mid, "mac_corrected",
-                                 "唤醒前自动纠正 MAC 为 %s" % probed)
-            ps._emit(mid, "info", "power_mac_corrected",
-                     "唤醒前自动纠正 MAC 为 %s" % probed)
+    # 无论存的 MAC 合法与否都先探测：主机醒着时 SSH 能读到**当前**网卡，
+    # 这是唯一能戳穿「合法但陈旧」MAC 的机会（idlehub 事故 + 2026-11-14 tvai 换网卡）
+    probed = await _probe_mac(mon)
+    if valid_mac(probed) and (not valid_mac(mac) or normalize_mac(probed) != normalize_mac(mac)):
+        mac = probed
+        pstore.upsert_host_config(mid, mac=probed)
+        pstore.record_action(mid, "mac_corrected",
+                             "唤醒前实测网卡与存储值不符，纠正为 %s" % probed)
+        ps._emit(mid, "info", "power_mac_corrected",
+                 "唤醒前实测网卡与存储值不符，纠正为 %s" % probed)
     if not valid_mac(mac):
         pstore.record_action(mid, "wake_error",
                              "唤醒失败：MAC 无效且主机不可达（无法探测）")
@@ -371,6 +408,15 @@ async def _probe_mac(mon) -> str:
         out = await mon.ssh.exec_command(PROBE_MAC_CMD, timeout=10)
     except Exception as e:
         log.warning("[power] MAC 探测失败: %s", e)
+        return ""
+    return (out or "").strip()
+
+
+async def _probe_wol(mon) -> str:
+    try:
+        out = await mon.ssh.exec_command(PROBE_WOL_CMD, timeout=10)
+    except Exception as e:
+        log.warning("[power] WoL 开关探测失败: %s", e)
         return ""
     return (out or "").strip()
 

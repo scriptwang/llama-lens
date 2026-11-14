@@ -73,7 +73,14 @@
           <label>GPU 空闲阈值 W<input type="number" step="1" min="0" v-model.number="cfg.gpu_power_w" /></label>
           <label>GPU 空闲 util %<input type="number" step="1" min="0" v-model.number="cfg.gpu_util_pct" /></label>
           <label>CPU 空闲 %<input type="number" step="1" min="0" v-model.number="cfg.cpu_pct" /></label>
-          <label>WOL MAC<input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" /></label>
+          <label class="mac-label">WOL MAC
+            <span class="mac-row">
+              <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" />
+              <button class="btn sm" :disabled="macRefreshing"
+                      title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
+                      @click="refreshMac">{{ macRefreshing ? '探测中…' : '刷新 MAC' }}</button>
+            </span>
+          </label>
           <label>WOL 广播地址<input type="text" class="mono" v-model="cfg.broadcast" /></label>
         </div>
         <div class="cfg-foot">
@@ -713,6 +720,7 @@ function actionText(a) {
   return {
     idle_start: '空闲开始', idle_break: '空闲中断', log: '记录 log', suspend: '挂起',
     poweroff: '关机', wake: 'WOL 唤醒', mac_corrected: 'MAC 纠正',
+    mac_refresh: 'MAC 刷新', mac_refresh_error: 'MAC 刷新失败',
     action_error: '动作失败', wake_error: '唤醒失败', idle_break_offline: '离线重置'
   }[a] || a
 }
@@ -829,7 +837,7 @@ async function saveCfg() {
 }
 
 async function wake() {
-  if (!confirm(`向 ${props.hostLabel || props.hostId} 发送 WOL 魔法包？\n（MAC 未配置时将自动 SSH 探测并纠正）`)) return
+  if (!confirm(`向 ${props.hostLabel || props.hostId} 发送 WOL 魔法包？\n（主机醒着时会实测网卡 MAC，与存储值不符自动纠正）`)) return
   waking.value = true
   try {
     const r = await api.powerWake(props.hostId)
@@ -837,6 +845,22 @@ async function wake() {
     // MAC 可能已被服务端探测纠正：回读而不是本地赋值（本地赋值会凭空出现「有改动未保存」）
     await Promise.all([loadAll(), loadCfg()])
   } catch (e) { alert('WOL 失败：' + e.message) } finally { waking.value = false }
+}
+
+const macRefreshing = ref(false)
+async function refreshMac() {
+  if (cfgDirty.value) { alert('有未保存的配置改动——先保存或放弃，再刷新 MAC，免得互相踩'); return }
+  macRefreshing.value = true
+  try {
+    const r = await api.powerMacRefresh(props.hostId)
+    let msg = r.changed ? `网卡 MAC 已更新：${r.old} → ${r.new}`
+            : (r.old ? `存储值与现网卡一致：${r.new}` : `MAC 已实测填入：${r.new}`)
+    if (r.wol_disabled) {
+      msg += `\n\n⚠ 注意：该网卡 Wake-on 开关是关的（ethtool 显示 ${r.wol_flag}）——MAC 再对 WOL 也醒不来。\n在目标主机执行 ethtool -s <网卡> wol g（重启后失效，需 BIOS 或 systemd 持久化）`
+    }
+    alert(msg)
+    await loadCfg()
+  } catch (e) { alert('MAC 刷新失败：' + e.message) } finally { macRefreshing.value = false }
 }
 
 // 手动挂起/关机：不等窗口、不等空闲累计，但走后端同一条授权 + 审计路径
@@ -1158,6 +1182,10 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .cfg summary:hover { color: var(--cyan); }
 .cfg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px 16px; margin-top: 12px; }
 .cfg-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+/* WOL MAC 行：输入框 + 【刷新 MAC】按钮并排，按钮不抢输入框宽度 */
+.mac-row { display: flex; gap: 6px; align-items: center; }
+.mac-row input { flex: 1; min-width: 0; }
+.mac-row .btn.sm { flex: none; padding: 4px 8px; font-size: 11px; }
 .cfg-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
 .cfg-foot-btns { display: flex; gap: 8px; align-items: center; }
 
