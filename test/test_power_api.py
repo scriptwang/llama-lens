@@ -18,6 +18,7 @@ class FakeSsh:
         self.mac_probe = mac_probe
         self.wol_flag = wol_flag
         self.commands = []
+        self.notified_wake = 0   # notify_wake() 被调次数（断言退避被清零）
 
     async def exec_command(self, cmd, timeout=None):
         self.commands.append(cmd)
@@ -28,6 +29,9 @@ class FakeSsh:
         if "suspend" in cmd or "poweroff" in cmd:
             return None
         return "ok"
+
+    def notify_wake(self):
+        self.notified_wake += 1
 
 
 class FakeMon:
@@ -245,6 +249,8 @@ def test_wake_with_stored_mac(client):
     assert len(mon.ssh.commands) == 1 and "address" in mon.ssh.commands[0]
     # 只发 stub 记录的包，且广播目标来自主机配置
     assert client._test_wol_sent == [("52:54:00:aa:bb:cc", ["10.0.0.255"])]
+    # 发完 WOL 必须清零 SSH 退避，机器一爬坡就重连（消除「醒着却显示离线」假死窗口）
+    assert mon.ssh.notified_wake == 1
 
 
 def test_wake_corrects_stale_but_valid_mac(client):
@@ -282,6 +288,7 @@ def test_wake_fails_without_mac_unreachable(client):
     assert "MAC" in r.json()["detail"]
     assert pstore.list_actions()[0]["action"] == "wake_error"
     assert client._test_wol_sent == []   # MAC 无效时不得发包
+    assert mon.ssh.notified_wake == 0    # 没发 WOL 就不该清退避（退避清零只跟随真实发包）
 
 
 # ----------------------------------------------------------------------

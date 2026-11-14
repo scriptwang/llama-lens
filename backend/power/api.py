@@ -371,6 +371,10 @@ async def host_wake(request: Request, mid: str, user: str = Depends(get_current_
     import asyncio
     loop = asyncio.get_running_loop()
     n = await loop.run_in_executor(None, send_wol, mac, [hcfg.get("broadcast") or "10.0.0.255"])
+    # 清 SSH 重连退避：机器一爬坡就重连，别让它醒着却因残余 backoff（≤30s）继续显示离线
+    nw = getattr(getattr(mon, "ssh", None), "notify_wake", None)
+    if nw:
+        nw()
     pstore.record_action(mid, "wake", "WOL 唤醒发送（%d 广播目标）" % n)
     ps._emit(mid, "info", "power_wake_sent",
              "WOL 唤醒已发送（MAC %s，%d 广播目标）" % (mac, n))

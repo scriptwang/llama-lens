@@ -102,6 +102,12 @@ class SshConnection:
         self._fail_streak += 1
         self._cooldown_until = time.time() + min(30.0, 1.0 * (2 ** min(self._fail_streak, 5)))
 
+    def notify_wake(self) -> None:
+        """WOL 已发出：清零冷却，机器一爬坡就重连，不等残余 backoff（最长 30s）。
+        否则「唤醒成功但面板还显示离线」会多出一段假死窗口——正是用户骂的「半天没反应」。"""
+        self._fail_streak = 0
+        self._cooldown_until = 0.0
+
     async def ensure_connected(self) -> bool:
         if time.time() < self._cooldown_until:
             return False

@@ -34,7 +34,7 @@
       <div class="pwr-group" :title="pwrGroupTip">
         <button class="pwr-btn wake" :disabled="!canWake || pwrBusy !== ''"
                 :title="wakeTitle" @click="wake">
-          <el-icon style="margin-right:3px"><Lightning /></el-icon>{{ pwrBusy === 'wake' ? '唤醒中' : '唤醒' }}
+          <el-icon style="margin-right:3px"><Lightning /></el-icon>{{ pwrBusy === 'wake' ? '唤醒中…' : '唤醒' }}
         </button>
         <button class="pwr-btn suspend" :disabled="!canSuspend || pwrBusy !== ''"
                 :title="suspendTitle" @click="doAction('suspend')">
@@ -119,10 +119,14 @@ async function loadPwr() {
 }
 
 const pwrOff = computed(() => !!pwr.value && (pwr.value.state === 'offline' || !!pwr.value.suspended))
+// 门控取「实时 sshOk(WS ~6s) 与 30s 功耗快照，任一说断即断」：
+// SSH 一断 → 挂起立刻禁用、唤醒立刻解禁；SSH 一回 → 反之。
+// 修的是「连不上了还能挂起 / 都醒了还催唤醒」——旧版只看 30s 快照，两套时钟错拍最多差 30s。
+const hostDown = computed(() => pwrOff.value || !props.sshOk)
 const authorized = computed(() => !!pwr.value && !!pwr.value.actions_allowed)
-const canWake = computed(() => pwrOff.value)                          // 只有离线/已挂起才谈得上唤醒
-const canSuspend = computed(() => authorized.value && !pwrOff.value)  // 审计路径沿用主机级授权开关
-const canPoweroff = computed(() => props.sshOk)                       // 关机沿用 SSH 直连路径（行为不变）
+const canWake = computed(() => hostDown.value && !!(pwr.value && pwr.value.mac))  // 离线/断开且有 MAC 才谈得上唤醒
+const canSuspend = computed(() => authorized.value && !hostDown.value)            // 审计路径沿用主机级授权开关
+const canPoweroff = computed(() => props.sshOk)                                   // 关机沿用 SSH 直连路径（行为不变）
 
 const stateText = computed(() => {
   const s = (pwr.value || {}).state || '未知'
@@ -133,20 +137,69 @@ const pwrGroupTip = computed(() => pwr.value
   : '未取到功耗模块数据（该主机可能未接入空闲策略）')
 const wakeTitle = computed(() => {
   if (!pwr.value) return '未取到功耗数据，无法判断能否唤醒'
-  if (!pwrOff.value) return `${props.hostName || props.hostId} 当前在线，无需唤醒`
+  if (!hostDown.value) return `${props.hostName || props.hostId} 当前在线，无需唤醒`
   return pwr.value.mac
     ? `WOL 唤醒 ${props.hostName || props.hostId}（MAC ${pwr.value.mac} → ${pwr.value.broadcast || '10.0.0.255'}）`
     : `WOL 唤醒 ${props.hostName || props.hostId}（MAC 未配置：主机已离线时无法自动探测 MAC，唤醒会失败）`
 })
 const suspendTitle = computed(() => {
   if (!pwr.value) return '未取到功耗数据，无法挂起'
-  if (pwrOff.value) return '主机已离线或已挂起'
+  if (hostDown.value) return '主机已离线或 SSH 已断开，无法挂起'
   if (!authorized.value) return '该主机未勾选【允许自动动作】，手动挂起同样被拦截（点旁边「未授权自动动作」授权）'
   return `挂起 ${props.hostName || props.hostId}：SSH/PVE suspend，SSH 随即断开，唤醒需 WOL 或 PVE`
 })
 const poweroffTitle = computed(() => props.sshOk
   ? `关机 ${props.hostName || props.hostId}：SSH 直接 systemctl poweroff（不经功耗模块授权开关，需输入主机名确认）`
   : 'SSH 断开，无法关机')
+
+// ---------------- 发指令后的「盯翻转」----------------
+// 旧行为：请求一返回就清 busy，只弹「已发送」，然后页面装死，全靠 30s 快照自己慢慢翻 →
+// 用户体感「发了唤醒半天没反应」「连不上了还能挂起」。
+// 新行为：请求返回≠机器已变。用实时 sshOk（WS ~6s）当裁判：
+//   唤醒 → 等 sshOk 变真（上线）；挂起/关机 → 等 sshOk 变假（下线）。
+//   翻转即判定成功；超时才认输并给出可执行的下一步（换网卡后 Wake-on 关闭是头号嫌疑）。
+const pwrPending = ref('')            // 'wake' | 'suspend' | 'poweroff'：正在等实时状态翻转
+let pwrWatchdog = null
+
+function clearPwrWatch() {
+  if (pwrWatchdog) { clearTimeout(pwrWatchdog); pwrWatchdog = null }
+  pwrPending.value = ''
+  pwrBusy.value = ''
+}
+
+function armPwrWatch(action) {
+  pwrPending.value = action
+  const name = props.hostName || props.hostId
+  const timeoutMs = action === 'wake' ? 120000 : 30000
+  pwrWatchdog = setTimeout(() => {
+    pwrWatchdog = null
+    if (action === 'wake') {
+      ElMessage.warning(
+        `${name} 在 ${Math.round(timeoutMs / 1000)}s 内没有上线。最常见原因：网卡 Wake-on 开关是关的`
+        + `（换网卡后尤其如此）——MAC 再对也叫不醒。去功耗页点【刷新 MAC】查看 WoL 开关；`
+        + '若确实关闭，需先按电源键开机，再用面板开 WoL。')
+    } else {
+      ElMessage.warning(`${name} 未在下线窗口内断开，挂起/关机指令可能未生效，请确认。`)
+    }
+    loadPwr()
+    pwrPending.value = ''
+    pwrBusy.value = ''
+  }, timeoutMs)
+}
+
+// 实时裁判：sshOk 一翻，立刻判定动作是否生效并收敛按钮
+watch(() => props.sshOk, (ok) => {
+  const a = pwrPending.value
+  if (!a) return
+  const name = props.hostName || props.hostId
+  if (a === 'wake' && ok) {
+    ElMessage.success(`${name} 已重新上线（唤醒成功）`)
+    loadPwr(); clearPwrWatch()
+  } else if ((a === 'suspend' || a === 'poweroff') && !ok) {
+    ElMessage.success(`${name} 已下线（${a === 'suspend' ? '挂起' : '关机'} 生效）`)
+    loadPwr(); clearPwrWatch()
+  }
+})
 
 async function wake() {
   const name = props.hostName || props.hostId
@@ -158,10 +211,12 @@ async function wake() {
   pwrBusy.value = 'wake'
   try {
     const r = await api.powerWake(props.hostId)
-    ElMessage.success(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标）`)
+    ElMessage.info(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标），正在等待开机…`)
+    armPwrWatch('wake')   // 不清 busy：盯 sshOk 翻真才报成功，超时给出 WoL 排查指引
   } catch (e) {
     ElMessage.error(`唤醒失败：${e && e.message ? e.message : e}`)
-  } finally { pwrBusy.value = ''; loadPwr() }
+    pwrBusy.value = ''
+  }
 }
 
 async function doAction(action) {
@@ -175,10 +230,12 @@ async function doAction(action) {
   pwrBusy.value = action
   try {
     await api.powerHostAction(props.hostId, action)
-    ElMessage.success(`已发送挂起指令，${name} 即将下线`)
+    ElMessage.info(`已发送挂起指令，正在等待 ${name} 下线…`)
+    armPwrWatch(action)   // 盯 sshOk 翻假；生效后挂起按钮自动置灰、唤醒按钮解禁
   } catch (e) {
     ElMessage.error(`挂起失败：${e && e.message ? e.message : e}`)
-  } finally { pwrBusy.value = ''; loadPwr() }
+    pwrBusy.value = ''
+  }
 }
 
 // 主机级安全开关：勾了它，空闲策略也就能自动挂起/关机这台，所以必须显式确认
@@ -319,23 +376,22 @@ async function poweroff() {
       }
     )
   } catch { return }
+  pwrBusy.value = 'poweroff'
   try {
-    pwrBusy.value = 'poweroff'
     await http.post(`/hosts/${dbId}/poweroff`)
-    ElMessage.success(`已发送关机指令，${name} 即将下线`)
+    ElMessage.info(`已发送关机指令，正在等待 ${name} 下线…`)
   } catch {
-    ElMessage.warning('关机指令已发送（主机正在下线，连接中断属正常现象）')
-  } finally {
-    pwrBusy.value = ''
-    loadPwr()
+    // HTTP 失败常见于 SSH 已随关机中断，不代表指令没生效 —— 交给 sshOk 裁判确认
+    ElMessage.info('关机指令已发出（连接中断属正常现象），正在确认下线…')
   }
+  armPwrWatch('poweroff')   // 不清 busy：盯 sshOk 翻假才判定关机生效
 }
 
 onMounted(() => {
   loadPwr()
   pwrTimer = setInterval(loadPwr, 30000)   // 电源状态会变（挂起/唤醒），30s 刷一次就够
 })
-onBeforeUnmount(() => { if (pwrTimer) clearInterval(pwrTimer) })
+onBeforeUnmount(() => { if (pwrTimer) clearInterval(pwrTimer); if (pwrWatchdog) clearTimeout(pwrWatchdog) })
 watch(() => props.hostId, loadPwr)
 </script>
 
