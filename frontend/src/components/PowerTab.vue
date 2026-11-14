@@ -7,10 +7,11 @@
         <div class="hhead">
           <span class="badge" :class="stateBadge(h)">{{ stateText(h) }}</span>
           <span class="est mono">{{ h.est_w != null ? h.est_w + ' W' : '—' }}</span>
-          <button class="mini" :disabled="waking || h.state !== 'offline'"
-                  :title="h.state !== 'offline' ? '主机在线，无需唤醒' : '发送 WOL 魔法包唤醒'"
+          <button class="mini" :class="{ busy: waking }" :disabled="waking || h.state !== 'offline'"
+                  :title="waking ? 'WOL 已发出，正在盯开机（最长 2 分钟）…'
+                          : h.state !== 'offline' ? '主机在线，无需唤醒' : '发送 WOL 魔法包唤醒'"
                   @click="wake()">
-            {{ waking ? '发送中…' : '⚡ WOL 唤醒' }}
+            <span v-if="waking" class="spin"></span>{{ waking ? '唤醒中…' : '⚡ WOL 唤醒' }}
           </button>
         </div>
       </div>
@@ -248,15 +249,19 @@
           <em class="dim">不等窗口、不等空闲累计，点了就执行；恢复用上方【⚡ WOL 唤醒】。未勾选【允许自动动作】的主机不可用</em>
         </span>
         <div class="manual-btns">
-          <button class="btn warn-btn" :disabled="actBusy !== '' || !canManualAction || h.state === 'offline'"
-                  :title="canManualAction ? '立即挂起本机（suspend，内存态保留，WOL/电源键恢复）' : suspendDisabledTip"
+          <button class="btn warn-btn" :class="{ busy: actBusy === 'suspend' }"
+                  :disabled="actBusy !== '' || !canManualAction || h.state === 'offline'"
+                  :title="actBusy === 'suspend' ? '挂起指令已发出，正在盯下线…'
+                          : canManualAction ? '立即挂起本机（suspend，内存态保留，WOL/电源键恢复）' : suspendDisabledTip"
                   @click="manualAction('suspend')">
-            {{ actBusy === 'suspend' ? '挂起中…' : '⏸ 立即挂起' }}
+            <span v-if="actBusy === 'suspend'" class="spin"></span>{{ actBusy === 'suspend' ? '挂起中…' : '⏸ 立即挂起' }}
           </button>
-          <button class="btn danger" :disabled="actBusy !== '' || !canManualAction || h.state === 'offline'"
-                  :title="canManualAction ? '立即关机（poweroff，比挂起重，只能 WOL/电源键恢复）' : suspendDisabledTip"
+          <button class="btn danger" :class="{ busy: actBusy === 'poweroff' }"
+                  :disabled="actBusy !== '' || !canManualAction || h.state === 'offline'"
+                  :title="actBusy === 'poweroff' ? '关机指令已发出，正在盯下线…'
+                          : canManualAction ? '立即关机（poweroff，比挂起重，只能 WOL/电源键恢复）' : suspendDisabledTip"
                   @click="manualAction('poweroff')">
-            {{ actBusy === 'poweroff' ? '关机中…' : '⏻ 立即关机' }}
+            <span v-if="actBusy === 'poweroff'" class="spin"></span>{{ actBusy === 'poweroff' ? '关机中…' : '⏻ 立即关机' }}
           </button>
         </div>
       </div>
@@ -349,6 +354,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import TrendChart from './TrendChart.vue'
 import { api } from '../api.js'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 
 const props = defineProps({
   hostId: { type: String, required: true },
@@ -836,15 +842,58 @@ async function saveCfg() {
   } catch (e) { alert('主机配置保存失败：' + e.message) } finally { cfgSaving.value = false }
 }
 
+// ---------------- 发指令后的「盯翻转」：请求返回 ≠ 机器已变 ----------------
+// 旧行为：请求一返回就清 busy，弹一句「已发送」后页面装死，全靠 15s 轮询自己翻 →
+// 「发了唤醒半天没反应」「机器醒了唤醒按钮还亮着」。
+// 新行为：按钮保持转圈，3s 快轮回读 overview 盯 h.state 翻转：
+//   唤醒 → 等离开 offline/suspended（最长 120s，开机爬坡慢）；挂起/关机 → 等进 offline（最长 30s）。
+//   翻转即报成功并让按钮各归各位；超时才认输，给出可执行的下一步（首查 Wake-on 开关）。
+let powerWatchTimer = null
+function clearPowerWatch() {
+  if (powerWatchTimer) { clearInterval(powerWatchTimer); powerWatchTimer = null }
+  waking.value = false
+  actBusy.value = ''
+}
+function armPowerWatch(action) {
+  const name = props.hostLabel || props.hostId
+  const timeoutMs = action === 'wake' ? 120000 : 30000
+  const deadline = Date.now() + timeoutMs
+  if (powerWatchTimer) clearInterval(powerWatchTimer)
+  powerWatchTimer = setInterval(async () => {
+    await loadAll().catch(() => {})
+    const flipped = action === 'wake'
+      ? (h.state !== 'offline' && !h.suspended)
+      : (h.state === 'offline' || !!h.suspended)
+    if (flipped) {
+      clearPowerWatch()
+      ElMessage.success(action === 'wake'
+        ? `${name} 已重新上线（唤醒成功）`
+        : `${name} 已下线（${action === 'suspend' ? '挂起' : '关机'} 生效）`)
+    } else if (Date.now() >= deadline) {
+      clearPowerWatch()
+      if (action === 'wake') {
+        ElMessage.warning(`${name} 在 ${Math.round(timeoutMs / 1000)}s 内没有上线。首查网卡 Wake-on 开关`
+          + `（点【刷新 MAC】可顺带查看）——开关是关的，MAC 再对也叫不醒；确认开着仍不醒去 BIOS 查 Wake-on。`)
+      } else {
+        ElMessage.warning(`${name} 未在下线窗口内断开，${action === 'suspend' ? '挂起' : '关机'}指令可能未生效，请确认`)
+      }
+    }
+  }, 3000)
+}
+
 async function wake() {
   if (!confirm(`向 ${props.hostLabel || props.hostId} 发送 WOL 魔法包？\n（主机醒着时会实测网卡 MAC，与存储值不符自动纠正）`)) return
   waking.value = true
   try {
     const r = await api.powerWake(props.hostId)
-    alert(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标）`)
+    ElMessage.info(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标），正在等待开机…`)
     // MAC 可能已被服务端探测纠正：回读而不是本地赋值（本地赋值会凭空出现「有改动未保存」）
-    await Promise.all([loadAll(), loadCfg()])
-  } catch (e) { alert('WOL 失败：' + e.message) } finally { waking.value = false }
+    await loadCfg()
+    armPowerWatch('wake')   // 不清 waking：菊花转着盯上线，翻回来才算成功
+  } catch (e) {
+    ElMessage.error('WOL 失败：' + e.message)
+    waking.value = false
+  }
 }
 
 const macRefreshing = ref(false)
@@ -877,10 +926,10 @@ async function manualAction(action) {
   actBusy.value = action
   try {
     await api.powerHostAction(props.hostId, action)
-    await loadAll()
+    ElMessage.info(`已发送${label}指令，正在等待 ${name} 下线…`)
+    armPowerWatch(action)   // 保持菊花，盯 h.state 进 offline/suspended 才判成功
   } catch (e) {
     alert(`${label} 失败：${e.message}`)
-  } finally {
     actBusy.value = ''
   }
 }
@@ -905,7 +954,13 @@ function startPolling() {
   if (timer) return
   timer = setInterval(loadAll, 15000)
 }
-function stopPolling() { if (timer) { clearInterval(timer); timer = null } }
+function stopPolling() {
+  if (timer) { clearInterval(timer); timer = null }
+  // 切走 Tab 时发后观察也不能留：busy 状态复位，回来按真实 state 渲染
+  if (powerWatchTimer) { clearInterval(powerWatchTimer); powerWatchTimer = null }
+  waking.value = false
+  actBusy.value = ''
+}
 
 async function load() {
   await Promise.all([loadAll(), loadCfg(), loadHistory(3600)])
@@ -952,6 +1007,22 @@ onBeforeUnmount(() => {
 }
 .mini:hover:not(:disabled) { color: var(--cyan); border-color: var(--card-border-hover); }
 .mini:disabled { opacity: .5; cursor: default; }
+/* 发指令后的进行中态：菊花转 + 主题色高亮。busy 不许变淡——淡掉的菊花像卡死 */
+.spin {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 4px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: pwr-spin 0.8s linear infinite;
+}
+.mini.busy, .mini.busy:disabled, .btn.busy, .btn.busy:disabled { opacity: 1; cursor: progress; }
+.mini.busy { color: var(--cyan); border-color: rgba(0, 229, 255, 0.55); }
+.btn.warn-btn.busy { background: rgba(255, 197, 61, 0.22); }
+.btn.danger.busy { background: rgba(255, 77, 79, 0.22); }
+@keyframes pwr-spin { to { transform: rotate(360deg); } }
 
 /* 主机卡 */
 .hhead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

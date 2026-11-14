@@ -32,17 +32,20 @@
 
       <!-- 电源操作：与【功耗】页同一套接口与审计链，只是入口提到顶栏（功耗页原样保留） -->
       <div class="pwr-group" :title="pwrGroupTip">
-        <button class="pwr-btn wake" :disabled="!canWake || pwrBusy !== ''"
+        <button class="pwr-btn wake" :class="{ busy: pwrBusy === 'wake' }" :disabled="!canWake || pwrBusy !== ''"
                 :title="wakeTitle" @click="wake">
-          <el-icon style="margin-right:3px"><Lightning /></el-icon>{{ pwrBusy === 'wake' ? '唤醒中…' : '唤醒' }}
+          <span v-if="pwrBusy === 'wake'" class="spin"></span>
+          <el-icon v-else style="margin-right:3px"><Lightning /></el-icon>{{ pwrBusy === 'wake' ? '唤醒中…' : '唤醒' }}
         </button>
-        <button class="pwr-btn suspend" :disabled="!canSuspend || pwrBusy !== ''"
+        <button class="pwr-btn suspend" :class="{ busy: pwrBusy === 'suspend' }" :disabled="!canSuspend || pwrBusy !== ''"
                 :title="suspendTitle" @click="doAction('suspend')">
-          <el-icon style="margin-right:3px"><Moon /></el-icon>{{ pwrBusy === 'suspend' ? '挂起中' : '挂起' }}
+          <span v-if="pwrBusy === 'suspend'" class="spin"></span>
+          <el-icon v-else style="margin-right:3px"><Moon /></el-icon>{{ pwrBusy === 'suspend' ? '挂起中…' : '挂起' }}
         </button>
-        <button class="pwr-btn off" :disabled="!canPoweroff || pwrBusy !== ''"
+        <button class="pwr-btn off" :class="{ busy: pwrBusy === 'poweroff' }" :disabled="!canPoweroff || pwrBusy !== ''"
                 :title="poweroffTitle" @click="poweroff">
-          <el-icon style="margin-right:3px"><SwitchButton /></el-icon>{{ pwrBusy === 'poweroff' ? '关机中' : '关机' }}
+          <span v-if="pwrBusy === 'poweroff'" class="spin"></span>
+          <el-icon v-else style="margin-right:3px"><SwitchButton /></el-icon>{{ pwrBusy === 'poweroff' ? '关机中…' : '关机' }}
         </button>
       </div>
       <button v-if="pwr && !pwr.actions_allowed" class="pwr-auth"
@@ -118,11 +121,12 @@ async function loadPwr() {
   } catch { pwr.value = null }  // 功耗模块没数据 → 按钮按原因置灰，不自作主张放开
 }
 
-const pwrOff = computed(() => !!pwr.value && (pwr.value.state === 'offline' || !!pwr.value.suspended))
-// 门控取「实时 sshOk(WS ~6s) 与 30s 功耗快照，任一说断即断」：
-// SSH 一断 → 挂起立刻禁用、唤醒立刻解禁；SSH 一回 → 反之。
-// 修的是「连不上了还能挂起 / 都醒了还催唤醒」——旧版只看 30s 快照，两套时钟错拍最多差 30s。
-const hostDown = computed(() => pwrOff.value || !props.sshOk)
+// 门控只认实时 sshOk（WS ~6s，poller 真的 exec 成功才算真）：
+//   SSH 通 = 机器一定醒着 → 唤醒立刻置灰、挂起立刻点亮，不等功耗快照回血；
+//   SSH 断 = 当下不可达   → 唤醒解禁、挂起禁用（快照说在线也不给挂，挂了也是失败）。
+// 旧版用功耗快照（state/offline/suspended）参与门控的毛病：醒后 sshOk 先回真，
+// 快照还背着旧值 →「机器醒了唤醒还亮着、挂起还是灰的」。快照只留给文案和 MAC。
+const hostDown = computed(() => !props.sshOk)
 const authorized = computed(() => !!pwr.value && !!pwr.value.actions_allowed)
 const canWake = computed(() => hostDown.value && !!(pwr.value && pwr.value.mac))  // 离线/断开且有 MAC 才谈得上唤醒
 const canSuspend = computed(() => authorized.value && !hostDown.value)            // 审计路径沿用主机级授权开关
@@ -389,7 +393,7 @@ async function poweroff() {
 
 onMounted(() => {
   loadPwr()
-  pwrTimer = setInterval(loadPwr, 30000)   // 电源状态会变（挂起/唤醒），30s 刷一次就够
+  pwrTimer = setInterval(loadPwr, 15000)   // 只刷文案/MAC/授权（门控走实时 sshOk），15s 够用
 })
 onBeforeUnmount(() => { if (pwrTimer) clearInterval(pwrTimer); if (pwrWatchdog) clearTimeout(pwrWatchdog) })
 watch(() => props.hostId, loadPwr)
@@ -444,6 +448,23 @@ watch(() => props.hostId, loadPwr)
 .pwr-btn.suspend:hover:not(:disabled) { color: var(--amber); border-color: rgba(255, 197, 61, 0.5); background: rgba(255, 197, 61, 0.08); }
 .pwr-btn.off:hover:not(:disabled) { color: var(--red); border-color: rgba(255, 77, 79, 0.5); background: rgba(255, 77, 79, 0.08); }
 .pwr-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+/* 发指令后的进行中态：菊花转 + 各自主题色高亮。busy 不许变淡——淡掉的菊花像卡死 */
+.pwr-btn .spin {
+  display: inline-block;
+  flex: none;
+  width: 11px;
+  height: 11px;
+  margin-right: 4px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: pwr-spin 0.8s linear infinite;
+}
+.pwr-btn.busy, .pwr-btn.busy:disabled { opacity: 1; cursor: progress; }
+.pwr-btn.wake.busy { color: var(--cyan); border-color: rgba(0, 229, 255, 0.55); background: rgba(0, 229, 255, 0.10); }
+.pwr-btn.suspend.busy { color: var(--amber); border-color: rgba(255, 197, 61, 0.55); background: rgba(255, 197, 61, 0.10); }
+.pwr-btn.off.busy { color: var(--red); border-color: rgba(255, 77, 79, 0.55); background: rgba(255, 77, 79, 0.10); }
+@keyframes pwr-spin { to { transform: rotate(360deg); } }
 .pwr-auth {
   flex: none;
   white-space: nowrap;

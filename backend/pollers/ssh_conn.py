@@ -98,12 +98,15 @@ class SshConnection:
 
     # ------------------------------------------------------------------
     def _cooldown(self) -> None:
-        """失败后指数冷却（1s→2s→4s→...→30s 封顶），防远端过载时高频重连。"""
+        """失败后指数冷却（1s→2s→4s→...→10s 封顶），防远端过载时高频重连。
+        封顶取 10s 而不是更大：机器醒着时（尤其按电源键物理开机，面板无从得知），
+        探测间隔就是「机器已醒但面板还显示离线」的最长假死窗口。LAN 内对下线主机
+        每 10s 试一次 TCP 握手，代价可忽略。"""
         self._fail_streak += 1
-        self._cooldown_until = time.time() + min(30.0, 1.0 * (2 ** min(self._fail_streak, 5)))
+        self._cooldown_until = time.time() + min(10.0, 1.0 * (2 ** min(self._fail_streak, 4)))
 
     def notify_wake(self) -> None:
-        """WOL 已发出：清零冷却，机器一爬坡就重连，不等残余 backoff（最长 30s）。
+        """WOL 已发出：清零冷却，机器一爬坡就重连，不等残余 backoff（封顶 10s）。
         否则「唤醒成功但面板还显示离线」会多出一段假死窗口——正是用户骂的「半天没反应」。"""
         self._fail_streak = 0
         self._cooldown_until = 0.0
