@@ -307,9 +307,11 @@ def _power_series_ring(mon, pstore: PowerStore, mid: str, window: int) -> Dict[s
 # WOL 唤醒
 # ----------------------------------------------------------------------
 # 读默认路由网卡的 Wake-on 开关（ethtool 第二列：g=开 d=关）
+# 锚定行首：只取实际设置行 "\tWake-on: d"，不匹配能力行 "\tSupports Wake-on: pumbg"
+# （后者 $2 也是 "Wake-on:"，会把两行拼成脏字符串）
 PROBE_WOL_CMD = (
     "IF=$(ip -o route show default | awk '{print $5; exit}'); "
-    "[ -n \"$IF\" ] || IF=eth0; ethtool $IF 2>/dev/null | awk '/Wake-on:/{print $2}'"
+    "[ -n \"$IF\" ] || IF=eth0; ethtool $IF 2>/dev/null | awk '/^[[:space:]]*Wake-on:/{print $2}'"
 )
 
 
