@@ -1,5 +1,6 @@
 from backend.pollers.ssh_host import (
-    _parse_throttle, parse_apps, parse_cpu_temp, parse_cpufreq, parse_df,
+    _parse_throttle, parse_apps, parse_cpu_temp, parse_cpu_voltage, parse_cpufreq,
+    parse_df,
     parse_diskstats, parse_gpu, parse_loadavg, parse_memdmi, parse_meminfo,
     parse_models, parse_netdev, parse_proc, parse_ps, parse_ps_ticks,
     parse_rapl, parse_service, parse_smi_cuda, parse_stat, parse_uptime,
@@ -236,3 +237,80 @@ def test_parse_memdmi_empty_section():
     out = parse_memdmi("")
     assert out["dimms"] == []
     assert "未读取到" in out["summary"]
+
+
+def test_parse_memdmi_part_serial_bandwidth():
+    """型号/编号/位宽 + 理论带宽 = 通道 × 有效MT/s × 位宽/8（tvai 真实数据）。"""
+    section = (
+        "S2|Size: 32 GB\nS2|Type: DDR4\nS2|Speed: 2533 MT/s\nS2|Data Width: 64 bits\n"
+        "S2|Manufacturer: SK Hynix\nS2|Locator: Controller0-ChannelA-DIMM1\n"
+        "S2|Part Number: HMAA4GU6AFR8N       \nS2|Serial Number: 60DCE9BE\n"
+        "S2|Configured Memory Speed: 2533 MT/s\n"
+        "S5|Size: 32 GB\nS5|Type: DDR4\nS5|Speed: 2533 MT/s\nS5|Data Width: 64 bits\n"
+        "S5|Manufacturer: SK Hynix\nS5|Locator: Controller1-ChannelA-DIMM1\n"
+        "S5|Part Number: HMAA4GU6AFR8N       \nS5|Serial Number: 63DCEAF4\n"
+        "S5|Configured Memory Speed: 2533 MT/s\n"
+    )
+    out = parse_memdmi(section)
+    d0 = out["dimms"][0]
+    assert d0["part"] == "HMAA4GU6AFR8N"  # 尾部空格已 strip
+    assert d0["serial"] == "60DCE9BE"
+    # 2 通道 × 2533 MT/s × 8 B = 40.5 GB/s
+    assert out["bandwidth_gbps"] == 40.5
+    assert "HMAA4GU6AFR8N" not in out["summary"]  # 摘要不带型号（明细走 dimms）
+
+
+def test_parse_memdmi_bandwidth_downclock():
+    """额定 3200 / 实跑 2533：带宽按 Configured（实际档位）算。"""
+    section = (
+        "S1|Size: 16 GB\nS1|Type: DDR4\nS1|Speed: 3200 MT/s\nS1|Data Width: 64 bits\n"
+        "S1|Configured Memory Speed: 2533 MT/s\n"
+        "S2|Size: 16 GB\nS2|Type: DDR4\nS2|Speed: 3200 MT/s\nS2|Data Width: 64 bits\n"
+        "S2|Configured Memory Speed: 2533 MT/s\n"
+    )
+    out = parse_memdmi(section)
+    assert out["bandwidth_gbps"] == 40.5
+
+
+def test_parse_memdmi_bandwidth_unknown_width_defaults_64():
+    section = (
+        "S1|Size: 8 GB\nS1|Type: DDR3\nS1|Speed: 1333 MT/s\nS1|Data Width: Unknown\n"
+        "S2|Size: 8 GB\nS2|Type: DDR3\nS2|Speed: 1333 MT/s\nS2|Data Width: Unknown\n"
+    )
+    out = parse_memdmi(section)
+    assert out["bandwidth_gbps"] == 21.3  # 2 × 1333 × 8 / 1000
+
+
+def test_parse_cpu_voltage():
+    assert parse_cpu_voltage("") is None
+    assert parse_cpu_voltage("coretemp in1_input 0\n") is None  # 0 视为无读数
+    assert parse_cpu_voltage("nct6775 in0_input 1208\nnct6775 in1_input 3312\n") == 1.208
+
+
+def test_static_cmd_memdmi_awk_renders():
+    """STATIC_CMD 不经 .format，但 awk 正则必须匹配新旧两种 Configured 字段名。"""
+    from backend.pollers.ssh_host import STATIC_CMD
+    assert "Configured Memory (Clock )?Speed" in STATIC_CMD
+    assert "Part Number" in STATIC_CMD and "Serial Number" in STATIC_CMD
+
+
+def test_batch_cmd_renders_with_cpuvolt():
+    """BATCH_CMD 是 .format 模板：新增 CPUVOLT 段不得引入未转义占位符。"""
+    from backend.pollers.ssh_host import BATCH_CMD
+    rendered = BATCH_CMD.format(df_mounts="/", engine_port=8080,
+                                process_cmdline_q="x", process_name_q="x",
+                                systemd_unit_q="x")
+    assert "==CPUVOLT==" in rendered
+
+
+def test_parse_memdmi_ecc_width_clamped_to_64():
+    """2080ai 实测：BIOS 把 ECC 的 Data Width 报成 72 bits；带宽按可用 64 位计。"""
+    sec = "".join(
+        "S%d|Size: 32 GB\nS%d|Type: DDR3\nS%d|Speed: 1333 MT/s\n"
+        "S%d|Data Width: 72 bits\nS%d|Locator: DIMM_%s1\n"
+        "S%d|Configured Memory Speed: 1333 MT/s\n" % (
+            0x40 + i, 0x40 + i, 0x40 + i, 0x40 + i, 0x40 + i, "ABCD"[i], 0x40 + i)
+        for i in range(4))
+    d = parse_memdmi(sec)
+    assert d["channels"] == 4
+    assert d["bandwidth_gbps"] == round(4 * 1333 * 64 / 8 / 1000.0, 1)  # 42.7

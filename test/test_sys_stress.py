@@ -1,8 +1,9 @@
 """主机压测模块（backend/stress.py + /api/hosts/{id}/sys-stress/*）：纯函数 + TestClient fake registry。
 
 注意：与 test/test_stress.py（引擎推理压测 POST /api/hosts/{id}/stress）是两套东西，
-本文件只覆盖 stress-ng 的 CPU/内存压测（路径带 sys-stress 前缀）。
+本文件只覆盖纯 python3 的 CPU/内存压测（路径带 sys-stress 前缀，免安装）。
 """
+import shlex
 import types
 
 import pytest
@@ -19,16 +20,21 @@ from backend.main import create_app
 
 def test_build_cpu_cmd():
     cmd = stress_mod.build_cpu_cmd(60, 12)
-    assert "stress-ng --cpu 12" in cmd
-    assert "--timeout 60s" in cmd
-    assert cmd.startswith("setsid nohup")
+    assert cmd.startswith("setsid nohup timeout 75 python3 -c ")
     assert cmd.endswith("echo $!")
+    # 内联脚本经 shlex.quote 包裹后必须能原样还原（换行/引号不被 shell 吃掉）
+    script = shlex.split(cmd)[6]
+    assert "multiprocessing" in script and "range(12)" in script
+    assert "time.time() + 60" in script
+    assert "stress-ng" not in cmd
 
 
 def test_build_mem_cmd():
     cmd = stress_mod.build_mem_cmd(120, 2, 8)
-    assert "stress-ng --vm 2 --vm-bytes 8G" in cmd
-    assert "--timeout 120s" in cmd
+    script = shlex.split(cmd)[6]
+    assert "bytearray" in script
+    assert "W = max(1, 2)" in script
+    assert "8 // W" in script  # 每 worker 分到 8//2=4 GB
 
 
 def test_mem_plan_clamped():
@@ -43,18 +49,15 @@ def test_mem_plan_clamped():
 # ---------------------------------------------------------------------------
 
 class StressSsh:
-    def __init__(self, installed=True):
-        self.installed = installed
+    def __init__(self, has_py=True):
+        self.has_py = has_py
         self.commands = []
 
     async def exec_command(self, cmd, timeout=None):
         self.commands.append(cmd)
-        if "command -v stress-ng" in cmd:
-            return "yes" if self.installed else ""
-        if "apt-get install" in cmd:
-            self.installed = True
-            return ""
-        if "setsid nohup stress-ng" in cmd:
+        if "command -v python3" in cmd:
+            return "yes" if self.has_py else ""
+        if "setsid nohup" in cmd:
             return "12345\n"
         if cmd.startswith("kill"):
             return None
@@ -62,9 +65,9 @@ class StressSsh:
 
 
 class StressMon:
-    def __init__(self, mid, installed=True):
+    def __init__(self, mid, has_py=True):
         self.cfg = types.SimpleNamespace(id=mid, name=mid)
-        self.ssh = StressSsh(installed)
+        self.ssh = StressSsh(has_py)
         self.ssh_poller = types.SimpleNamespace(
             metrics={"reachable": True,
                      "cpu": {"cores": 12},
@@ -88,7 +91,7 @@ def client(tmp_path, monkeypatch):
     app = create_app(str(tmp_path))
     c = TestClient(app)
     c.__enter__()
-    mons = {"h1": StressMon("h1"), "h2": StressMon("h2", installed=False)}
+    mons = {"h1": StressMon("h1"), "h2": StressMon("h2", has_py=False)}
     app.state.registry = FakeRegistry(mons)
     c._mons = mons
     yield c
@@ -100,6 +103,11 @@ def test_status_no_session(client):
     r = client.get("/api/hosts/h1/sys-stress")
     assert r.status_code == 200
     assert r.json() == {"available": True, "running": None}
+
+
+def test_status_no_python3(client):
+    r = client.get("/api/hosts/h2/sys-stress")
+    assert r.json() == {"available": False, "running": None}
 
 
 def test_status_unknown_host_404(client):
@@ -114,14 +122,14 @@ def test_start_cpu_success(client):
     st = client.get("/api/hosts/h1/sys-stress").json()["running"]
     assert st["kind"] == "cpu" and st["running"] and st["remaining_s"] > 0
     # 下发的是全核数压测
-    assert "stress-ng --cpu 12" in client._mons["h1"].ssh.commands[-1]
+    assert "range(12)" in client._mons["h1"].ssh.commands[-1]
 
 
 def test_start_mem_uses_25pct_available(client):
     r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "mem", "duration_s": 60})
     assert r.status_code == 200
     # 8192 MB 可用 × 25% = 2 GB
-    assert "--vm-bytes 2G" in client._mons["h1"].ssh.commands[-1]
+    assert "2 // W" in client._mons["h1"].ssh.commands[-1]
 
 
 def test_start_rejects_bad_duration(client):
@@ -136,10 +144,15 @@ def test_start_rejects_unknown_kind(client):
     assert r.status_code == 400
 
 
-def test_start_when_not_installed_409(client):
+def test_start_without_python3_503(client):
     r = client.post("/api/hosts/h2/sys-stress/start", json={"kind": "cpu", "duration_s": 30})
-    assert r.status_code == 409
-    assert "stress-ng" in r.json()["detail"]
+    assert r.status_code == 503
+    assert "python3" in r.json()["detail"]
+
+
+def test_install_route_gone(client):
+    # install 已删（纯 python3 免安装）；POST 被拒即可（404 无路由，或被别的路径兜住的 405）
+    assert client.post("/api/hosts/h2/sys-stress/install").status_code in (404, 405)
 
 
 def test_start_blocked_while_running(client):
@@ -160,15 +173,3 @@ def test_stop(client):
 
 def test_stop_without_session_404(client):
     assert client.post("/api/hosts/h1/sys-stress/stop").status_code == 404
-
-
-def test_install_flow(client):
-    # 未安装 → 探测不可用
-    assert client.get("/api/hosts/h2/sys-stress").json()["available"] is False
-    r = client.post("/api/hosts/h2/sys-stress/install")
-    assert r.status_code == 200
-    assert any("apt-get install -y -qq stress-ng" in c for c in client._mons["h2"].ssh.commands)
-    # 安装后可用（install 内 force 重探测）
-    assert client.get("/api/hosts/h2/sys-stress").json()["available"] is True
-    # 重复安装 → 409
-    assert client.post("/api/hosts/h2/sys-stress/install").status_code == 409

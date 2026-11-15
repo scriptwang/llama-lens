@@ -257,13 +257,3 @@ async def stress_stop(request: Request, host_id: str,
         return await stress_mod.stop(mon)
     except stress_mod.StressError as e:
         _raise_stress(e)
-
-
-@router.post("/hosts/{host_id}/sys-stress/install")
-async def stress_install(request: Request, host_id: str,
-                         user: str = Depends(get_current_user)):
-    mon = _monitor(request, host_id)
-    try:
-        return await stress_mod.install(mon)
-    except stress_mod.StressError as e:
-        _raise_stress(e)

@@ -50,6 +50,15 @@ for h in /sys/class/hwmon/hwmon*; do
     [ -n "$v" ] && echo "$l|$v"
   done
 done
+echo ==CPUVOLT==
+# CPU/主板电压传感器（hwmon in*_input，单位 mV）：消费级主板的 coretemp 通常不暴露
+# Vcore（tvai/2080ai 实测无），SuperIO（it87/nct6775 等）有的话能读到；取不到即空段
+for h in /sys/class/hwmon/hwmon*/; do
+  n=$(cat $h/name 2>/dev/null)
+  case "$n" in coretemp|k10temp|it87*|nct6775*|f71882fg*|w83*|adm1*)
+    for i in $h/in*_input; do [ -e "$i" ] && echo "$n $(basename "$i") $(cat "$i")"; done;;
+  esac
+done
 echo ==RAPL==
 # RAPL package 域能耗计数器（µJ，每 socket 一行，后端做差分值算 W；
 # 无 intel-rapl（老平台/非 Intel）时此段只有 RANGE/LIMIT 空值行）
@@ -197,11 +206,11 @@ echo ==CUDA==
 nvidia-smi 2>/dev/null | sed -n 3p
 echo ==MEMDMID==
 # 内存条明细（dmidecode，root 才能读完整 SMBIOS）：S<槽位号>|字段: 值
-# 只留 7 个字段，空槽（Size: No Module Installed）整槽丢弃
+# 只留实插槽（Size: No Module Installed 整槽丢弃）；型号/编号/位宽用于卡片展示
 dmidecode -t memory 2>/dev/null | awk '
 /^Memory Device/ { s++; next }
-/^[ \t]+(Size|Type|Speed|Manufacturer|Locator|Form Factor|Configured Memory Clock Speed):/ && s {
-  f = $0; sub(/^[ \t]+/, "", f);
+/^[ \t]+(Size|Type|Speed|Manufacturer|Locator|Form Factor|Part Number|Serial Number|Data Width|Configured Memory (Clock )?Speed):/ && s {
+  f = $0; sub(/[ \t]+$/, "", f); sub(/^[ \t]+/, "", f);
   if (f != "Size: No Module Installed") print "S" s "|" f
 }'
 echo ==END==
@@ -504,8 +513,15 @@ def parse_memdmi(section: str) -> Dict[str, object]:
             slot["type"] = v
         elif k == "Speed":
             slot["speed"] = v
-        elif k == "Configured Memory Clock Speed":
+        elif k in ("Configured Memory Clock Speed", "Configured Memory Speed"):
+            # 老 dmidecode 字段叫 Configured Memory Clock Speed，新版去掉了 Clock
             slot["configured_speed"] = v
+        elif k == "Part Number":
+            slot["part"] = v.strip()  # dmidecode 尾部补空格
+        elif k == "Serial Number":
+            slot["serial"] = v.strip()
+        elif k == "Data Width":
+            slot["data_width"] = v
         elif k == "Manufacturer":
             slot["manufacturer"] = v
         elif k == "Form Factor":
@@ -534,7 +550,45 @@ def parse_memdmi(section: str) -> Dict[str, object]:
         summary = "%d 条实插（%s）" % (populated, total_size)
         if bits:
             summary += " · " + " · ".join(bits)
-    return {"dimms": dimms, "channels": channels, "summary": summary}
+    return {"dimms": dimms, "channels": channels, "summary": summary,
+            "bandwidth_gbps": _mem_bandwidth(dimms, channels)}
+
+
+def _mem_bandwidth(dimms, channels):
+    """理论峰值带宽 GB/s = 通道数 × 有效 MT/s × 每通道数据位宽/8。
+    频率优先 Configured（实际运行档位），退回 Speed（SPD 额定）；位宽 Unknown 按 64bit。"""
+    if not channels:
+        return None
+    spd = None
+    for d in dimms:
+        m = re.search(r"\d+", d.get("configured_speed") or d.get("speed") or "")
+        if m:
+            v = int(m.group())
+            if spd is None or v > spd:
+                spd = v
+    if not spd:
+        return None
+    dw = 64
+    for d in dimms:
+        m = re.search(r"(\d+)\s*bit", d.get("data_width") or "")
+        if m:
+            dw = int(m.group(1))
+            break
+    # ECC 条 BIOS 常把 Data Width 报成 72/96（含校验位）；可用数据带宽按 64 计
+    dw = min(dw, 64)
+    return round(channels * spd * dw / 8.0 / 1000.0, 1)
+
+
+def parse_cpu_voltage(section: str) -> Optional[float]:
+    """==CPUVOLT== 段：行格式 `chip inN_input mV`。取第一个 >0 读数换算成 V；
+    无传感器（多数消费级主板）返回 None。"""
+    for line in section.splitlines():
+        p = line.split()
+        if len(p) == 3:
+            mv = _f(p[2])
+            if mv and mv > 0:
+                return round(mv / 1000.0, 3)
+    return None
 
 
 # 虚拟接口前缀（docker 网桥/veth 等，避免流量重复计数）
@@ -952,6 +1006,10 @@ class SshPoller:
                 cpu["power_w"] = w
         if rp["limit_w"] is not None:
             cpu["power_limit_w"] = rp["limit_w"]
+        # 电压：hwmon 有 in*_input 才有（消费级主板普遍不暴露 Vcore，无传感器则无此字段）
+        v = parse_cpu_voltage(sec.get("CPUVOLT", ""))
+        if v is not None:
+            cpu["voltage_v"] = v
 
         # 活跃登录会话（who）：功耗空闲判定的"真人在线"条件
         m["sessions"] = parse_sessions(sec.get("WHO", ""))

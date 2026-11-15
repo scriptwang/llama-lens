@@ -26,10 +26,19 @@
     <template v-if="dmi && populated">
       <div class="kv-row dmi-row">
         <div class="kv"><span class="k">规格</span><span class="v mono">{{ specText }}</span></div>
-        <div class="kv" :title="dimmLines"><span class="k">插槽</span><span class="v mono">{{ populated }} 条实插</span></div>
+        <div class="kv" :title="'Configured=当前实际运行档位，Speed=SPD 额定档位（额定高于实际说明被降频）'"><span class="k">速度</span><span class="v mono">{{ speedText }}</span></div>
         <div class="kv" title="按实插条数推断（2 条=双通道 / 4 条=四通道），非严格检测"><span class="k">通道</span><span class="v mono">{{ channelText }}</span></div>
+        <div class="kv" title="SMBIOS 理论峰值 = 通道数 × 有效频率 × 位宽/8，非实测带宽"><span class="k">带宽</span><span class="v mono">{{ bwText }}</span></div>
+        <div class="kv"><span class="k">插槽</span><span class="v mono">{{ populated }} 条实插</span></div>
         <div class="kv"><span class="k">厂商</span><span class="v mono">{{ mfrText }}</span></div>
-        <div class="kv" title="x86 无标准 DRAM 实时功耗接口（SMBIOS/hwmon 均不暴露），故不显示数值"><span class="k">功耗</span><span class="v mono dim">未提供</span></div>
+      </div>
+      <div class="dimms small mono">
+        <div v-for="(d, i) in dimms" :key="i" class="dimm-line" :title="dimmTitle(d)">
+          <span class="dim">{{ d.locator || ('槽' + (i + 1)) }}</span>
+          <span>{{ d.size }}</span>
+          <span v-if="d.part" class="part">{{ d.part }}</span>
+          <span v-if="d.serial" class="dim">SN {{ d.serial }}</span>
+        </div>
       </div>
     </template>
   </div>
@@ -66,12 +75,21 @@ const dimms = computed(() => (dmi.value ? dmi.value.dimms || [] : []))
 const populated = computed(() => dimms.value.length)
 const specText = computed(() => {
   const types = [...new Set(dimms.value.map((d) => d.type).filter((x) => x && x !== 'Unknown'))]
-  const speedNum = (s) => parseInt(s) || 0
-  const speeds = dimms.value.map((d) => d.configured_speed || d.speed).filter(Boolean)
-  const best = speeds.length ? speeds.reduce((a, b) => (speedNum(a) >= speedNum(b) ? a : b)) : ''
-  const bits = [types.join(' / ')]
-  if (best) bits.push(best)
-  return bits.filter(Boolean).join(' · ') || '—'
+  return types.join(' / ') || '—'
+})
+// 速度：Configured=实际运行档位，Speed=SPD 额定；两值不同即「降频运行」
+const speedText = computed(() => {
+  const num = (s) => parseInt(s) || 0
+  const best = (arr) => (arr.length ? arr.reduce((a, b) => (num(a) >= num(b) ? a : b)) : '')
+  const cfg = best(dimms.value.map((d) => d.configured_speed).filter(Boolean))
+  const rated = best(dimms.value.map((d) => d.speed).filter(Boolean))
+  if (!cfg && !rated) return '—'
+  if (!cfg || cfg === rated) return rated || cfg
+  return `实际 ${cfg} / 额定 ${rated}`
+})
+const bwText = computed(() => {
+  const bw = dmi.value ? dmi.value.bandwidth_gbps : null
+  return bw != null ? '≈ ' + bw + ' GB/s' : '—'
 })
 const channelText = computed(() => {
   const c = dmi.value ? dmi.value.channels : null
@@ -84,8 +102,9 @@ const mfrText = computed(() => {
   const m = [...new Set(dimms.value.map((d) => d.manufacturer).filter((x) => x && x !== 'Unknown'))]
   return m.length ? m.join(' / ') : '—'
 })
-const dimmLines = computed(() => dimms.value.map((d) =>
-  [d.size, d.type, d.configured_speed || d.speed, d.manufacturer, d.locator].filter(Boolean).join(' ')).join('\n'))
+const dimmTitle = (d) =>
+  [d.locator, d.size, d.type, d.configured_speed || d.speed, d.manufacturer,
+   d.part && ('型号 ' + d.part), d.serial && ('编号 ' + d.serial)].filter(Boolean).join(' · ')
 
 const level = computed(() => {
   const a = (props.alerts || []).find((x) => x.metric === 'mem')
@@ -116,4 +135,8 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 .legend .sw.cache { background: rgba(0, 255, 157, 0.55); }
 .legend .sw.free { background: rgba(143, 163, 200, 0.25); }
 .kv-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+.dimms { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+.dimm-line { display: flex; gap: 10px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dimm-line .dim { color: var(--text-dim); }
+.dimm-line .part { color: var(--cyan); }
 </style>

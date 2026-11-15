@@ -23,6 +23,7 @@
       <div class="kv" title="全核当前最高频率 / boost 上限（2s 刷新）"><span class="k">频率</span><span class="v mono">{{ mhzText }}</span></div>
       <div class="kv" title="coretemp package 温度"><span class="k">温度</span><span class="v mono">{{ tempText }}</span></div>
       <div class="kv" title="RAPL package 功耗（能量计数器差分值）"><span class="k">功耗</span><span class="v mono">{{ powerText }}</span></div>
+      <div v-if="cpu.voltage_v != null" class="kv" title="hwmon 电压传感器读数（多数消费级主板不暴露 Vcore，取不到即不显示此行）"><span class="k">电压</span><span class="v mono">{{ voltageText }}</span></div>
     </div>
   </div>
 </template>
@@ -58,6 +59,7 @@ const mhzText = computed(() => {
   return mx ? fmtMhz(cur) + ' / max ' + fmtMhz(mx) : fmtMhz(cur)
 })
 const tempText = computed(() => (props.cpu.temp_c != null ? Math.round(props.cpu.temp_c) + ' °C' : '—'))
+const voltageText = computed(() => (props.cpu.voltage_v != null ? props.cpu.voltage_v.toFixed(3) + ' V' : '—'))
 const powerText = computed(() => {
   if (props.cpu.power_w == null) return '—'
   const w = Math.round(props.cpu.power_w)

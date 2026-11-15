@@ -1,16 +1,19 @@
-"""CPU/内存压测（stress-ng）。
+"""CPU/内存压测（纯 python3，免安装）。
 
 设计要点
 --------
-- 被监控主机默认没装 stress-ng。start 前先 `command -v` 探测；缺失时抛
-  StressError，UI 二次确认后走 install()（apt-get install stress-ng）。
-- 压测用 `setsid nohup ... & echo $!` 后台化并拿到 PID；--timeout 让
-  stress-ng 到点自退。stop 端点按进程组杀（setsid 后 PID 即组长，
-  `kill -- -PID` 连带杀 worker）。
+- 不依赖 stress-ng——内网机常没有 apt 源。主机只要求有 python3
+  （Ubuntu 全系预带；实测 tvai 3.12 / 2080ai 3.14）。
+- 压测脚本内联生成（数学循环占 CPU / bytearray 分配+跨页扫写占内存），
+  shlex.quote 包进 `python3 -c`；deadline 写死在脚本里自退，外层再套
+  coreutils `timeout` 双保险。
+- 压测用 `setsid nohup ... & echo $!` 后台化并拿到 PID；stop 端点按进程组杀
+  （setsid 后 PID 即组长，`kill -- -PID` 连带杀 multiprocessing worker）。
 - 内存压测量 = 最新 MemAvailable 的 25%，封顶 24 GB：引擎模型常驻内存，
   压测目的只是制造 DRAM 带宽/占用压力，不是把主机 OOM 到影响推理。
-- 会话状态放模块级 dict（单进程部署，重启丢失可接受：压测本身有 --timeout 自限）。
+- 会话状态放模块级 dict（单进程部署，重启丢失可接受：压测本身有自限时长）。
 """
+import shlex
 import time
 from typing import Dict, Optional
 
@@ -35,18 +38,47 @@ class StressError(Exception):
         self.detail = detail
 
 
+def _py_run(script: str, duration_s: int) -> str:
+    """setsid 后台跑内联 python3；deadline 在脚本内，外层 timeout 兜底 +15s。"""
+    return ("setsid nohup timeout %d python3 -c %s >/dev/null 2>&1 & echo $!"
+            % (int(duration_s) + 15, shlex.quote(script)))
+
+
 def build_cpu_cmd(duration_s: int, threads: int) -> str:
-    return ("setsid nohup stress-ng --cpu %d --timeout %ds >/dev/null 2>&1 & echo $!"
-            % (max(1, int(threads)), int(duration_s)))
+    script = (
+        "import math, time, multiprocessing\n"
+        "D = time.time() + %d\n"
+        "def w():\n"
+        "    s = 0.0\n"
+        "    while time.time() < D:\n"
+        "        for _ in range(200000):\n"
+        "            s += math.sqrt(12345.678)\n"
+        "ps = [multiprocessing.Process(target=w) for _ in range(%d)]\n"
+        "[p.start() for p in ps]\n"
+        "[p.join() for p in ps]\n"
+    ) % (int(duration_s), max(1, int(threads)))
+    return _py_run(script, duration_s)
 
 
 def build_mem_cmd(duration_s: int, workers: int, gb: int) -> str:
-    return ("setsid nohup stress-ng --vm %d --vm-bytes %dG --timeout %ds >/dev/null 2>&1 & echo $!"
-            % (max(1, int(workers)), max(1, int(gb)), int(duration_s)))
+    script = (
+        "import time, multiprocessing\n"
+        "D = time.time() + %d\n"
+        "W = max(1, %d)\n"
+        "PER_GB = max(1, %d // W)\n"
+        "def w():\n"
+        "    b = bytearray(PER_GB * 2**30)\n"
+        "    while time.time() < D:\n"
+        "        for i in range(0, len(b), 4096):\n"
+        "            b[i] ^= 0xFF\n"
+        "ps = [multiprocessing.Process(target=w) for _ in range(W)]\n"
+        "[p.start() for p in ps]\n"
+        "[p.join() for p in ps]\n"
+    ) % (int(duration_s), max(1, int(workers)), max(1, int(gb)))
+    return _py_run(script, duration_s)
 
 
-INSTALL_CMD = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq stress-ng"
-PROBE_CMD = "command -v stress-ng >/dev/null 2>&1 && echo yes"
+PROBE_CMD = "command -v python3 >/dev/null 2>&1 && echo yes"
 
 
 def _mem_plan(available_mb: Optional[float]) -> int:
@@ -56,7 +88,7 @@ def _mem_plan(available_mb: Optional[float]) -> int:
 
 
 async def available(mon, force: bool = False) -> bool:
-    """stress-ng 是否可用（结果缓存 5 分钟，UI 轮询不会打爆 SSH）。"""
+    """主机上有没有 python3（结果缓存 5 分钟，UI 轮询不会打爆 SSH）。"""
     mid = mon.cfg.id
     hit = _available_cache.get(mid)
     if not force and hit and time.time() - hit[0] < 300:
@@ -102,7 +134,7 @@ async def start(mon, kind: str, duration_s: int) -> Dict:
     if _session(mon):
         raise StressError(409, "该主机已有压测在进行中，先停止再开新的")
     if not await available(mon):
-        raise StressError(409, "主机未安装 stress-ng，请先点「安装 stress-ng」")
+        raise StressError(503, "主机上没有 python3，无法运行压测")
     d = _validate_duration(duration_s)
     ssh = mon.ssh_poller.ssh
 
@@ -138,19 +170,8 @@ async def stop(mon) -> Dict:
     if not s:
         raise StressError(404, "没有进行中的压测")
     pid = s["pid"]
-    # setsid 后 PID 即组长：按进程组杀，连带 stress-ng 的 worker 子进程
+    # setsid 后 PID 即组长：按进程组杀，连带 multiprocessing 的 worker 子进程
     await mon.ssh_poller.ssh.exec_command(
         "kill -- -%d 2>/dev/null; kill %d 2>/dev/null; true" % (pid, pid), timeout=10)
     sessions.pop(mon.cfg.id, None)
     return {"stopped": pid}
-
-
-async def install(mon) -> Dict:
-    if await available(mon):
-        raise StressError(409, "stress-ng 已安装，无需重复安装")
-    out = await mon.ssh_poller.ssh.exec_command(INSTALL_CMD, timeout=300)
-    if out is None:
-        raise StressError(500, "安装失败：SSH 连接中断或超时")
-    if not await available(mon, force=True):
-        raise StressError(500, "安装命令已执行但探测仍不可用，请检查主机 apt 源/网络")
-    return {"installed": True}

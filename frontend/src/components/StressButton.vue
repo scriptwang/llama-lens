@@ -72,24 +72,7 @@ async function onStart() {
     ElMessage.success(`${label.value}已开始（${duration}s）`)
     await refresh()
   } catch (e) {
-    const msg = String((e && e.message) || e)
-    if (msg.includes('未安装 stress-ng') || msg.includes('未安装')) {
-      try {
-        await ElMessageBox.confirm(
-          `该主机未安装 stress-ng。将执行 apt-get install stress-ng（约 1-2 分钟，需要 apt 源可用）。`,
-          '安装 stress-ng', { type: 'warning', confirmButtonText: '安装', cancelButtonText: '取消' })
-      } catch { return } // 取消
-      try {
-        await api.stressInstall(props.hostId)
-        await api.stressStart(props.hostId, { kind: props.kind, duration_s: duration })
-        ElMessage.success('已安装并开始压测')
-        await refresh()
-      } catch (e2) {
-        ElMessage.error(String((e2 && e2.message) || e2))
-      }
-    } else {
-      ElMessage.error(msg)
-    }
+    ElMessage.error(String((e && e.message) || e))
   }
 }
 

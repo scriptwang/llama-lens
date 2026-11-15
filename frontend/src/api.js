@@ -85,11 +85,10 @@ export const api = {
   powerSaveHostPolicy: (id, body) => request('PUT', `/api/power/hosts/${encodeURIComponent(id)}/policy`, body),
   powerHostConfig: (id) => request('GET', `/api/power/hosts/${encodeURIComponent(id)}/config`),
   powerSaveHostConfig: (id, body) => request('PUT', `/api/power/hosts/${encodeURIComponent(id)}/config`, body),
-  // 压测（CPU/内存，stress-ng；未安装时后端 409，UI 二次确认后 install）
+  // 压测（CPU/内存，纯 python3 免安装）
   stressStatus: (id) => request('GET', `/api/hosts/${encodeURIComponent(id)}/sys-stress`),
   stressStart: (id, body) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/start`, body),
   stressStop: (id) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/stop`),
-  stressInstall: (id) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/install`),
   powerHistory: (id, params = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) q.set(k, v) })
