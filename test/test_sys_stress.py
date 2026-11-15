@@ -24,6 +24,7 @@ def test_build_cpu_cmd():
     assert cmd.endswith("echo $!")
     # 内联脚本经 shlex.quote 包裹后必须能原样还原（换行/引号不被 shell 吃掉）
     script = shlex.split(cmd)[6]
+    assert "set_start_method('fork'" in script   # py3.14 默认 forkserver，-c 内联脚本必挂
     assert "multiprocessing" in script and "range(12)" in script
     assert "time.time() + 60" in script
     assert "stress-ng" not in cmd
@@ -34,7 +35,8 @@ def test_build_mem_speed_cmd():
     assert cmd.startswith("setsid nohup timeout 25 python3 -c ")
     assert "> /tmp/llmlens-memspeed.out" in cmd   # 结果写文件供面板回收
     script = shlex.split(cmd)[6]
-    assert "b[:] = a" in script                   # 整块 copy（读+写）
+    assert "b[:] = a" in script
+    assert "set_start_method('fork'" in script   # 同上：py3.14 必须钉 fork                   # 整块 copy（读+写）
     assert "W = max(1, 4)" in script
     assert "MB = max(16, 128)" in script
     assert "print('RESULT'" in script
@@ -227,9 +229,9 @@ def test_memspeed_result_missing_after_window(client):
     client._mons["h1"].ssh.speed_out = ""          # 结果文件空（被杀/失败）
     body = client.get("/api/hosts/h1/sys-stress").json()["running"]
     assert body["running"] is False and body.get("result") is None
-    cats = [c for c in client._mons["h1"].ssh.commands if c.startswith("cat")]
+    cats = [c for c in client._mons["h1"].ssh.commands if "cat " in c]
     client.get("/api/hosts/h1/sys-stress")
-    cats2 = [c for c in client._mons["h1"].ssh.commands if c.startswith("cat")]
+    cats2 = [c for c in client._mons["h1"].ssh.commands if "cat " in c]
     assert len(cats) == 1 and len(cats2) == 1      # 过窗口后不再反复 cat
 
 

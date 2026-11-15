@@ -62,6 +62,7 @@ def _py_run(script: str, duration_s: int, out_file: str = "/dev/null") -> str:
 def build_cpu_cmd(duration_s: int, threads: int) -> str:
     script = (
         "import math, time, multiprocessing\n"
+        "multiprocessing.set_start_method('fork', force=True)\n"
         "D = time.time() + %d\n"
         "def w():\n"
         "    s = 0.0\n"
@@ -77,9 +78,15 @@ def build_cpu_cmd(duration_s: int, threads: int) -> str:
 
 def build_mem_speed_cmd(duration_s: int, workers: int, mb: int) -> str:
     """每 worker 两块 MB 级缓冲反复整块 copy；stdout 写 `RESULT <流量字节> <秒>`。
-    copy 一次 = 读 src + 写 dst = 2×字节，与 SMBIOS 理论带宽同口径。"""
+    copy 一次 = 读 src + 写 dst = 2×字节，与 SMBIOS 理论带宽同口径。
+
+    注：脚本里 set_start_method('fork') 是必须的——Python 3.14 起 Linux 默认起法改为
+    forkserver，`python3 -c` 内联脚本没有可导入的 __main__，forkserver 子进程取不到
+    worker 函数（AttributeError: module '__main__' has no attribute 'w'），worker 全灭
+    且 RESULT 不写（2080ai 实测踩中；旧版 Python 默认 fork 所以从没暴露）。"""
     script = (
         "import time, multiprocessing\n"
+        "multiprocessing.set_start_method('fork', force=True)\n"
         "D = time.time() + %d\n"
         "W = max(1, %d)\n"
         "MB = max(16, %d)\n"
@@ -289,8 +296,12 @@ async def status_async(mon) -> Optional[Dict]:
         return s
     mid = mon.cfg.id
     out_file = VRAM_OUT if s.get("kind") == "vram" else MEMSPEED_OUT
+    # 只 cat 不裸 rm：结果文件从进程启动就存在（重定向），RESULT 行要等 worker join
+    # 完才写——空文件时 rm 会把还挂着的 fd 一起删掉，结果永远丢（2080ai 实测踩中：
+    # join 慢，end 后 2~3s 的轮询 cat 到空 + rm）。见有 RESULT 才删，空文件留着下轮再收。
     out = await mon.ssh_poller.ssh.exec_command(
-        "cat %s 2>/dev/null; rm -f %s" % (out_file, out_file), timeout=10)
+        'c=$(cat %s 2>/dev/null); printf "%%s\\n" "$c"; '
+        'case "$c" in *RESULT*) rm -f %s;; esac' % (out_file, out_file), timeout=10)
     r = parse_mem_speed(out or "")
     live = sessions.get(mid)
     if r and live:
@@ -314,10 +325,11 @@ async def start(mon, kind: str, duration_s: int, gpu: int = 0) -> Dict:
         if time.time() <= s["end"] + 3:
             raise StressError(409, "该主机已有压测/测速在进行中，先停止再开新的")
         if s.get("kind") in ("memspeed", "vram") and "result" not in s:
-            try:  # 上一轮结果还没回收：先捡走再腾位，不丢
+            try:  # 上一轮结果还没回收：先捡走再腾位，不丢（同样只认 RESULT 才删）
                 out_file = VRAM_OUT if s.get("kind") == "vram" else MEMSPEED_OUT
                 out = await ssh.exec_command(
-                    "cat %s 2>/dev/null; rm -f %s" % (out_file, out_file), timeout=10)
+                    'c=$(cat %s 2>/dev/null); printf "%%s\\n" "$c"; '
+                    'case "$c" in *RESULT*) rm -f %s;; esac' % (out_file, out_file), timeout=10)
                 r = parse_mem_speed(out or "")
                 if r:
                     _save_result(s.get("kind"), mon.cfg.id, s, r["gbps"])

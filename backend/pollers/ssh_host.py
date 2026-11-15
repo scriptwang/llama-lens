@@ -294,6 +294,15 @@ _GPU_BUS_BITS = (
     ("1080 ti", 352), ("1080", 256), ("1070", 256),
 )
 
+# 内存条 SPD 额定档查表（curated，自家已知型号）。存在的原因：部分消费级 BIOS 把
+# SMBIOS "Speed" 字段写成 Configured 值（tvai HMAA4GU6AFR8N 额定 2666，Speed 和
+# Configured 都报 2533），SPD 直读又被 DDR4 MR0 hub 分页挡住（sysfs eeprom 读出
+# 字节与 JEDEC 对不上，实测弃路）。额定档按购买规格钉死（BOSS 自述 + SK hynix
+# 公开规格同族 PC4-21300 档）；表外型号不猜——额定列退回 SMBIOS Speed 原值。
+_DIMM_RATED_MTPS = {
+    "HMAA4GU6AFR8N": 2666,  # SK hynix 32GB DDR4 UDIMM（tvai 在插）
+}
+
 
 def _gpu_bus_bits(name: str) -> Optional[int]:
     n = (name or "").lower()
@@ -568,14 +577,27 @@ def parse_memdmi(section: str) -> Dict[str, object]:
             slot["locator"] = v
     dimms: list = []
     populated: list = []
+    unnamed_empty = 0
     for i in sorted(slots):
         d = slots[i]
         if not d:
             continue
         d["empty"] = (not d.get("size")) or d["size"] == "No Module Installed"
+        if d["empty"] and str(d.get("locator", "")).strip().upper() in ("", "NO DIMM", "UNKNOWN"):
+            # 服务器 BIOS 的幽灵空槽（2080ai 实测 20 条）：Locator 本身就是 "NO DIMM"，
+            # 没有槽位名也没有拓扑信息——不逐条刷屏，计数折叠给前端一行呈现
+            unnamed_empty += 1
+            continue
+        rated = _DIMM_RATED_MTPS.get(d.get("part", "").strip())
+        if rated and not d["empty"]:
+            # SPD 额定档（查表补充源）：见 _DIMM_RATED_MTPS 注释；不覆盖 speed/configured，
+            # 理论带宽仍按实际运行档位算
+            d["rated_mtps"] = rated
         dimms.append(d)
         if not d["empty"]:
             populated.append(d)
+    if unnamed_empty:
+        dimms.append({"empty": True, "unnamed": True, "count": unnamed_empty})
     n_pop = len(populated)
     if n_pop == 0:
         channels: Optional[int] = None

@@ -243,14 +243,20 @@ def test_parse_memdmi():
     assert d0["configured_speed"] == "2533 MT/s"
 
 
-def test_parse_memdmi_empty_slot_kept_and_marked():
-    # 空槽保留（卡片要展示全插槽拓扑），标 empty；通道/摘要只算实插
-    sec = ("S1|Size: No Module Installed\nS1|Type: Unknown\n"
-           "S2|Size: 32 GB\nS2|Type: DDR4\nS2|Speed: 2533 MT/s\nS2|Locator: DIMM_A1\n")
+def test_parse_memdmi_named_empty_kept_unnamed_folded():
+    # 有空槽位名的空槽保留（展示拓扑）；BIOS 不给槽名的（无 Locator / "NO DIMM"）
+    # 折叠为一条 unnamed 计数记录——2080ai 实测 20 条 "Locator: NO DIMM" 幽灵刷屏
+    sec = ("S1|Size: No Module Installed\nS1|Type: Unknown\nS1|Locator: Ch0-A0\n"
+           "S2|Size: No Module Installed\nS2|Locator: NO DIMM\n"
+           "S3|Size: No Module Installed\nS3|Locator: NO DIMM\n"
+           "S4|Size: No Module Installed\nS4|Locator: NO DIMM\n"
+           "S5|Size: 32 GB\nS5|Type: DDR4\nS5|Speed: 2533 MT/s\nS5|Locator: DIMM_A1\n")
     out = parse_memdmi(sec)
-    assert len(out["dimms"]) == 2
-    assert out["dimms"][0]["empty"] is True
+    assert len(out["dimms"]) == 3            # 命名空槽 + 实插 + 折叠行
+    assert out["dimms"][0]["empty"] is True and out["dimms"][0]["locator"] == "Ch0-A0"
     assert out["dimms"][1]["empty"] is False
+    fold = out["dimms"][2]
+    assert fold["empty"] and fold["unnamed"] and fold["count"] == 3
     assert out["channels"] == 1
     assert "1 条实插" in out["summary"]
 
@@ -277,7 +283,9 @@ def test_parse_memdmi_part_serial_bandwidth():
     d0 = out["dimms"][0]
     assert d0["part"] == "HMAA4GU6AFR8N"  # 尾部空格已 strip
     assert d0["serial"] == "60DCE9BE"
-    # 2 通道 × 2533 MT/s × 8 B = 40.5 GB/s
+    # SPD 额定查表：该条 BIOS 把 Speed 也写成 2533，表里厂标 2666 补进 rated_mtps
+    assert d0["rated_mtps"] == 2666
+    # 理论带宽仍按实际运行档位：2 通道 × 2533 MT/s × 8 B = 40.5 GB/s
     assert out["bandwidth_gbps"] == 40.5
     assert "HMAA4GU6AFR8N" not in out["summary"]  # 摘要不带型号（明细走 dimms）
 
@@ -343,3 +351,12 @@ def test_parse_gpu_bw_none_without_max_clock():
     g = parse_gpu(GPU_LINE.rsplit(", 9501", 1)[0])[0]
     assert g["mem_clock_max_mhz"] is None
     assert g["bw_theoretical_gbps"] is None
+
+
+def test_parse_memdmi_rated_unknown_part_no_override():
+    # 表外型号不猜：无 rated_mtps，额定列退回 SMBIOS Speed 原值
+    sec = ("S1|Size: 32 GB\nS1|Type: DDR4\nS1|Speed: 1333 MT/s\n"
+           "S1|Locator: DIMM_A1\nS1|Part Number: M392B4G70BEB-YH9\n")
+    d0 = parse_memdmi(sec)["dimms"][0]
+    assert "rated_mtps" not in d0
+    assert d0["speed"] == "1333 MT/s"

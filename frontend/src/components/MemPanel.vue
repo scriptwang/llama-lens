@@ -36,15 +36,19 @@
         <div class="dimm-line head">
           <span>槽位</span><span>容量</span><span>品牌</span><span>型号</span><span>额定</span><span>实际</span><span>编号</span>
         </div>
-        <div v-for="(d, i) in dimms" :key="i" class="dimm-line" :class="{ empty: d.empty }" :title="d.empty ? '空槽（未插内存条）' : dimmTitle(d)">
+        <div v-for="(d, i) in dimms" :key="i" class="dimm-line" :class="{ empty: d.empty }" :title="d.unnamed ? '此 BIOS 不上报空槽槽位名，合并为一行' : (d.empty ? '空槽（未插内存条）' : dimmTitle(d))">
           <template v-if="!d.empty">
             <span class="dim">{{ shortSlot(d, i) }}</span>
             <span>{{ d.size }}</span>
             <span>{{ d.manufacturer || '—' }}</span>
             <span class="part">{{ d.part || '—' }}</span>
-            <span class="dim">{{ spdNum(d.speed) }}</span>
-            <span :class="{ warn: d.configured_speed && spdNum(d.configured_speed) < spdNum(d.speed) }">{{ spdNum(d.configured_speed) }}</span>
+            <span class="dim">{{ d.rated_mtps || spdNum(d.speed) }}</span>
+            <span :class="{ warn: d.configured_speed && spdNum(d.configured_speed) < (d.rated_mtps || spdNum(d.speed)) }">{{ spdNum(d.configured_speed) }}</span>
             <span class="dim sn">{{ d.serial || '—' }}</span>
+          </template>
+          <template v-else-if="d.unnamed">
+            <span class="dim">空槽 ×{{ d.count }}</span>
+            <span class="no">未插</span><span></span><span></span><span></span><span></span><span></span>
           </template>
           <template v-else>
             <span class="dim">{{ shortSlot(d, i) }}</span>
@@ -86,20 +90,20 @@ const dmi = computed(() => props.mem.dmi || null)
 const dimms = computed(() => (dmi.value ? dmi.value.dimms || [] : []))
 // 空槽也在 dimms 里（展示全拓扑）；统计口径只算实插
 const populated = computed(() => dimms.value.filter((d) => !d.empty).length)
-const slotsTotal = computed(() => dimms.value.length)
+const slotsTotal = computed(() => dimms.value.reduce((n, d) => n + (d.unnamed ? (d.count || 0) : 1), 0))
 const popDimms = computed(() => dimms.value.filter((d) => !d.empty))
 const specText = computed(() => {
   const types = [...new Set(popDimms.value.map((d) => d.type).filter((x) => x && x !== 'Unknown'))]
   return types.join(' / ') || '—'
 })
-// 速度：Configured=实际运行档位，Speed=SPD 额定；两值不同即「降频运行」
+// 速度：Configured=实际运行档位，额定=查表值优先（SMBIOS Speed 常被 BIOS 写成 Configured）；两值不同即「降频运行」
 const downclocked = computed(() => popDimms.value.some((d) =>
-  d.configured_speed && spdNum(d.configured_speed) < spdNum(d.speed)))
+  d.configured_speed && spdNum(d.configured_speed) < (d.rated_mtps || spdNum(d.speed))))
 const speedText = computed(() => {
   const num = (s) => parseInt(s) || 0
   const best = (arr) => (arr.length ? arr.reduce((a, b) => (num(a) >= num(b) ? a : b)) : '')
   const cfg = best(popDimms.value.map((d) => d.configured_speed).filter((s) => spdNum(s) !== '—'))
-  const rated = best(popDimms.value.map((d) => d.speed).filter((s) => spdNum(s) !== '—'))
+  const rated = best(popDimms.value.map((d) => (d.rated_mtps ? String(d.rated_mtps) : d.speed)).filter((s) => spdNum(s) !== '—'))
   if (!cfg && !rated) return '—'
   if (!cfg || cfg === rated) return rated || cfg
   return `实际 ${cfg} / 额定 ${rated}`
@@ -142,7 +146,8 @@ const dimmTitle = (d) =>
   [d.locator && ('槽位 ' + d.locator), d.size, d.type,
    d.manufacturer && ('品牌 ' + d.manufacturer),
    d.part && ('型号 ' + d.part),
-   d.speed && ('额定 ' + d.speed), d.configured_speed && ('实际 ' + d.configured_speed),
+   d.rated_mtps && ('额定 ' + d.rated_mtps + '（厂标查表，BIOS 未上报 SPD 额定档）'),
+   d.speed && ('SMBIOS 额定 ' + d.speed), d.configured_speed && ('实际 ' + d.configured_speed),
    d.serial && ('编号 ' + d.serial)].filter(Boolean).join(' · ')
 
 const level = computed(() => {
