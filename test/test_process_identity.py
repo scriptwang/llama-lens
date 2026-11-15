@@ -86,7 +86,7 @@ def test_batch_cmd_formats_with_empty_identity():
     )
     assert "PORT=\"8080\"" in cmd
     assert "[ -n '' ]" in cmd                       # 判空走这里，恒为假 → 不做名字匹配
-    assert 'pgrep -x \'\'' not in cmd.split('echo ==PROC==')[0]
+    assert 'pgrep -x \'\'' not in cmd.split("echo '==PROC=='")[0]
     assert "ss -ltnp" in cmd                        # 端口优先
     assert "/proc/$PID/cgroup" in cmd               # unit 来自 cgroup，不靠表单
 

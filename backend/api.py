@@ -222,9 +222,9 @@ async def host_events(request: Request, host_id: str,
 # ---------------------------------------------------------------------------
 
 class StressStartReq(BaseModel):
-    kind: str                       # "cpu" | "memspeed" | "vram"
+    kind: str                       # "cpu" | "memspeed" | "vram" | "gpucalc"
     duration_s: int = 60            # 5-600 秒
-    gpu: int = 0                    # vram 测速的卡序号
+    gpu: int = 0                    # vram 测速 / gpucalc 压测的卡序号
 
 
 def _raise_stress(e: stress_mod.StressError) -> None:
@@ -232,17 +232,17 @@ def _raise_stress(e: stress_mod.StressError) -> None:
 
 
 @router.get("/hosts/{host_id}/sys-stress")
-async def stress_status(request: Request, host_id: str,
+async def stress_status(request: Request, host_id: str, gpu: Optional[int] = None,
                         user: str = Depends(get_current_user)):
     mon = _monitor(request, host_id)
     if not mon.ssh_poller.metrics.get("reachable"):
         # SSH 断着时别为探测 python3 主动重连（探测会触发 ensure_connected）
-        return {"available": None, "running": stress_mod.status(mon)}
+        return {"available": None, "running": stress_mod.status(mon, gpu)}
     try:
         avail = await stress_mod.available(mon)
     except Exception:
         avail = None
-    return {"available": avail, "running": await stress_mod.status_async(mon)}
+    return {"available": avail, "running": await stress_mod.status_async(mon, gpu)}
 
 
 @router.post("/hosts/{host_id}/sys-stress/start")
@@ -256,10 +256,10 @@ async def stress_start(request: Request, host_id: str, body: StressStartReq,
 
 
 @router.post("/hosts/{host_id}/sys-stress/stop")
-async def stress_stop(request: Request, host_id: str,
+async def stress_stop(request: Request, host_id: str, gpu: Optional[int] = None,
                       user: str = Depends(get_current_user)):
     mon = _monitor(request, host_id)
     try:
-        return await stress_mod.stop(mon)
+        return await stress_mod.stop(mon, gpu)
     except stress_mod.StressError as e:
         _raise_stress(e)

@@ -75,8 +75,10 @@ class StressSsh:
             return "12345\n"
         if "llmlens-memspeed.out" in cmd:
             return getattr(self, "speed_out", "RESULT 4294967296 4.0\n")
-        if "llmlens-vramspeed.out" in cmd:
+        if "llmlens-vramspeed-g" in cmd:
             return getattr(self, "vram_out", "RESULT 8589934592 8.0\n")
+        if "llmlens-gpucalc-g" in cmd:
+            return getattr(self, "calc_out", "RESULT 200000000000 10.0\n")
         if cmd.startswith("kill"):
             return None
         return ""
@@ -250,7 +252,7 @@ def test_restart_allowed_after_natural_end(client):
 def test_build_vram_cmd():
     cmd = stress_mod.build_vram_cmd(10, 1)
     assert cmd.startswith("setsid nohup timeout 25 python3 -c ")
-    assert "> /tmp/llmlens-vramspeed.out" in cmd
+    assert "> /tmp/llmlens-vramspeed-g1.out" in cmd
     script = shlex.split(cmd)[6]
     assert "libcuda.so" in script                       # 走驱动自带 CUDA
     assert "cuMemcpyDtoDAsync" in script and "cuStreamSynchronize" in script
@@ -265,16 +267,44 @@ def test_start_vram(client):
     assert r.status_code == 200
     assert r.json()["summary"].startswith("显存测速 GPU1")
     assert "byref(dev), 1)" in client._mons["h1"].ssh.commands[-1]
-    assert stress_mod.sessions["h1"]["gpu"] == 1
+    assert stress_mod.sessions["h1#g1"]["gpu"] == 1
+    # 主机槽（cpu/memspeed 的坑）看不到 GPU 槽的会话——按钮各查各槽
+    assert client.get("/api/hosts/h1/sys-stress").json()["running"] is None
+    st = client.get("/api/hosts/h1/sys-stress?gpu=1").json()["running"]
+    assert st["kind"] == "vram" and st["running"]
+    assert client.get("/api/hosts/h1/sys-stress?gpu=0").json()["running"] is None
+
+
+def test_gpu_sessions_per_card_isolated(client):
+    """两卡可同时跑（曾按主机一坑：GPU0 在测，GPU1 按钮既显示倒计时又开不了新的）。"""
+    a = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "vram", "duration_s": 10, "gpu": 0})
+    b = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "vram", "duration_s": 10, "gpu": 1})
+    assert a.status_code == 200 and b.status_code == 200
+    # 同卡才互斥（同一块 GPU 排队，不互踩）
+    c = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "gpucalc", "duration_s": 10, "gpu": 1})
+    assert c.status_code == 409
+    # 与主机槽（cpu）互不占用
+    d = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "cpu", "duration_s": 10})
+    assert d.status_code == 200
+    # 停止按卡：杀 gpu1 不动 gpu0
+    s = client.post("/api/hosts/h1/sys-stress/stop?gpu=1")
+    assert s.status_code == 200
+    assert client.get("/api/hosts/h1/sys-stress?gpu=1").json()["running"] is None
+    st0 = client.get("/api/hosts/h1/sys-stress?gpu=0").json()["running"]
+    assert st0["kind"] == "vram" and st0["gpu"] == 0
 
 
 def test_vram_result_per_gpu_persistence(client):
     r = client.post("/api/hosts/h1/sys-stress/start",
                     json={"kind": "vram", "duration_s": 5, "gpu": 1})
     assert r.status_code == 200
-    sess = stress_mod.sessions["h1"]
+    sess = stress_mod.sessions["h1#g1"]
     sess["end"] = __import__("time").time() - 1   # 模拟已到点
-    body = client.get("/api/hosts/h1/sys-stress").json()["running"]
+    body = client.get("/api/hosts/h1/sys-stress?gpu=1").json()["running"]
     assert body["running"] is False
     assert body["result"] == {"gbps": 1.1}        # 8 GiB/8s，与内存测速同口径
     assert stress_mod.last_result("h1", kind="vram", gpu=1)["gbps"] == 1.1
@@ -282,3 +312,48 @@ def test_vram_result_per_gpu_persistence(client):
     ov = client.get("/api/hosts/h1/overview").json()
     g1 = [g for g in ov["gpu"]["gpus"] if g["index"] == 1][0]
     assert g1["speed_test"]["gbps"] == 1.1
+
+
+def test_build_gpu_calc_cmd():
+    cmd = stress_mod.build_gpu_calc_cmd(10, 1)
+    assert cmd.startswith("setsid nohup timeout 25 python3 -c ")
+    assert "> /tmp/llmlens-gpucalc-g1.out" in cmd
+    script = shlex.split(cmd)[6]
+    assert "libcuda.so" in script                       # 走驱动自带 CUDA（Driver API）
+    assert "lens_fma" in script and "fma.rn.f32" in script   # 手写 PTX kernel
+    assert "cuModuleLoadData" in script and "cuLaunchKernel" in script
+    assert "byref(dev), 1)" in script                   # 按卡序号选卡
+    assert "torch" not in script
+
+
+def test_parse_gpu_calc():
+    assert stress_mod.parse_gpu_calc("") is None
+    assert stress_mod.parse_gpu_calc("RESULT 0 5") is None
+    assert stress_mod.parse_gpu_calc("RESULT x y") is None
+    r = stress_mod.parse_gpu_calc("RESULT 200000000000 10.0\n")
+    assert r == {"gflops": 20.0}
+
+
+def test_start_gpucalc(client):
+    r = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "gpucalc", "duration_s": 10, "gpu": 1})
+    assert r.status_code == 200
+    assert r.json()["summary"].startswith("GPU 算力压测 GPU1")
+    assert "lens_fma" in client._mons["h1"].ssh.commands[-1]
+    assert stress_mod.sessions["h1#g1"]["gpu"] == 1
+
+
+def test_gpucalc_result_persistence(client):
+    r = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "gpucalc", "duration_s": 5, "gpu": 1})
+    assert r.status_code == 200
+    sess = stress_mod.sessions["h1#g1"]
+    sess["end"] = __import__("time").time() - 1
+    body = client.get("/api/hosts/h1/sys-stress?gpu=1").json()["running"]
+    assert body["running"] is False
+    assert body["result"] == {"gflops": 20.0}
+    assert stress_mod.last_result("h1", kind="gpucalc", gpu=1)["gflops"] == 20.0
+    assert stress_mod.last_result("h1", kind="gpucalc", gpu=0) is None
+    ov = client.get("/api/hosts/h1/overview").json()
+    g1 = [g for g in ov["gpu"]["gpus"] if g["index"] == 1][0]
+    assert g1["calc_test"]["gflops"] == 20.0

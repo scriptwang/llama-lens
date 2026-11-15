@@ -54,8 +54,15 @@
 
       <ThemeSwitcher />
       <AccountMenu />
-      <span v-if="!engineOnline" class="badge danger">{{ offlineText }}</span>
-      <span v-else-if="!sshOk" class="badge warn">SSH 断开</span>
+      <!-- 徽章阶梯（用户实报「离线徽章陈旧」旧账）：主机不可达优先于引擎判词——
+           SSH 断了引擎无从探知，不该喊「引擎离线」；引擎离线降为琥珀（主机活着，
+           是可修复的服务问题）；auto 探测认不出引擎的纯监控主机（pve/dev）显示
+           「无引擎」而非红色「未识别离线」；「未识别」不能当「无引擎」用——真引擎
+           宕机无端口自证时同样是「未识别」，故按「无引擎」措辞不判死刑。 -->
+      <span v-if="!sshOk" class="badge danger" :title="`${hostName || hostId} SSH 不可达：引擎状态无从探知`">主机不可达</span>
+      <span v-else-if="!engineOnline && engineDisplay === '未识别'" class="badge warn"
+            title="端口自动探测未识别到推理引擎：对无引擎主机属正常；若该主机应有引擎在跑，请检查进程与端口">无引擎</span>
+      <span v-else-if="!engineOnline" class="badge warn">{{ offlineText }}</span>
       <span v-else class="badge ok">在线</span>
       <LiveClock />
 

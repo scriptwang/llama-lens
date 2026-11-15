@@ -27,20 +27,27 @@ log = logging.getLogger("llmlens.sshpoller")
 # ---------------------------------------------------------------------------
 
 BATCH_CMD = r"""
-echo ==GPU==
+# shell 防炸声明：zsh 对未引号 `=x` 做 equals 展开、对无匹配 glob(nomatch) 直接
+# 中断整个脚本（dev.lan zsh 实踩两处：未引号段标记全蒸发、hwmon glob 截断后段）。
+# bash/dash 里 setopt 不存在，`|| :` 吸收报错无副作用。
+setopt NULL_GLOB NO_EQUALS NO_NOMATCH 2>/dev/null || :
+echo '==GPU=='
 nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.memory,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,clocks_throttle_reasons.active,clocks.max.memory --format=csv,noheader,nounits 2>/dev/null; echo EXIT:$?
-echo ==APPS==
+echo '==APPS=='
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null
-echo ==STAT==
+echo '==STAT=='
 cat /proc/stat
-echo ==CPUFREQ==
+echo '==CPUFREQ=='
 # 带标签两行：CUR=全核当前最高频率 MHz，MAX=boost 上限 MHz（kHz→MHz）。
 # 旧实现只在 STATIC_CMD 读 core 0 一次：core 0 空闲时「主频」永久冻在 800MHz 的
 # 开机快照上，机器满载也不动 —— 用户报障的根因。arm64/部分 VM 无 cpu MHz 时 CUR
 # 为空、无 cpufreq sysfs 时 MAX 为空，带标签解析不会把 MAX 误当 CUR。
 echo "CUR $(grep 'cpu MHz' /proc/cpuinfo 2>/dev/null | awk '{{print $4}}' | sort -n | tail -1)"
 echo "MAX $(awk '{{printf "%d", $1/1000}}' /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)"
-echo ==CPUTEMP==
+# CORES=逐核 scaling_cur_freq（MHz，空格分隔，cpu0..N 序）。无 cpufreq sysfs
+# （容器/部分 VM）时行为空。while -e 探测而非 glob：避免 nomatch 依赖 NULL_GLOB。
+echo "CORES $(i=0; while [ -e /sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq ]; do printf '%d ' $(( $(cat /sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )); i=$((i+1)); done)"
+echo '==CPUTEMP=='
 # coretemp 各传感器（label|milli°C）；package 温度由后端从 label 里挑
 for h in /sys/class/hwmon/hwmon*; do
   [ "$(cat $h/name 2>/dev/null)" = "coretemp" ] || continue
@@ -50,7 +57,7 @@ for h in /sys/class/hwmon/hwmon*; do
     [ -n "$v" ] && echo "$l|$v"
   done
 done
-echo ==CPUVOLT==
+echo '==CPUVOLT=='
 # CPU/主板电压传感器（hwmon in*_input，单位 mV）：消费级主板的 coretemp 通常不暴露
 # Vcore（tvai/2080ai 实测无），SuperIO（it87/nct6775 等）有的话能读到；取不到即空段
 for h in /sys/class/hwmon/hwmon*/; do
@@ -59,7 +66,7 @@ for h in /sys/class/hwmon/hwmon*/; do
     for i in $h/in*_input; do [ -e "$i" ] && echo "$n $(basename "$i") $(cat "$i")"; done;;
   esac
 done
-echo ==RAPL==
+echo '==RAPL=='
 # powercap 全部能量域逐行输出 `D <dev> <energy_uj> <range_uj>`（µJ，后端差分算 W）。
 # intel-rapl:N 是 package 域，:N:M 是其子域（cores/dram）。部分 Xeon 固件 package
 # 计数器冻结（40 核满载仍读 0~1W），子域未必有、package 未必活——采全部域，
@@ -69,19 +76,27 @@ for d in /sys/class/powercap/intel-rapl:[0-9]*/; do
   [ -n "$e" ] && echo "D $(basename $d) $e $(cat ${{d}}max_energy_range_uj 2>/dev/null)"
 done
 echo "LIMIT $(cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null)"
-echo ==MEM==
+echo '==CPUIDLE=='
+# cpu0 的 cpuidle 状态逐行 `S <name> <latency_us> <time_us 累计驻留>`。
+# 后端对 time_us 差分：latency≥10ms 档（C6 级及更深）驻留占比 = Δµs / 墙钟µs。
+# 容器（LXC）看不到 cpuidle → 段空，前端不显示该行。
+for s in /sys/devices/system/cpu/cpu0/cpuidle/state*/; do
+  n=$(cat ${{s}}name 2>/dev/null)
+  [ -n "$n" ] && echo "S $n $(cat ${{s}}latency 2>/dev/null) $(cat ${{s}}time 2>/dev/null)"
+done
+echo '==MEM=='
 grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|^Cached|SwapTotal|SwapFree)' /proc/meminfo
-echo ==LOAD==
+echo '==LOAD=='
 cat /proc/loadavg
-echo ==UPTIME==
+echo '==UPTIME=='
 cat /proc/uptime
-echo ==NET==
+echo '==NET=='
 cat /proc/net/dev
-echo ==DISKIO==
+echo '==DISKIO=='
 awk '$3 ~ /^(sd|vd|nvme)/ && $3 !~ /p[0-9]+$/ && $3 !~ /^[sv]d[a-z]+[0-9]+$/ {{print}}' /proc/diskstats
-echo ==DF==
+echo '==DF=='
 df -B1 --output=source,target,size,used,avail,pcent {df_mounts} 2>/dev/null
-echo ==PROC==
+echo '==PROC=='
 # 进程身份以端口为准：谁监听引擎端口，谁就是引擎进程。
 # 表单里手填的进程名/命令行只作兜底（端口反查失败、或引擎不监听本机时才用）。
 PID=""
@@ -136,13 +151,13 @@ if [ -n "$PID" ]; then
   ps -o pcpu=,pmem=,etime= -p $PID 2>/dev/null
   tr '\0' ' ' < /proc/$PID/cmdline 2>/dev/null; echo
 fi
-echo ==PS==
+echo '==PS=='
 ps -eo pid,comm,pcpu,pmem,rss --no-headers 2>/dev/null
-echo ==PSTICKS==
+echo '==PSTICKS=='
 awk 'FNR==1 {{ n=split(FILENAME, p, "/"); pid=p[n-1]; i=index($0, ") "); if (i > 0) {{ s=substr($0, i+2); m=split(s, a, " "); if (m >= 13) print pid, a[12], a[13] }} }}' /proc/[0-9]*/stat 2>/dev/null
-echo ==PROCS==
+echo '==PROCS=='
 ls /proc 2>/dev/null | grep -c '^[0-9]'
-echo ==PIDMETA==
+echo '==PIDMETA=='
 # 进程身份的来历：comm / argv[0] / cgroup 里真正归属的 systemd 单元。
 # 单元名不靠表单猜：/proc/<pid>/cgroup 写什么就是什么；表单填了则以表单为准。
 SVC={systemd_unit_q}
@@ -172,40 +187,44 @@ printf 'MOD:%s\n' "$MOD"
 printf 'CG:%s\n' "$CG"
 printf 'SVC:%s\n' "$SVC"
 printf 'PSRC:%s\n' "$PSRC"
-echo ==SERVICE==
+echo '==SERVICE=='
 if [ -n "$SVC" ]; then
   printf 'Unit=%s\n' "$SVC"
   systemctl show "$SVC" -p Description,ActiveState,SubState,ExecMainStartTimestamp,CPUUsageNSec,MemoryCurrent,MemoryPeak,NTasks 2>/dev/null
 fi
-echo ==ALLSERVICES==
+echo '==ALLSERVICES=='
 # 全部服务状态（单次 list-units，供 /api/services/state 复用，零额外 SSH）：unit=ActiveState=SubState
 systemctl list-units --type=service --all --no-legend --no-pager --full 2>/dev/null | awk 'NF>=4 {{print $1"="$3"="$4}}'
-echo ==MODELS==
+echo '==MODELS=='
 if [ -n "$PID" ]; then
   tr '\0' '\n' < /proc/$PID/cmdline 2>/dev/null | awk 'p=="--model"||p=="-m"||p=="--mmproj"{{print; p=""; next}}{{p=$0}}' | xargs -r -d '\n' ls -l 2>/dev/null
 fi
-echo ==WHO==
+echo '==WHO=='
 who 2>/dev/null
-echo ==END==
+echo '==END=='
 """
 
 STATIC_CMD = r"""
-echo ==HOSTNAME==
+# shell 防炸声明：zsh 对未引号 `=x` 做 equals 展开、对无匹配 glob(nomatch) 直接
+# 中断整个脚本（dev.lan zsh 实踩两处：未引号段标记全蒸发、hwmon glob 截断后段）。
+# bash/dash 里 setopt 不存在，`|| :` 吸收报错无副作用。
+setopt NULL_GLOB NO_EQUALS NO_NOMATCH 2>/dev/null || :
+echo '==HOSTNAME=='
 hostname
-echo ==KERNEL==
+echo '==KERNEL=='
 uname -r
-echo ==OS==
+echo '==OS=='
 . /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"
-echo ==CPUMODEL==
+echo '==CPUMODEL=='
 grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//'
-echo ==CORES==
+echo '==CORES=='
 grep -c '^processor' /proc/cpuinfo
-echo ==MHZ==
+echo '==MHZ=='
 grep -m1 'cpu MHz' /proc/cpuinfo | awk '{print $4}'
-echo ==CUDA==
+echo '==CUDA=='
 # CUDA 版本静态（驱动不升级不变）：一次性采集，避免每 2s 渲染整张 nvidia-smi 表
 nvidia-smi 2>/dev/null | sed -n 3p
-echo ==MEMDMID==
+echo '==MEMDMID=='
 # 内存条明细（dmidecode，root 才能读完整 SMBIOS）：S<槽位号>|字段: 值
 # 全部槽位保留（含 Size: No Module Installed 空槽）：卡片按「槽位全展示、空槽
 # 只标未插」呈现内存拓扑；型号/编号/位宽用于展示
@@ -215,7 +234,7 @@ dmidecode -t memory 2>/dev/null | awk '
   f = $0; sub(/[ \t]+$/, "", f); sub(/^[ \t]+/, "", f);
   print "S" s "|" f
 }'
-echo ==END==
+echo '==END=='
 """
 
 
@@ -287,6 +306,8 @@ def parse_smi_cuda(section: str) -> Optional[str]:
 _GPU_BUS_BITS = (
     ("3090", 384), ("3080 ti", 384), ("3080", 320), ("3070 ti", 256), ("3070", 256),
     ("3060 ti", 256), ("3060", 192), ("3050", 128),
+    ("5090", 512), ("5080", 256), ("5070 ti", 256), ("5070", 192),
+    ("5060 ti", 128), ("5060", 128), ("5050", 128),
     ("4090", 384), ("4080 super", 256), ("4080", 256), ("4070 ti super", 192),
     ("4070 ti", 192), ("4070 super", 192), ("4070", 192), ("4060 ti", 128), ("4060", 128),
     ("2080 ti", 352), ("2080 super", 256), ("2080", 320), ("2070 super", 256),
@@ -301,6 +322,14 @@ _GPU_BUS_BITS = (
 # 公开规格同族 PC4-21300 档）；表外型号不猜——额定列退回 SMBIOS Speed 原值。
 _DIMM_RATED_MTPS = {
     "HMAA4GU6AFR8N": 2666,  # SK hynix 32GB DDR4 UDIMM（tvai 在插）
+}
+
+# 物理槽位总数查表（同 _DIMM_RATED_MTPS 性质：BIOS 撒谎时的 curated 兜底）。
+# 2080ai：dmidecode 报 4 array × 6 devices=24、空槽全是无名 "NO DIMM" 幽灵记录——
+# BOSS 实测物理 8 槽（E5 v4 四通道 ×2），20 条空槽记录是 BIOS 编造，不能拿来计数。
+# 命中型号 → 空槽数 = 8 - 实插，不取记录差。
+_DIMM_SLOTS_TOTAL = {
+    "M392B4G70BEB-YH9": 8,  # X99 魔改卡（DDR3L 4Rx4 LRDIMM），物理 8 槽
 }
 
 
@@ -479,6 +508,37 @@ def parse_cpufreq(section: str) -> Tuple[Optional[float], Optional[float]]:
     return cur, mx
 
 
+def parse_cpufreq_cores(section: str) -> List[float]:
+    """==CPUFREQ== 段 `CORES <MHz> <MHz> …`：逐核实时频率（cpu0..N 序）。
+
+    无 cpufreq sysfs（容器/部分 VM）→ 空列表，前端不渲染频率条。"""
+    for line in section.splitlines():
+        line = line.strip()
+        if line.startswith("CORES "):
+            out: List[float] = []
+            for tok in line[6:].split():
+                v = _f(tok)
+                if v is not None:
+                    out.append(v)
+            return out
+    return []
+
+
+def parse_cpuidle(section: str) -> List[Dict[str, object]]:
+    """==CPUIDLE== 段行 `S <name> <latency_us> <time_us 累计驻留>`。
+
+    空段（LXC 容器看不到 cpuidle）返回 []。time_us 是单调累计计数器，
+    由 poller 差分后算驻留占比。"""
+    states: List[Dict[str, object]] = []
+    for line in section.splitlines():
+        p = line.split()
+        if len(p) == 4 and p[0] == "S":
+            lat, t = _f(p[2]), _f(p[3])
+            if t is not None:
+                states.append({"name": p[1], "latency_us": lat or 0.0, "time_us": t})
+    return states
+
+
 def parse_cpu_temp(section: str) -> Dict[str, object]:
     """==CPUTEMP== 段：行格式 `label|milli°C`。
 
@@ -597,7 +657,15 @@ def parse_memdmi(section: str) -> Dict[str, object]:
         if not d["empty"]:
             populated.append(d)
     if unnamed_empty:
-        dimms.append({"empty": True, "unnamed": True, "count": unnamed_empty})
+        # 空槽计数：垃圾记录数不等于物理空槽。按在插型号的 curated 总槽数反推
+        # （2080ai BIOS 编出 20 条无名记录，物理空槽其实 8-4=4）；表外退回记录数。
+        fold_count = unnamed_empty
+        for d in populated:
+            total = _DIMM_SLOTS_TOTAL.get(d.get("part", "").strip())
+            if total and total >= len(populated):
+                fold_count = total - len(populated)
+                break
+        dimms.append({"empty": True, "unnamed": True, "count": fold_count})
     n_pop = len(populated)
     if n_pop == 0:
         channels: Optional[int] = None
@@ -1061,6 +1129,9 @@ class SshPoller:
             cpu["mhz"] = cur
         if mx is not None:
             cpu["mhz_max"] = mx
+        core_mhz = parse_cpufreq_cores(sec.get("CPUFREQ", ""))
+        if core_mhz:
+            cpu["mhz_cores"] = core_mhz
 
         # 温度（coretemp）与 package 功耗（RAPL 能量计数器差分值）
         ct = parse_cpu_temp(sec.get("CPUTEMP", ""))
@@ -1094,6 +1165,20 @@ class SshPoller:
         v = parse_cpu_voltage(sec.get("CPUVOLT", ""))
         if v is not None:
             cpu["voltage_v"] = v
+        # C6 级及更深睡眠驻留占比：cpuidle time_us 计数器差分（µs/秒 → %）。
+        # 深睡按 latency≥100µs 划档（tuned deep_states 口径）：POLL/C1/C1E 是
+        # 「准备接活」的浅睡不计。客户端 CPU 的 C6 只有 220µs 级（tvai 实测），
+        # 早期用 10ms 阈值会把全部档排除——客户端根本没有 10ms 级 C-state。
+        deep: Optional[float] = None
+        for st in parse_cpuidle(sec.get("CPUIDLE", "")):
+            if float(st["latency_us"]) < 100:
+                continue
+            rate = self.diff.bytes_rate("idle:%s:%s" % (self.host_id, st["name"]),
+                                        ts, float(st["time_us"]))
+            if rate is not None:
+                deep = (deep or 0.0) + rate
+        if deep is not None:
+            cpu["deep_idle_pct"] = round(max(0.0, min(100.0, deep / 1e4)), 1)
 
         # 活跃登录会话（who）：功耗空闲判定的"真人在线"条件
         m["sessions"] = parse_sessions(sec.get("WHO", ""))

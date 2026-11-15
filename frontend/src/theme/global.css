@@ -106,6 +106,7 @@ a:hover { text-decoration: underline; }
 /* ---------------- 阈值飘红 ---------------- */
 .lv-warn { color: var(--amber) !important; }
 .lv-danger { color: var(--red) !important; }
+.lv-muted { color: var(--text-faint) !important; }
 .card-warn { border-color: rgba(255, 197, 61, 0.4) !important; }
 .card-danger {
   border-color: rgba(255, 59, 92, 0.6) !important;

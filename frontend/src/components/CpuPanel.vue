@@ -11,8 +11,9 @@
     <div class="usage-row">
       <span class="mono big" :class="levelClass">{{ usageText }}</span>
       <div class="cores" :class="{ dense: dense }">
-        <div v-for="(c, i) in perCore" :key="i" class="core" :title="`core${i}: ${c === null ? '—' : c.toFixed(1) + '%'}`">
+        <div v-for="(c, i) in perCore" :key="i" class="core" :title="coreTitle(i, c)">
           <div class="core-bar"><i :class="coreClass(c)" :style="{ height: (c === null ? 0 : c) + '%' }"></i></div>
+          <div v-if="freqPct(i) !== null" class="core-freq"><i :style="{ width: freqPct(i) + '%' }"></i></div>
           <span v-if="!dense" class="core-idx mono">{{ i }}</span>
         </div>
       </div>
@@ -24,6 +25,7 @@
       <div class="kv" title="coretemp package 温度"><span class="k">温度</span><span class="v mono">{{ tempText }}</span></div>
       <div class="kv" title="RAPL package 功耗（能量计数器差分值）"><span class="k">功耗</span><span class="v mono">{{ powerText }}</span></div>
       <div v-if="cpu.voltage_v != null" class="kv" title="hwmon 电压传感器读数（多数消费级主板不暴露 Vcore，取不到即不显示此行）"><span class="k">电压</span><span class="v mono">{{ voltageText }}</span></div>
+      <div v-if="cpu.deep_idle_pct != null" class="kv" title="cpu0 cpuidle 计数器差分：唤醒延迟≥100µs 的深睡档（C6 级及更深）驻留占比。高=核心大块时间在停机等活（省电）；压测时应趋近 0。容器无 cpuidle 不显示此行"><span class="k">深睡 C6+</span><span class="v mono">{{ deepIdleText }}</span></div>
     </div>
   </div>
 </template>
@@ -59,6 +61,21 @@ const mhzText = computed(() => {
   return mx ? fmtMhz(cur) + ' / max ' + fmtMhz(mx) : fmtMhz(cur)
 })
 const tempText = computed(() => (props.cpu.temp_c != null ? Math.round(props.cpu.temp_c) + ' °C' : '—'))
+const freqs = computed(() => props.cpu.mhz_cores || [])
+const deepIdleText = computed(() => (props.cpu.deep_idle_pct != null ? Math.round(props.cpu.deep_idle_pct) + '%' : '—'))
+// 每核实时频率（scaling_cur_freq）：小横条按 boost 上限归一；无 cpufreq（容器）不渲染
+function freqPct(i) {
+  const f = freqs.value[i]
+  const mx = props.cpu.mhz_max
+  if (f == null || !mx) return null
+  return Math.min(100, Math.round((f / mx) * 100))
+}
+function coreTitle(i, c) {
+  let t = `core${i}: ${c === null ? '—' : c.toFixed(1) + '%'}`
+  const f = freqs.value[i]
+  if (f != null) t += ` @ ${fmtMhz(f)}`
+  return t
+}
 const voltageText = computed(() => (props.cpu.voltage_v != null ? props.cpu.voltage_v.toFixed(3) + ' V' : '—'))
 const powerText = computed(() => {
   if (props.cpu.power_w == null) return '—'
@@ -110,5 +127,20 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 .core-bar i.warn { background: var(--amber); box-shadow: 0 0 5px rgba(255, 197, 61, 0.5); }
 .core-bar i.danger { background: var(--red); box-shadow: 0 0 5px rgba(255, 59, 92, 0.5); }
 .core-idx { font-size: 9px; color: var(--text-faint); }
+.core-freq {
+  height: 4px;
+  width: 100%;
+  background: rgba(143, 163, 200, 0.12);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.core-freq i {
+  display: block;
+  height: 100%;
+  background: var(--cyan);
+  opacity: 0.65;
+  border-radius: 2px;
+  transition: width 0.3s ease;
+}
 .kv-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
 </style>

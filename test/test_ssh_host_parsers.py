@@ -1,5 +1,6 @@
 from backend.pollers.ssh_host import (
-    _parse_throttle, parse_apps, parse_cpu_temp, parse_cpu_voltage, parse_cpufreq,
+    _gpu_bus_bits, _parse_throttle, parse_apps, parse_cpu_temp, parse_cpu_voltage,
+    parse_cpufreq, parse_cpufreq_cores, parse_cpuidle,
     parse_df,
     parse_diskstats, parse_gpu, parse_loadavg, parse_memdmi, parse_meminfo,
     parse_models, parse_netdev, parse_proc, parse_ps, parse_ps_ticks,
@@ -360,3 +361,57 @@ def test_parse_memdmi_rated_unknown_part_no_override():
     d0 = parse_memdmi(sec)["dimms"][0]
     assert "rated_mtps" not in d0
     assert d0["speed"] == "1333 MT/s"
+
+
+def test_parse_memdmi_ghost_empty_count_overridden():
+    """2080ai：BIOS 编造 20 条无名空槽记录；物理 8 槽按在插型号查表，
+    折叠行计数 = 8-4=4，不取垃圾记录数。"""
+    lines = []
+    i = 1
+    for loc in ("DIMM_A1", "DIMM_B1", "DIMM_C1", "DIMM_D1"):
+        lines.append("S%d|Size: 32 GB\nS%d|Type: DDR3\nS%d|Speed: 1333 MT/s\nS%d|Locator: %s\nS%d|Part Number: M392B4G70BEB-YH9\n" % (i, i, i, i, loc, i))
+        i += 1
+    for _ in range(20):
+        lines.append("S%d|Size: No Module Installed\nS%d|Locator: NO DIMM\n" % (i, i))
+        i += 1
+    out = parse_memdmi("".join(lines))
+    fold = [d for d in out["dimms"] if d.get("unnamed")]
+    assert len(fold) == 1 and fold[0]["count"] == 4
+    assert sum(1 for d in out["dimms"] if not d["empty"]) == 4
+
+
+def test_echo_markers_quoted_for_zsh():
+    """dev.lan 实踩：zsh 对未引号 `==X==` 做 equals 展开并中断命令行，
+    所有采集段蒸发。采集命令的 echo 标记必须带引号（bash/sh 无害）。"""
+    from backend.pollers import ssh_host as sh
+    for name in ("BATCH_CMD", "STATIC_CMD"):
+        cmd = getattr(sh, name)
+        assert "echo ==" not in cmd, name
+        assert cmd.count("echo '==") >= 5, name
+
+
+# ---- 每核频率 / cpuidle / Blackwell 位宽 ----
+
+def test_parse_cpufreq_cores():
+    sec = "CUR 4400\nMAX 4400\nCORES 800 4400 4400 800 \n"
+    assert parse_cpufreq_cores(sec) == [800.0, 4400.0, 4400.0, 800.0]
+    assert parse_cpufreq_cores("CUR 800\nMAX 4400\n") == []     # 无 cpufreq sysfs
+    assert parse_cpufreq_cores("CORES \n") == []
+    assert parse_cpufreq_cores("CORES 800 bad 4400\n") == [800.0, 4400.0]
+
+
+def test_parse_cpuidle():
+    sec = "S POLL 0 12345\nS C6 170 999999999\nS bogus 1\n"
+    st = parse_cpuidle(sec)
+    assert st == [{"name": "POLL", "latency_us": 0.0, "time_us": 12345.0},
+                  {"name": "C6", "latency_us": 170.0, "time_us": 999999999.0}]
+    assert parse_cpuidle("") == []
+
+
+def test_gpu_bus_bits_blackwell():
+    # 5070 Ti 实测踩点：查表缺 Blackwell 时理论带宽显示「—」
+    assert _gpu_bus_bits("NVIDIA GeForce RTX 5070 Ti") == 256
+    assert _gpu_bus_bits("NVIDIA GeForce RTX 5090") == 512
+    assert _gpu_bus_bits("NVIDIA GeForce RTX 5070") == 192
+    assert _gpu_bus_bits("NVIDIA GeForce RTX 5060") == 128
+    assert _gpu_bus_bits("NVIDIA GeForce RTX 4070 Ti") == 192   # 后缀匹配不被基础型号截胡

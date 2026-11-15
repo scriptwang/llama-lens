@@ -86,9 +86,9 @@ export const api = {
   powerHostConfig: (id) => request('GET', `/api/power/hosts/${encodeURIComponent(id)}/config`),
   powerSaveHostConfig: (id, body) => request('PUT', `/api/power/hosts/${encodeURIComponent(id)}/config`, body),
   // 压测（CPU/内存，纯 python3 免安装）
-  stressStatus: (id) => request('GET', `/api/hosts/${encodeURIComponent(id)}/sys-stress`),
+  stressStatus: (id, gpu) => request('GET', `/api/hosts/${encodeURIComponent(id)}/sys-stress${gpu != null ? `?gpu=${gpu}` : ''}`),
   stressStart: (id, body) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/start`, body),
-  stressStop: (id) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/stop`),
+  stressStop: (id, gpu) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/stop${gpu != null ? `?gpu=${gpu}` : ''}`),
   powerHistory: (id, params = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) q.set(k, v) })

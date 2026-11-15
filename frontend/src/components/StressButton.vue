@@ -14,16 +14,19 @@ import { api } from '../api'
 
 const props = defineProps({
   hostId: { type: String, required: true },
-  kind: { type: String, required: true },  // 'cpu' | 'memspeed' | 'vram'
+  kind: { type: String, required: true },  // 'cpu' | 'memspeed' | 'vram' | 'gpucalc'
   cores: { type: Number, default: 0 },     // CPU 压测话术用
   availMb: { type: Number, default: 0 },   // 预留：测速缓冲话术用
-  gpuIdx: { type: Number, default: 0 },    // vram 测速的卡序号
+  gpuIdx: { type: Number, default: 0 },    // vram 测速 / gpucalc 压测的卡序号
 })
 
 const isCpu = computed(() => props.kind === 'cpu')
 const isVram = computed(() => props.kind === 'vram')
-const label = computed(() => (isCpu.value ? 'CPU 压测' : isVram.value ? '显存测速' : '内存测速'))
-const verb = computed(() => (isCpu.value ? '压测' : '测速'))
+const isCalc = computed(() => props.kind === 'gpucalc')
+// GPU 类会话后端按卡分槽：状态/停止都带本卡序号，别的卡在跑不串到这张卡上
+const gpuSlot = computed(() => (isVram.value || isCalc.value) ? props.gpuIdx : undefined)
+const label = computed(() => (isCpu.value ? 'CPU 压测' : isVram.value ? '显存测速' : isCalc.value ? '算力压测' : '内存测速'))
+const verb = computed(() => (isCpu.value || isCalc.value ? '压测' : '测速'))
 const running = ref(null)   // 后端会话 {kind, pid, duration, end, remaining_s, summary[, result]}
 const busy = ref(false)
 const stopping = ref(false)
@@ -42,12 +45,15 @@ function confirmText() {
   if (isVram.value) {
     return '调用驱动自带的 CUDA 做显存整块互拷（零安装），测显存实际带宽；缓冲约占空闲显存 30%，到时自动结束。注意：会短时挤占显存，引擎正在推理时可能 OOM，建议空闲时测。结果写入卡片「显存带宽」实测值。'
   }
+  if (isCalc.value) {
+    return '调用驱动自带的 CUDA 跑手写 PTX 的 FMA 满载循环（零安装、几乎不占显存），挤占 GPU 算力，引擎推理会变慢，到时自动结束。结果写入卡片「算力·实测」（fp32 GFLOPS）。'
+  }
   return '并发整块拷贝测内存实际带宽（缓冲约占可用内存 25%，到时自动结束），结果写入卡片「带宽」行的实测值。'
 }
 
 async function refresh() {
   try {
-    const st = await api.stressStatus(props.hostId)
+    const st = await api.stressStatus(props.hostId, gpuSlot.value)
     const r = st.running
     if (r && r.kind === props.kind) {
       if (r.running) {
@@ -55,9 +61,13 @@ async function refresh() {
         remaining.value = r.remaining_s
       } else {
         running.value = null
-        if (r.result && r.result.gbps != null && !reported.has(r.pid)) {
+        if (r.result && !reported.has(r.pid) && (r.result.gbps != null || r.result.gflops != null)) {
           reported.add(r.pid)
-          ElMessage.success(`${isVram.value ? '显存' : '内存'}测速 ≈ ${r.result.gbps} GB/s（${r.summary}）`)
+          if (r.result.gflops != null) {
+            ElMessage.success(`算力压测 ≈ ${r.result.gflops} GFLOPS（${r.summary}）`)
+          } else {
+            ElMessage.success(`${isVram.value ? '显存' : '内存'}测速 ≈ ${r.result.gbps} GB/s（${r.summary}）`)
+          }
         }
       }
     } else {
@@ -95,7 +105,7 @@ async function onStop() {
   if (stopping.value) return
   stopping.value = true
   try {
-    await api.stressStop(props.hostId)
+    await api.stressStop(props.hostId, gpuSlot.value)
     ElMessage.success(`已停止${verb.value}`)
     running.value = null
   } catch (e) {

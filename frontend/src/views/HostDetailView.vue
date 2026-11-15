@@ -18,7 +18,7 @@
 
     <!-- 唤醒入口已经在顶栏（TopBar 的【唤醒】），这里不再把人支使到功耗 Tab：
          横幅就在顶栏下面，跳 Tab 属于让人绕一圈回到原地 -->
-    <div v-if="!engineOnline && !sshOk" class="banner-danger">主机不可达（{{ engineDisplay }} 离线 + SSH 断开）· 若已按空闲策略挂起/关机，用右上角【唤醒】发 WOL</div>
+    <div v-if="!sshOk" class="banner-danger">主机不可达（SSH 断开{{ engineDisplay && engineDisplay !== '未识别' ? `，${engineDisplay} 引擎状态未知` : '' }}）· 若已按空闲策略挂起/关机，用右上角【唤醒】发 WOL</div>
 
     <!-- 平级 Tab：监控 / 服务（?tab=service 可深链） -->
     <nav ref="tabsRef" class="tabs">
@@ -108,7 +108,7 @@
         <section id="sec-gpu">
           <div class="section-title">GPU（按卡聚合）</div>
           <div v-if="sshOk" class="gpu-grid" :class="{ single: gpus.length <= 1 }">
-            <GpuPanel v-for="g in gpus" :key="g.index" :gpu="g" :alerts="alerts" />
+            <GpuPanel v-for="g in gpus" :key="g.index" :gpu="g" :alerts="alerts" :host-id="id" />
           </div>
           <div v-else class="glass placeholder"><span class="icon">▣</span>数据不可用（SSH 断开）</div>
         </section>

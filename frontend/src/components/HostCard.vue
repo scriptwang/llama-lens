@@ -38,7 +38,9 @@
       <span>MEM <b :class="valClass(host.mem_pct)">{{ host.mem_pct === null ? '—' : Math.round(host.mem_pct) + '%' }}</b></span>
       <span v-if="tokensPerDay !== null" class="eff" title="近 24h Token 产出">⚡ {{ fmtTokens(tokensPerDay) }}/天</span>
       <span v-if="!host.ssh_ok" class="lv-warn">SSH 断开</span>
-      <span v-if="!host.online" class="lv-danger">{{ (host.engine_name || '引擎') + ' 离线' }}</span>
+      <span v-else-if="!host.online && host.engine_name === '未识别'" class="lv-muted"
+            title="端口自动探测未识别到推理引擎：对无引擎主机属正常；若应有引擎请检查进程与端口">无引擎</span>
+      <span v-else-if="!host.online" class="lv-danger">{{ (host.engine_name || '引擎') + ' 离线' }}</span>
     </div>
   </router-link>
 </template>

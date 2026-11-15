@@ -9,7 +9,10 @@
         </svg>
         GPU{{ gpu.index }} · {{ gpu.name || 'NVIDIA GPU' }}
       </span>
-      <StressButton v-if="hostId" :host-id="hostId" kind="vram" :gpu-idx="gpu.index ?? 0" />
+      <div v-if="hostId" class="head-actions">
+        <StressButton :host-id="hostId" kind="vram" :gpu-idx="gpu.index ?? 0" />
+        <StressButton :host-id="hostId" kind="gpucalc" :gpu-idx="gpu.index ?? 0" />
+      </div>
     </div>
 
     <div class="gpu-body">
@@ -50,6 +53,10 @@
           <div class="kv" :title="bwTestTitle">
             <span class="k">显存带宽·实测</span>
             <span class="v mono" :class="{ 'dim': bwTestText === '未测' }">{{ bwTestText }}</span>
+          </div>
+          <div class="kv" :title="calcTitle">
+            <span class="k">算力·实测</span>
+            <span class="v mono" :class="{ 'dim': calcText === '未测' }">{{ calcText }}</span>
           </div>
           <div class="kv"><span class="k">显存利用率</span><span class="v mono">{{ memUtilText }}</span></div>
           <div class="kv"><span class="k">风扇</span><span class="v mono">{{ fanText }}</span></div>
@@ -99,6 +106,16 @@ const bwTestTitle = computed(() => {
   const th = props.gpu.bw_theoretical_gbps
   const pct = th ? `，约为理论值 ${(st.gbps / th * 100).toFixed(0)}%` : ''
   return `${st.summary || '显存测速'} · ${st.at || ''}${pct}`
+})
+
+const calcText = computed(() => {
+  const ct = props.gpu.calc_test
+  return ct && ct.gflops != null ? `${ct.gflops >= 1000 ? (ct.gflops / 1000).toFixed(1) : ct.gflops} ${ct.gflops >= 1000 ? 'TFLOPS' : 'GFLOPS'}` : '未测'
+})
+const calcTitle = computed(() => {
+  const ct = props.gpu.calc_test
+  if (!ct || ct.gflops == null) return '点右上「算力压测」跑 FMA 满载（零安装，手写 PTX 走驱动 CUDA），结果写入此行'
+  return `${ct.summary || 'GPU 算力压测'} · fp32 FMA 满载 · ${ct.at || ''}`
 })
 
 const idx = computed(() => props.gpu.index ?? 0)
@@ -217,6 +234,8 @@ const levelClass = computed(() => (cardLevel.value === 'danger' ? 'card-danger' 
 <style scoped>
 .gpu { padding: 12px 14px; }
 .gpu-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+/* 两枚压测按钮包成一组靠右；不包则 space-between 把三孩子均匀开，一个居中一个贴右 */
+.head-actions { display: flex; align-items: center; gap: 8px; }
 .gpu-name { font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; }
 .gpu-icon { width: 18px; height: 18px; color: var(--cyan); filter: drop-shadow(0 0 4px rgba(0, 229, 255, 0.5)); flex: none; }
 .gpu-body { display: flex; gap: 14px; align-items: center; }
