@@ -5,6 +5,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from pydantic import BaseModel
+
+from . import stress as stress_mod
 from .ctl.routers.auth import get_current_user
 from .monitor import MonitorRegistry
 from .store import downsample
@@ -207,3 +210,60 @@ async def host_events(request: Request, host_id: str,
         merged.append(ev)
     merged.sort(key=lambda e: e["ts"])
     return merged[-limit:]
+
+
+# ---------------------------------------------------------------------------
+# 压测（CPU/内存，stress-ng）。详见 backend/stress.py 的设计要点。
+# ---------------------------------------------------------------------------
+
+class StressStartReq(BaseModel):
+    kind: str                       # "cpu" | "mem"
+    duration_s: int = 60            # 5-600 秒
+
+
+def _raise_stress(e: stress_mod.StressError) -> None:
+    raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@router.get("/hosts/{host_id}/sys-stress")
+async def stress_status(request: Request, host_id: str,
+                        user: str = Depends(get_current_user)):
+    mon = _monitor(request, host_id)
+    if not mon.ssh_poller.metrics.get("reachable"):
+        # SSH 断着时别为探测 stress-ng 主动重连（探测会触发 ensure_connected）
+        return {"available": None, "running": stress_mod.status(mon)}
+    try:
+        avail = await stress_mod.available(mon)
+    except Exception:
+        avail = None
+    return {"available": avail, "running": stress_mod.status(mon)}
+
+
+@router.post("/hosts/{host_id}/sys-stress/start")
+async def stress_start(request: Request, host_id: str, body: StressStartReq,
+                       user: str = Depends(get_current_user)):
+    mon = _monitor(request, host_id)
+    try:
+        return await stress_mod.start(mon, body.kind, body.duration_s)
+    except stress_mod.StressError as e:
+        _raise_stress(e)
+
+
+@router.post("/hosts/{host_id}/sys-stress/stop")
+async def stress_stop(request: Request, host_id: str,
+                      user: str = Depends(get_current_user)):
+    mon = _monitor(request, host_id)
+    try:
+        return await stress_mod.stop(mon)
+    except stress_mod.StressError as e:
+        _raise_stress(e)
+
+
+@router.post("/hosts/{host_id}/sys-stress/install")
+async def stress_install(request: Request, host_id: str,
+                         user: str = Depends(get_current_user)):
+    mon = _monitor(request, host_id)
+    try:
+        return await stress_mod.install(mon)
+    except stress_mod.StressError as e:
+        _raise_stress(e)

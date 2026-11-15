@@ -323,6 +323,12 @@
 .ctl-scope .svc-rename:hover { color: var(--lc-primary); }
 .ctl-scope .svc-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--lc-text-secondary); white-space: nowrap; }
 .ctl-scope .svc-meta { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.ctl-scope .svc-times {
+  display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 8px;
+  font-size: 11.5px; color: var(--lc-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
 .ctl-scope .svc-path {
   font-size: 11.5px; color: var(--lc-text-muted); margin-bottom: 6px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

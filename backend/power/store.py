@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS power_policy (
     -- 09:35 而不是 09:05：报告统计区间固定 D-1 21:00 → D 09:30（report.py WINDOW_END_HM），
     -- 生成时刻早于 09:30 就必然缺最后那一段的样本
 );
+CREATE TABLE IF NOT EXISTS power_host_policy (
+  mid TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  window_start TEXT NOT NULL DEFAULT '00:00',
+  window_end TEXT NOT NULL DEFAULT '09:00',
+  idle_minutes INTEGER NOT NULL DEFAULT 180,
+  action TEXT NOT NULL DEFAULT 'log',
+  check_sessions INTEGER NOT NULL DEFAULT 1
+  -- 只存这 6 个字段：report_at 是面板级设置（夜间报告全面板一天只生成一张），
+  -- 继续放 power_policy 全局行。每主机行不存 report_at，避免「每台一个报告时刻」的
+  -- 假象（调度器也只按全局 report_at 触发）
+);
 CREATE TABLE IF NOT EXISTS power_host_config (
   mid TEXT PRIMARY KEY,
   mac TEXT NOT NULL DEFAULT '',
@@ -143,7 +155,23 @@ class PowerStore:
 
     def set_policy(self, d: Dict[str, Any]) -> Dict[str, Any]:
         """整行更新（API 层已校验；此处二次兜底）。"""
-        enabled = 1 if d.get("enabled") else 0
+        v = self._validate_policy(d, want_report_at=True)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE power_policy SET enabled=?, window_start=?, window_end=?,"
+                " idle_minutes=?, action=?, check_sessions=?, report_at=? WHERE id=1",
+                (v["enabled"], v["window_start"], v["window_end"], v["idle_minutes"],
+                 v["action"], v["check_sessions"], v["report_at"]))
+            self._conn.commit()
+        return self.get_policy()
+
+    @staticmethod
+    def _validate_policy(d: Dict[str, Any], want_report_at: bool = False) -> Dict[str, Any]:
+        """校验并规范化策略字段，返回规范化 dict（非法值抛 ValueError）。
+
+        全局行与每主机行共用同一套字段语义；report_at 只属于全局行
+        （面板级报告时刻），故仅 want_report_at=True 时校验。
+        """
         ws, we = str(d.get("window_start", "00:00")), str(d.get("window_end", "09:00"))
         s_min, e_min = parse_hhmm(ws), parse_hm_end(we)
         # 起止相同 = 空窗口（[start,end) 语义下永不检测）。这种静默失效比报错更危险：
@@ -157,16 +185,58 @@ class PowerStore:
         action = str(d.get("action", "log"))
         if action not in ACTIONS:
             raise ValueError("action 必须是 %s" % "/".join(ACTIONS))
-        check_sess = 1 if d.get("check_sessions") else 0
-        report_at = str(d.get("report_at", "09:35"))
-        parse_hhmm(report_at)
+        out = {
+            "enabled": 1 if d.get("enabled") else 0,
+            "window_start": ws, "window_end": we,
+            "idle_minutes": idle_min, "action": action,
+            "check_sessions": 1 if d.get("check_sessions") else 0,
+        }
+        if want_report_at:
+            report_at = str(d.get("report_at", "09:35"))
+            parse_hhmm(report_at)
+            out["report_at"] = report_at
+        return out
+
+    # ------------------------------------------------------------------
+    # 每主机策略（改一台只管一台；无行时回退全局行作默认）
+    # ------------------------------------------------------------------
+    def get_host_policy(self, mid: str) -> Dict[str, Any]:
+        """取主机策略视图：有行用行，无行回退全局行；report_at 恒取全局行。
+
+        不做迁移播种的原因：改造前所有主机本来就共享同一个全局值，改造后每台
+        「未保存过的主机」继续读全局行 = 行为不变；某台第一次保存时才物化出
+        自己的行，从那一刻起与其他主机解耦。
+        """
         with self._lock:
-            self._conn.execute(
-                "UPDATE power_policy SET enabled=?, window_start=?, window_end=?,"
-                " idle_minutes=?, action=?, check_sessions=?, report_at=? WHERE id=1",
-                (enabled, ws, we, idle_min, action, check_sess, report_at))
+            r = self._conn.execute(
+                "SELECT * FROM power_host_policy WHERE mid=?", (mid,)).fetchone()
+            g = self._conn.execute(
+                "SELECT * FROM power_policy WHERE id=1").fetchone()
+        base = dict(r) if r else dict(g)
+        base["report_at"] = g["report_at"]
+        return base
+
+    def set_host_policy(self, mid: str, d: Dict[str, Any]) -> Dict[str, Any]:
+        """upsert 主机策略整行（6 字段；report_at 不落主机行）。返回保存后的视图。"""
+        v = self._validate_policy(d)  # 不含 report_at
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT mid FROM power_host_policy WHERE mid=?", (mid,)).fetchone()
+            if exists:
+                self._conn.execute(
+                    "UPDATE power_host_policy SET enabled=?, window_start=?, window_end=?,"
+                    " idle_minutes=?, action=?, check_sessions=? WHERE mid=?",
+                    (v["enabled"], v["window_start"], v["window_end"], v["idle_minutes"],
+                     v["action"], v["check_sessions"], mid))
+            else:
+                self._conn.execute(
+                    "INSERT INTO power_host_policy"
+                    " (mid, enabled, window_start, window_end, idle_minutes, action, check_sessions)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    (mid, v["enabled"], v["window_start"], v["window_end"],
+                     v["idle_minutes"], v["action"], v["check_sessions"]))
             self._conn.commit()
-        return self.get_policy()
+        return self.get_host_policy(mid)
 
     # ------------------------------------------------------------------
     # 每主机配置
@@ -205,10 +275,12 @@ class PowerStore:
         `power_host_config.mid` 是 TEXT 主键，跟 hosts 之间没有外键级联；不删的后果不是
         「多一行难看」：WOL MAC、广播地址、功率模型、动作授权都按 mid 存，同名 mid 再建一次
         主机就会继承上一台的配置（换了网卡还照旧往旧 MAC 发 magic packet）。
-        power_actions 是审计流水，保留。返回是否真删掉一行。
+        power_host_policy 的主机策略行同理一并清掉（否则同名 mid 重建还会继承上一台的
+        空闲策略）。power_actions 是审计流水，保留。返回是否真删掉一行。
         """
         with self._lock:
             cur = self._conn.execute("DELETE FROM power_host_config WHERE mid=?", (mid,))
+            self._conn.execute("DELETE FROM power_host_policy WHERE mid=?", (mid,))
             self._conn.commit()
         return bool(cur.rowcount)
 

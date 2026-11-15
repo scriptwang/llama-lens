@@ -39,3 +39,28 @@ def test_prune_keeps_only_listed_pids():
     assert "ps:h:1" in d._prev
     assert "ps:h:2" not in d._prev
     assert "other:1" in d._prev
+
+
+def test_energy_watts():
+    d = DiffEngine()
+    assert d.energy_watts("r", 1.0, 1000.0, 2147483648) is None  # 首采无基线
+    # Δ1_000_000 µJ / 5 s = 200_000 µW = 0.2 W
+    assert d.energy_watts("r", 6.0, 1_001_000.0, 2147483648) == 0.2
+
+
+def test_energy_watts_wraparound():
+    """31 位计数器回绕：de<0 时按 max_energy_range_uj 补偿。"""
+    d = DiffEngine()
+    prev, new, wrap = 2_147_000_000.0, 200_000.0, 2_147_483_648
+    d.energy_watts("r", 1.0, prev, wrap)
+    w = d.energy_watts("r", 6.0, new, wrap)
+    # 原始差 new-prev 为负 → 触发回绕补偿
+    de = (new - prev) + wrap  # 补偿后的真实增量
+    assert de > 0
+    assert abs(w - de / 5.0 / 1e6) < 1e-12
+
+
+def test_energy_watts_negative_without_wrap():
+    d = DiffEngine()
+    d.energy_watts("r", 1.0, 500.0, None)
+    assert d.energy_watts("r", 5.0, 400.0, None) is None  # 无回绕信息，负差值视为无效

@@ -119,8 +119,8 @@
           <div class="section-title">系统资源</div>
           <template v-if="sshOk">
             <div class="sys-grid">
-              <CpuPanel :cpu="cpu" :alerts="alerts" />
-              <MemPanel :mem="mem" :alerts="alerts" />
+              <CpuPanel :cpu="cpu" :alerts="alerts" :host-id="id" />
+              <MemPanel :mem="mem" :alerts="alerts" :host-id="id" />
             </div>
             <div class="sys-grid">
               <DiskPanel :disk="disk" :alerts="alerts" />

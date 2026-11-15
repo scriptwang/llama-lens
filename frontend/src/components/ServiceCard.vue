@@ -20,6 +20,10 @@
       </el-tag>
     </div>
 
+    <div class="svc-times">
+      <span title="单元文件创建时间（文件 mtime）">创建 {{ createdText }}</span>
+      <span title="主进程最近一次启动时间（systemd ExecMainStartTimestamp）">最近启动 {{ lastStartedText }}</span>
+    </div>
     <div class="svc-path" :title="service.fragment_path">{{ service.fragment_path || '（无单元文件）' }}</div>
     <div class="svc-cmd" :title="service.execstart">{{ service.execstart || '（未找到 ExecStart）' }}</div>
 
@@ -74,6 +78,22 @@ const isActive = computed(() => props.service.active_state === 'active')
 // 停止仅在「已停止」时禁用：启动中/停止中/失败等非停止态都允许停止（如 auto-restart 循环中服务永远不是 active，仍需可停）
 const isInactive = computed(() => props.service.active_state === 'inactive')
 const svcMetrics = computed(() => (props.metrics ? props.metrics[props.service.name] : null))
+
+// epoch 秒 → 本地时区文本；后端 scanner 把 UTC 时间戳转成 epoch 下发
+function fmtDate(epoch) {
+  if (!epoch) return '—'
+  const d = new Date(epoch * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+function fmtDateTime(epoch) {
+  if (!epoch) return '—'
+  const d = new Date(epoch * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${fmtDate(epoch)} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+const createdText = computed(() => fmtDate(props.service.created_at))
+const lastStartedText = computed(() => fmtDateTime(props.service.last_started_at))
 
 function fmtPct(v) {
   if (v == null) return '—'

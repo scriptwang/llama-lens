@@ -487,3 +487,33 @@ def test_auto_action_failure_does_not_kill_tick(pstore, in_window):
     asyncio.run(ps.tick_once())          # 不抛异常
     assert pstore.list_actions()[0]["action"] == "action_error"
     assert ps.last_error is None         # tick 未被异常打断
+
+
+def test_tick_uses_per_host_policy(pstore, in_window):
+    """2026-11-15：空闲判定必须按各主机自己的策略（power_host_policy）走。
+
+    报障原文：「改了一台主机的，其他主机的全部都被改掉了」——tick 原来一次
+    get_policy() 全局行套所有主机。本测试锁死隔离：ai 有 1 分钟/挂起的
+    主机策略，tvai 没保存过（回退全局 999 分钟/log）；同时空闲 70 秒，
+    只有 ai 被挂起，tvai 只累计不动作。
+    """
+    _set_policy(pstore, action="log", idle_minutes=999)   # 全局兜底：保守到不会动手
+    pstore.set_host_policy("ai", {"enabled": 1, "window_start": "00:00",
+                                  "window_end": "24:00", "idle_minutes": 1,
+                                  "action": "suspend", "check_sessions": 1})
+    pstore.upsert_host_config("ai", actions_allowed=1)
+    mon_ai = FakeMon("ai", "AI主机", _idle_metrics())
+    mon_tvai = FakeMon("tvai", "TVAI", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon_ai, "tvai": mon_tvai}), pstore, None,
+                        settle_idle_ticks=1)
+
+    asyncio.run(ps.tick_once())                    # 两台都开始累计空闲
+    ps.detectors["ai"].idle_since = time.time() - 70
+    ps.detectors["tvai"].idle_since = time.time() - 70
+    asyncio.run(ps.tick_once())
+
+    assert mon_ai.ssh.commands == ["systemctl suspend"]   # ai 按自己的 1 分钟阈值真挂起
+    acts = pstore.list_actions()
+    assert [a for a in acts if a["mid"] == "ai" and a["action"] == "action_suspend"]
+    assert mon_tvai.ssh.commands == []                    # tvai 仍按全局 999 分钟：只累计
+    assert not [a for a in acts if a["mid"] == "tvai"]

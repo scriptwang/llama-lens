@@ -106,10 +106,9 @@ def build_report(history, pstore, hosts: List[Dict[str, Any]],
 
     history: HistoryStore（query_host_1m / query_events_range）
     pstore: PowerStore
-    hosts: [{mid, name, cfg}]
+    hosts: [{mid, name, cfg, policy}]（policy 可缺省，缺省回退全局策略）
     """
     w0, w1 = report_window(date_str)
-    policy = pstore.get_policy()
     gen_at = datetime.now()
     total_wh = 0.0
     sections: List[str] = []
@@ -121,10 +120,9 @@ def build_report(history, pstore, hosts: List[Dict[str, Any]],
     # 窗口起始以报告日期 date_str 为准（历史日期重生成时不能用生成时间）
     start_date = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     lines.append("- 统计窗口：%s 21:00 → %s 09:30" % (start_date, date_str))
-    lines.append("- 策略：窗口 %s-%s / 连续空闲 %d 分钟 / 动作 %s%s" %
-                 (policy["window_start"], policy["window_end"], policy["idle_minutes"],
-                  policy["action"],
-                  "（启用）" if policy["enabled"] else "（停用，仅统计不执行）"))
+    # 空闲策略已是每主机独立（power_host_policy）：头部不再印一行全局策略冒充所有主机，
+    # 各主机自己的窗口/空闲阈值/动作落到各自的详情段里。
+    lines.append("- 策略：每主机独立（窗口 / 连续空闲时长 / 动作见各主机详情）")
     lines.append("")
 
     summary: List[List[str]] = [["主机", "在线", "空闲", "繁忙", "平均功耗", "峰值", "估算能耗"]]
@@ -147,6 +145,11 @@ def build_report(history, pstore, hosts: List[Dict[str, Any]],
         d_lines: List[str] = []
         d_lines.append("## %s（%s）" % (name, mid))
         d_lines.append("")
+        pol = h.get("policy") or pstore.get_policy()
+        d_lines.append("- 策略：窗口 %s-%s / 连续空闲 %d 分钟 / 动作 %s%s" %
+                       (pol["window_start"], pol["window_end"], pol["idle_minutes"],
+                        pol["action"],
+                        "（启用）" if pol["enabled"] else "（停用，仅统计不执行）"))
         d_lines.append("- 在线 %s / 空闲 %s / 繁忙 %s（口径：cpu ≤ %.0f%% 且 GPU < %.0f W；"
                        "不含会话条件，见口径说明）" %
                        (_fmt_dur(st["online_sec"]), _fmt_dur(st["idle_sec"]),

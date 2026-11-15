@@ -2,7 +2,10 @@
   <div class="panel glass" :class="levelClass">
     <div class="panel-head">
       <span class="panel-title">CPU</span>
-      <span class="mono dim small">{{ cpu.model || '—' }} · {{ cpu.cores || '—' }} 核</span>
+      <span class="head-right">
+        <span class="mono dim small">{{ cpu.model || '—' }} · {{ cpu.cores || '—' }} 核</span>
+        <StressButton v-if="hostId" :host-id="hostId" kind="cpu" :cores="cpu.cores || 0" />
+      </span>
     </div>
 
     <div class="usage-row">
@@ -17,17 +20,21 @@
 
     <div class="kv-row">
       <div class="kv"><span class="k">Load 1/5/15</span><span class="v mono">{{ loadText }}</span></div>
-      <div class="kv"><span class="k">主频</span><span class="v mono">{{ mhzText }}</span></div>
+      <div class="kv" title="全核当前最高频率 / boost 上限（2s 刷新）"><span class="k">频率</span><span class="v mono">{{ mhzText }}</span></div>
+      <div class="kv" title="coretemp package 温度"><span class="k">温度</span><span class="v mono">{{ tempText }}</span></div>
+      <div class="kv" title="RAPL package 功耗（能量计数器差分值）"><span class="k">功耗</span><span class="v mono">{{ powerText }}</span></div>
     </div>
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue'
+import StressButton from './StressButton.vue'
 
 const props = defineProps({
   cpu: { type: Object, default: () => ({}) },
-  alerts: { type: Array, default: () => [] }
+  alerts: { type: Array, default: () => [] },
+  hostId: { type: String, default: '' }
 })
 
 const usage = computed(() => props.cpu.usage_pct ?? null)
@@ -37,7 +44,26 @@ const perCore = computed(() => props.cpu.per_core_pct || [])
 const dense = computed(() => perCore.value.length > 24)
 const load = computed(() => props.cpu.load || [])
 const loadText = computed(() => (load.value.length ? load.value.map((x) => x.toFixed(2)).join(' / ') : '—'))
-const mhzText = computed(() => (props.cpu.mhz ? Math.round(props.cpu.mhz) + ' MHz' : '—'))
+function fmtMhz(v) {
+  if (v === null || v === undefined || !isFinite(v)) return '—'
+  const t = Math.round(v)
+  return t >= 1000 ? (t / 1000).toFixed(1).replace(/\.0$/, '') + ' GHz' : t + ' MHz'
+}
+// 全核当前最高频 + boost 上限（旧实现只显示 core 0 的一次性静态值，
+// 800MHz 开机快照在满载下也不动 —— 「为啥只有800MHz」的界面侧根因）
+const mhzText = computed(() => {
+  const cur = props.cpu.mhz
+  if (!cur) return '—'
+  const mx = props.cpu.mhz_max
+  return mx ? fmtMhz(cur) + ' / max ' + fmtMhz(mx) : fmtMhz(cur)
+})
+const tempText = computed(() => (props.cpu.temp_c != null ? Math.round(props.cpu.temp_c) + ' °C' : '—'))
+const powerText = computed(() => {
+  if (props.cpu.power_w == null) return '—'
+  const w = Math.round(props.cpu.power_w)
+  const lim = props.cpu.power_limit_w
+  return lim ? w + ' W / 限 ' + Math.round(lim) + ' W' : w + ' W'
+})
 
 function coreClass(v) {
   if (v === null) return ''
@@ -56,6 +82,7 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 <style scoped>
 .panel { padding: 12px 16px; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
+.head-right { display: inline-flex; align-items: center; gap: 8px; }
 .panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; }
 .usage-row { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 8px; }
 .big { font-size: 26px; font-weight: 700; color: var(--text); line-height: 1; }

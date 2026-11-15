@@ -2,7 +2,10 @@
   <div class="panel glass" :class="levelClass">
     <div class="panel-head">
       <span class="panel-title">内存</span>
-      <span class="mono dim small">{{ fmtNum(totalMb, 0) }} MB 总量</span>
+      <span class="head-right">
+        <span class="mono dim small">{{ fmtNum(totalMb, 0) }} MB 总量</span>
+        <StressButton v-if="hostId" :host-id="hostId" kind="mem" :avail-mb="mem.available_mb || 0" />
+      </span>
     </div>
 
     <div class="stack-bar">
@@ -19,16 +22,28 @@
       <div class="kv"><span class="k">使用率</span><span class="v mono" :class="levelClass">{{ usedPctText }}</span></div>
       <div class="kv"><span class="k">Swap</span><span class="v mono">{{ swapText }}</span></div>
     </div>
+
+    <template v-if="dmi && populated">
+      <div class="kv-row dmi-row">
+        <div class="kv"><span class="k">规格</span><span class="v mono">{{ specText }}</span></div>
+        <div class="kv" :title="dimmLines"><span class="k">插槽</span><span class="v mono">{{ populated }} 条实插</span></div>
+        <div class="kv" title="按实插条数推断（2 条=双通道 / 4 条=四通道），非严格检测"><span class="k">通道</span><span class="v mono">{{ channelText }}</span></div>
+        <div class="kv"><span class="k">厂商</span><span class="v mono">{{ mfrText }}</span></div>
+        <div class="kv" title="x86 无标准 DRAM 实时功耗接口（SMBIOS/hwmon 均不暴露），故不显示数值"><span class="k">功耗</span><span class="v mono dim">未提供</span></div>
+      </div>
+    </template>
   </div>
 </template>
 
 <script setup>
 import { computed } from 'vue'
 import { fmtNum } from '../utils'
+import StressButton from './StressButton.vue'
 
 const props = defineProps({
   mem: { type: Object, default: () => ({}) },
-  alerts: { type: Array, default: () => [] }
+  alerts: { type: Array, default: () => [] },
+  hostId: { type: String, default: '' }
 })
 
 const totalMb = computed(() => props.mem.total_mb || 0)
@@ -45,6 +60,33 @@ const swapText = computed(() => {
   return st ? `${fmtNum(su, 0)} / ${fmtNum(st, 0)} MB` : '无'
 })
 
+// 内存条明细（后端 dmidecode 静态采集，mem.dmi = {dimms, channels, summary}）
+const dmi = computed(() => props.mem.dmi || null)
+const dimms = computed(() => (dmi.value ? dmi.value.dimms || [] : []))
+const populated = computed(() => dimms.value.length)
+const specText = computed(() => {
+  const types = [...new Set(dimms.value.map((d) => d.type).filter((x) => x && x !== 'Unknown'))]
+  const speedNum = (s) => parseInt(s) || 0
+  const speeds = dimms.value.map((d) => d.configured_speed || d.speed).filter(Boolean)
+  const best = speeds.length ? speeds.reduce((a, b) => (speedNum(a) >= speedNum(b) ? a : b)) : ''
+  const bits = [types.join(' / ')]
+  if (best) bits.push(best)
+  return bits.filter(Boolean).join(' · ') || '—'
+})
+const channelText = computed(() => {
+  const c = dmi.value ? dmi.value.channels : null
+  if (c === 1) return '单通道'
+  if (c === 2) return '双通道'
+  if (c === 4) return '四通道'
+  return '—'
+})
+const mfrText = computed(() => {
+  const m = [...new Set(dimms.value.map((d) => d.manufacturer).filter((x) => x && x !== 'Unknown'))]
+  return m.length ? m.join(' / ') : '—'
+})
+const dimmLines = computed(() => dimms.value.map((d) =>
+  [d.size, d.type, d.configured_speed || d.speed, d.manufacturer, d.locator].filter(Boolean).join(' ')).join('\n'))
+
 const level = computed(() => {
   const a = (props.alerts || []).find((x) => x.metric === 'mem')
   return a ? a.level : 'normal'
@@ -55,6 +97,7 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 <style scoped>
 .panel { padding: 12px 16px; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
+.head-right { display: inline-flex; align-items: center; gap: 8px; }
 .panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; }
 .stack-bar {
   display: flex;

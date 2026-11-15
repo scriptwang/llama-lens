@@ -57,6 +57,28 @@ class DiffEngine:
             return None
         return max(0.0, (value - prev_value) / dt)
 
+    def energy_watts(self, key: str, ts: float, energy_uj: float,
+                     wrap_uj: Optional[float] = None) -> Optional[float]:
+        """RAPL energy_uj（µJ 累计）→ 瞬时功率 W。
+
+        energy_uj 是 31 位计数器，约 2.15 J 满量程（100 W 负载下 ~21s 回绕一次），
+        wrap_uj（max_energy_range_uj）非空时负差值按回绕补偿；仍为负（掉电/采样乱序）返回 None。
+        """
+        prev = self._prev.get(key)
+        self._prev[key] = (ts, energy_uj)
+        if prev is None:
+            return None
+        prev_ts, prev_e = prev
+        dt = ts - prev_ts
+        if dt <= 0:
+            return None
+        de = energy_uj - prev_e
+        if de < 0 and wrap_uj:
+            de += wrap_uj
+        if de <= 0:
+            return None
+        return de / dt / 1e6  # µJ/s = µW → W
+
     def reset(self, key: str) -> None:
         self._prev.pop(key, None)
 

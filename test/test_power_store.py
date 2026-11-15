@@ -119,3 +119,50 @@ def test_upsert_host_config_partial_and_whitelist(pstore):
     assert c2["mac"] == "aa:bb:cc:dd:ee:ff"
     assert not hasattr(c2, "evil") and "evil" not in c2   # 白名单外字段被忽略
     assert c2["base_w"] == c["base_w"]                    # 未提供的字段保持不变
+
+
+# ---------------- 每主机策略 ----------------
+# 2026-11-15：策略从「全局单行」改为「每主机一行 + 无行回退全局」。
+# 用户报障原文：「改了一台主机的，其他主机的全部都被改掉了」——根因是
+# power_policy 只有一行全局策略，前端却按主机页展示保存。
+
+def test_host_policy_falls_back_to_global(pstore):
+    g = pstore.get_policy()
+    assert pstore.get_host_policy("ai") == g     # 无行 → 视图即全局行（含 report_at）
+
+
+def test_host_policy_upsert_and_isolation(pstore):
+    out = pstore.set_host_policy("tvai", {"enabled": 1, "window_start": "00:00",
+                                          "window_end": END_OF_DAY, "idle_minutes": 30,
+                                          "action": "suspend", "check_sessions": 0})
+    assert out["idle_minutes"] == 30 and out["action"] == "suspend"
+    # report_at 恒取全局行：全局变更后主机行视图的 report_at 跟着变
+    pstore.set_policy({"enabled": 0, "window_start": "00:00", "window_end": "09:00",
+                       "idle_minutes": 180, "action": "log", "check_sessions": 1,
+                       "report_at": "10:00"})
+    v = pstore.get_host_policy("tvai")
+    assert v["idle_minutes"] == 30 and v["action"] == "suspend"   # 全局变更不带动主机行
+    assert v["report_at"] == "10:00"                              # report_at 跟全局走
+    # 其他主机依旧回退全局
+    assert pstore.get_host_policy("ai")["idle_minutes"] == 180
+    assert pstore.get_host_policy("ai")["action"] == "log"
+
+
+def test_host_policy_rejects_bad_values(pstore):
+    with pytest.raises(ValueError):
+        pstore.set_host_policy("ai", {"window_start": "05:00", "window_end": "05:00"})
+    with pytest.raises(ValueError):
+        pstore.set_host_policy("ai", {"action": "reboot"})
+    with pytest.raises(ValueError):
+        pstore.set_host_policy("ai", {"idle_minutes": 0})
+    # 校验失败的写入不得落库
+    assert pstore.get_host_policy("ai")["action"] == "log"
+
+
+def test_delete_host_config_removes_host_policy(pstore):
+    pstore.set_host_policy("tvai", {"enabled": 1, "idle_minutes": 30, "action": "suspend"})
+    pstore.upsert_host_config("tvai", mac="aa:bb:cc:dd:ee:ff")
+    assert pstore.delete_host_config("tvai")
+    assert pstore.get_host_config("tvai") is None
+    # 删主机后策略行一并清掉 → 回退全局，防止同名 mid 重建继承上一台的策略
+    assert pstore.get_host_policy("tvai")["idle_minutes"] == 180

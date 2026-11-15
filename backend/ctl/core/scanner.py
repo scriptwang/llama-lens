@@ -1,4 +1,7 @@
 import re
+import shlex
+from datetime import datetime, timezone
+from typing import Optional
 
 from .unitfile import find_execstart_span, join_continuation
 from ..errors import ApiError, validate_unit_name
@@ -56,11 +59,33 @@ def _content_match_units(client, rules: dict) -> set:
     return matched
 
 
+# systemctl 格式化时间戳（已用 TZ=UTC 钉成 UTC）→ epoch 秒
+_TS_FORMATS = ("%a %Y-%m-%d %H:%M:%S %Z", "%Y-%m-%d %H:%M:%S")
+
+
+def parse_unit_timestamp(value: str) -> Optional[int]:
+    """空值/解析失败返回 None，不抛错（服务从未启动过时 ExecMainStartTimestamp 为空）。"""
+    v = (value or "").strip()
+    if not v:
+        return None
+    for fmt in _TS_FORMATS:
+        try:
+            dt = datetime.strptime(v, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except ValueError:
+            continue
+    return None
+
+
 def _unit_detail(client, name: str, match_type: str) -> dict:
     validate_unit_name(name)
     code, out, _ = exec_cmd(
         client,
-        f"systemctl show {name} -p ActiveState -p SubState -p UnitFileState -p FragmentPath 2>/dev/null",
+        # TZ=UTC：时间戳按 UTC 输出，前端转本地时区；也避免 %Z 的 CST 歧义（中美各有一个）
+        f"TZ=UTC systemctl show {name} -p ActiveState -p SubState -p UnitFileState "
+        f"-p FragmentPath -p ExecMainStartTimestamp 2>/dev/null",
     )
     props = {}
     for line in out.splitlines():
@@ -68,6 +93,15 @@ def _unit_detail(client, name: str, match_type: str) -> dict:
             k, v = line.split("=", 1)
             props[k] = v
     fragment = props.get("FragmentPath", "")
+    # 创建时间 = 单元文件 mtime（systemctl 不暴露文件 mtime，直接 stat）
+    created_at: Optional[int] = None
+    if fragment:
+        # 注意 %%Y：Python % 格式化里 shell 的 %Y 必须转义成 %%Y，
+        # 否则 %Y 被当成格式符抛 ValueError: unsupported format character 'Y'
+        code2, out2, _ = exec_cmd(client, "stat -c %%Y %s 2>/dev/null" % shlex.quote(fragment))
+        head = (out2 or "").strip().split()
+        if head and head[0].isdigit():
+            created_at = int(head[0])
     execstart = ""
     if fragment and sftp_exists(client, fragment):
         try:
@@ -86,6 +120,9 @@ def _unit_detail(client, name: str, match_type: str) -> dict:
         "fragment_path": fragment,
         "execstart": execstart,
         "match_type": match_type,
+        "created_at": created_at,
+        # 最近使用时间 ≈ 主进程最近一次启动时刻（systemd Invocation 语义）
+        "last_started_at": parse_unit_timestamp(props.get("ExecMainStartTimestamp", "")),
     }
 
 

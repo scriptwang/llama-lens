@@ -10,7 +10,7 @@ import logging
 import re
 import shlex
 import time
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 from ..config import HostConfig
 from ..diff import DiffEngine
@@ -33,6 +33,32 @@ echo ==APPS==
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null
 echo ==STAT==
 cat /proc/stat
+echo ==CPUFREQ==
+# 带标签两行：CUR=全核当前最高频率 MHz，MAX=boost 上限 MHz（kHz→MHz）。
+# 旧实现只在 STATIC_CMD 读 core 0 一次：core 0 空闲时「主频」永久冻在 800MHz 的
+# 开机快照上，机器满载也不动 —— 用户报障的根因。arm64/部分 VM 无 cpu MHz 时 CUR
+# 为空、无 cpufreq sysfs 时 MAX 为空，带标签解析不会把 MAX 误当 CUR。
+echo "CUR $(grep 'cpu MHz' /proc/cpuinfo 2>/dev/null | awk '{{print $4}}' | sort -n | tail -1)"
+echo "MAX $(awk '{{printf "%d", $1/1000}}' /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+echo ==CPUTEMP==
+# coretemp 各传感器（label|milli°C）；package 温度由后端从 label 里挑
+for h in /sys/class/hwmon/hwmon*; do
+  [ "$(cat $h/name 2>/dev/null)" = "coretemp" ] || continue
+  for f in $h/temp*_label; do
+    l=$(cat "$f" 2>/dev/null) || continue
+    v=$(cat "${{f%_label}}_input" 2>/dev/null) || continue
+    [ -n "$v" ] && echo "$l|$v"
+  done
+done
+echo ==RAPL==
+# RAPL package 域能耗计数器（µJ，每 socket 一行，后端做差分值算 W；
+# 无 intel-rapl（老平台/非 Intel）时此段只有 RANGE/LIMIT 空值行）
+# 只匹配 package 域（intel-rapl:N/）：intel-rapl:N:M 是 core 域，能耗是 package 的子集，混入会重复计数
+for d in /sys/class/powercap/intel-rapl:[0-9]/; do
+  [ -e "${{d}}energy_uj" ] && cat "${{d}}energy_uj" 2>/dev/null
+done
+echo "RANGE $(cat /sys/class/powercap/intel-rapl:0/max_energy_range_uj 2>/dev/null)"
+echo "LIMIT $(cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null)"
 echo ==MEM==
 grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|^Cached|SwapTotal|SwapFree)' /proc/meminfo
 echo ==LOAD==
@@ -169,6 +195,15 @@ grep -m1 'cpu MHz' /proc/cpuinfo | awk '{print $4}'
 echo ==CUDA==
 # CUDA 版本静态（驱动不升级不变）：一次性采集，避免每 2s 渲染整张 nvidia-smi 表
 nvidia-smi 2>/dev/null | sed -n 3p
+echo ==MEMDMID==
+# 内存条明细（dmidecode，root 才能读完整 SMBIOS）：S<槽位号>|字段: 值
+# 只留 7 个字段，空槽（Size: No Module Installed）整槽丢弃
+dmidecode -t memory 2>/dev/null | awk '
+/^Memory Device/ { s++; next }
+/^[ \t]+(Size|Type|Speed|Manufacturer|Locator|Form Factor|Configured Memory Clock Speed):/ && s {
+  f = $0; sub(/^[ \t]+/, "", f);
+  if (f != "Size: No Module Installed") print "S" s "|" f
+}'
 echo ==END==
 """
 
@@ -377,6 +412,129 @@ def parse_loadavg(section: str) -> List[float]:
 def parse_uptime(section: str) -> Optional[float]:
     fields = section.split()
     return _f(fields[0]) if fields else None
+
+
+def parse_cpufreq(section: str) -> Tuple[Optional[float], Optional[float]]:
+    """==CPUFREQ== 段：`CUR <MHz>` 全核当前最高频率，`MAX <MHz>` boost 上限（各可缺）。
+
+    带标签而非按行序：CUR 为空（arm64/部分 VM 无 cpu MHz）时不会把 MAX 误当当前值。
+    """
+    cur = mx = None
+    for line in section.splitlines():
+        line = line.strip()
+        if line.startswith("CUR "):
+            cur = _f(line[4:])
+        elif line.startswith("MAX "):
+            mx = _f(line[4:])
+    return cur, mx
+
+
+def parse_cpu_temp(section: str) -> Dict[str, object]:
+    """==CPUTEMP== 段：行格式 `label|milli°C`。
+
+    返回 {"package": 多 socket 时取最高 package 温度, "cores": [各核温度°C]}。
+    无 coretemp（AMD 走 k10temp、容器无 sysfs）时两项为 None/[]。
+    """
+    package: Optional[float] = None
+    cores: List[float] = []
+    for line in section.splitlines():
+        if "|" not in line:
+            continue
+        label, _, raw = line.partition("|")
+        mv = _f(raw)
+        if mv is None:
+            continue
+        v = mv / 1000.0
+        if "package" in label.lower():
+            package = v if package is None else max(package, v)
+        else:
+            cores.append(v)
+    if package is None and cores:
+        # 个别平台 coretemp 只暴露 per-core（无 Package 传感器）：退化为最高核温
+        package = max(cores)
+    return {"package": package, "cores": cores}
+
+
+def parse_rapl(section: str) -> Dict[str, Optional[float]]:
+    """==RAPL== 段：裸数行=各 package 域 energy_uj（求和），RANGE=计数器回绕范围 µJ，LIMIT=package 功耗限制 µW。"""
+    total_uj: Optional[float] = None
+    range_uj: Optional[float] = None
+    limit_w: Optional[float] = None
+    for line in section.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("RANGE "):
+            range_uj = _f(line[6:].strip())
+        elif line.startswith("LIMIT "):
+            uw = _f(line[6:].strip())
+            limit_w = uw / 1e6 if uw is not None else None
+        else:
+            e = _f(line)
+            if e is not None:
+                total_uj = e if total_uj is None else total_uj + e
+    return {"energy_uj": total_uj, "range_uj": range_uj, "limit_w": limit_w}
+
+
+def parse_memdmi(section: str) -> Dict[str, object]:
+    """==MEMDMID== 段：行格式 `S<槽位号>|字段: 值`。
+
+    返回 {"dimms": [{index, locator, size, type, speed, configured_speed, manufacturer, form}],
+          "channels": 启发式通道数, "summary": 展示摘要文本}。
+    空槽（无 Size 字段）被丢弃——只有实插条目的槽位会进入 dimms。
+    """
+    slots: Dict[int, Dict[str, str]] = {}
+    for line in section.splitlines():
+        line = line.strip()
+        if "|" not in line or not line.startswith("S"):
+            continue
+        head, _, field = line.partition("|")
+        try:
+            idx = int(head[1:])
+        except ValueError:
+            continue
+        if ":" not in field:
+            continue
+        k, _, v = field.partition(":")
+        k, v = k.strip(), v.strip()
+        slot = slots.setdefault(idx, {})
+        if k == "Size":
+            slot["size"] = v
+        elif k == "Type":
+            slot["type"] = v
+        elif k == "Speed":
+            slot["speed"] = v
+        elif k == "Configured Memory Clock Speed":
+            slot["configured_speed"] = v
+        elif k == "Manufacturer":
+            slot["manufacturer"] = v
+        elif k == "Form Factor":
+            slot["form"] = v
+        elif k == "Locator":
+            slot["locator"] = v
+    dimms = [d for d in (slots.get(i) for i in sorted(slots)) if d and d.get("size")]
+    populated = len(dimms)
+    if populated == 0:
+        channels: Optional[int] = None
+        summary = "未读取到内存条信息（dmidecode 不可用或无权限）"
+    else:
+        # 通道数启发式：x86 上 DIMM 按通道对插，偶数槽即双/四通道（非严格，VM 里可能失真）
+        channels = 1 if populated == 1 else (2 if populated == 2 else 4 if populated >= 4 else None)
+        types = sorted({d.get("type") for d in dimms if d.get("type") and d["type"] != "Unknown"})
+        speeds = sorted({d.get("configured_speed") or d.get("speed") for d in dimms if d.get("configured_speed") or d.get("speed")})
+        mfrs = sorted({d.get("manufacturer") for d in dimms if d.get("manufacturer") and d["manufacturer"] != "Unknown"})
+        total_size = " + ".join(d["size"] for d in dimms)
+        bits = []
+        if types:
+            bits.append("/".join(types))
+        if speeds:
+            bits.append(speeds[-1])
+        if mfrs:
+            bits.append(mfrs[0] + (" 等" if len(mfrs) > 1 else ""))
+        summary = "%d 条实插（%s）" % (populated, total_size)
+        if bits:
+            summary += " · " + " · ".join(bits)
+    return {"dimms": dimms, "channels": channels, "summary": summary}
 
 
 # 虚拟接口前缀（docker 网桥/veth 等，避免流量重复计数）
@@ -687,6 +845,7 @@ class SshPoller:
         self.identity: Dict[str, Any] = {}
         self._static_done = False
         self._cuda_ver: Optional[str] = None
+        self._mem_dmi: Optional[Dict[str, object]] = None
         self._last_ts: Optional[float] = None
         self._stopped = False
 
@@ -716,6 +875,9 @@ class SshPoller:
         cpu["cores"] = _i(sec.get("CORES", "").strip(), 0)
         cpu["mhz"] = _f(sec.get("MHZ", "").strip())
         self._cuda_ver = parse_smi_cuda(sec.get("CUDA", ""))
+        # 内存条明细（静态：换内存条/重装系统才会变）。
+        # 存实例属性而不是直接写 metrics：_cycle 每周期用 parse_meminfo 整体重建 mem dict
+        self._mem_dmi = parse_memdmi(sec.get("MEMDMID", ""))
         self._static_done = True
         log.info("[%s] 静态信息: %s", self.host_id, sysinfo)
 
@@ -769,12 +931,36 @@ class SshPoller:
             per_core.append(self.diff.cpu_pct("cpu:%s:%d" % (self.host_id, i), ts, total, idle))
         cpu["per_core_pct"] = per_core
         cpu["load"] = parse_loadavg(sec.get("LOAD", ""))
+        # 频率动态化：每次周期取全核最高当前频率 + boost 上限。
+        # 静态采集的 mhz 仅作首屏兜底（CPUFREQ 段缺失/解析失败时保留旧值）
+        cur, mx = parse_cpufreq(sec.get("CPUFREQ", ""))
+        if cur is not None:
+            cpu["mhz"] = cur
+        if mx is not None:
+            cpu["mhz_max"] = mx
+
+        # 温度（coretemp）与 package 功耗（RAPL 能量计数器差分值）
+        ct = parse_cpu_temp(sec.get("CPUTEMP", ""))
+        if ct["package"] is not None:
+            cpu["temp_c"] = ct["package"]
+        if ct["cores"]:
+            cpu["temp_cores"] = ct["cores"]
+        rp = parse_rapl(sec.get("RAPL", ""))
+        if rp["energy_uj"] is not None:
+            w = self.diff.energy_watts("rapl:%s" % self.host_id, ts, rp["energy_uj"], rp["range_uj"])
+            if w is not None:
+                cpu["power_w"] = w
+        if rp["limit_w"] is not None:
+            cpu["power_limit_w"] = rp["limit_w"]
 
         # 活跃登录会话（who）：功耗空闲判定的"真人在线"条件
         m["sessions"] = parse_sessions(sec.get("WHO", ""))
 
-        # 内存
-        m["mem"] = parse_meminfo(sec.get("MEM", ""))
+        # 内存（parse_meminfo 整体重建 dict，静态 dmi 明细要从实例属性补回去）
+        meminfo = parse_meminfo(sec.get("MEM", ""))
+        if self._mem_dmi is not None:
+            meminfo["dmi"] = self._mem_dmi
+        m["mem"] = meminfo
 
         # 磁盘（df + diskstats 差分）
         diskio = parse_diskstats(sec.get("DISKIO", ""))

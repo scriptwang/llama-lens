@@ -124,6 +124,53 @@ async def put_policy(request: Request, user: str = Depends(get_current_user)):
 
 
 # ----------------------------------------------------------------------
+# 每主机策略（改一台只管一台；未保存过的主机回退全局行作默认）
+# ----------------------------------------------------------------------
+_HOST_POLICY_FIELDS = ("enabled", "window_start", "window_end", "idle_minutes",
+                       "action", "check_sessions")
+
+
+@router.get("/hosts/{mid}/policy")
+async def get_host_policy(request: Request, mid: str,
+                          user: str = Depends(get_current_user)):
+    _monitor(request, mid)
+    return _pstore(request).get_host_policy(mid)
+
+
+@router.put("/hosts/{mid}/policy")
+async def put_host_policy(request: Request, mid: str,
+                          user: str = Depends(get_current_user)):
+    _monitor(request, mid)
+    body = await request.json()
+    pstore = _pstore(request)
+    cur = pstore.get_host_policy(mid)
+    merged = {k: body.get(k, cur[k]) for k in _HOST_POLICY_FIELDS}
+    # report_at 是面板级设置（夜间报告全面板一天只生成一张，调度器按全局行触发）：
+    # 请求里带了且与全局值不同就写全局行；从不落进主机策略行，免得每台一个
+    # 「报告时刻」造成假象。
+    rap = body.get("report_at")
+    if rap is not None:
+        g = pstore.get_policy()
+        if str(rap) != g["report_at"]:
+            gg = dict(g)
+            gg["report_at"] = rap
+            try:
+                pstore.set_policy(gg)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+    try:
+        out = pstore.set_host_policy(mid, merged)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    pstore.record_action(mid, "config", "更新空闲策略: 窗口 %s-%s / 连续空闲 %s 分钟 / "
+                          "动作 %s / 启用 %s" % (
+                              out["window_start"], out["window_end"],
+                              out["idle_minutes"], out["action"],
+                              "开" if out["enabled"] else "关"))
+    return out
+
+
+# ----------------------------------------------------------------------
 # 每主机配置
 # ----------------------------------------------------------------------
 @router.get("/hosts/{mid}/config")

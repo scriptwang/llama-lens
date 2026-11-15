@@ -280,6 +280,7 @@
           <p class="dim ar-why">
             到点自动生成一张【夜间功耗报告】，统计区间固定为<b>前一日 21:00 → 当日 09:30</b>（这一夜机器在干什么、闲了多久、耗了多少电）。
             这个时刻只决定几点生成，不改变统计区间；到点面板没开着也会在下次启动时补生成，不会整天没有报告。
+            它是<b>面板级设置</b>：报告一天只给全面板生成一张，在任意主机页面改它都是改全局，不会各主机一个报告时刻。
           </p>
           <p class="pf-note warn-text" v-if="reportAtEarly">
             当前设的 {{ policy.report_at }} 早于统计区间终点 09:30：生成时最后 {{ reportMissMin }} 分钟的数据还没落库，
@@ -290,7 +291,8 @@
         <p class="pf-note dim">
           口径：窗口内连续空闲（CPU ≤ 阈值 且 各 GPU 功耗 &lt; 阈值，可选无真人会话）达到「连续空闲」时长即执行动作；
           未授权主机（未勾选「允许自动动作」）自动降级为 log。离开窗口或负载恢复会立即打断空闲累计。
-          上面这张时间表对所有主机共用，会不会真动手由每台主机各自的【允许自动动作】决定（在上方「主机级配置」里）。
+          上面这张时间表<b>每台主机独立保存</b>：只改当前这台，不影响其他主机（从没保存过的主机按面板默认策略执行）。
+          会不会真动手由每台主机各自的【允许自动动作】决定（在上方「主机级配置」里）。唯一的全局项是「夜间报告时刻」。
         </p>
       </details>
     </section>
@@ -397,7 +399,19 @@ const policy = reactive({
   enabled: 0, window_start: '00:00', window_end: '09:00',
   idle_minutes: 180, action: 'log', check_sessions: 1, report_at: '09:05'
 })
-const inWin = ref(false)
+// 「服务器口径」窗口态：按本机已保存的策略（savedSnap）判当前时刻在不在窗口。
+// overview.in_window 是面板级（全局）值——策略按主机独立之后继续读它，
+// 「服务器仍按上次保存的策略执行」这句提示会跟着别的主机的窗口走，本机提示就是错的
+const inWin = computed(() => {
+  void nowFrac.value
+  if (!savedSnap.value) return false
+  const p = JSON.parse(savedSnap.value)
+  const s = hmMin(p.window_start)
+  const e = p.window_end === '24:00' ? 1440 : hmMin(p.window_end)
+  if (s == null || e == null || s === e) return false
+  const d = new Date(), m = d.getHours() * 60 + d.getMinutes()
+  return s < e ? (m >= s && m < e) : (m >= s || m < e)
+})
 // 表单是否偏离「服务端已保存值」：驱动【保存策略】的可用/高亮，也挡住 15 秒轮询把没保存的编辑抹掉
 // （旧版 loadAll 每 15 秒无条件 Object.assign(policy, p)，改一半就被还原 —— 「到底生效没有」看不清的元凶之一）。
 const savedSnap = ref('')
@@ -743,7 +757,8 @@ function idleLeft() {
 
 function bindOverview(o) {
   sch.value = o.scheduler
-  inWin.value = !!o.in_window
+  // o.in_window 是全局（面板级）窗口态，不再喂给本机提示：
+  // 「按服务器口径在不在窗口」现在由 inWin computed 按本机已保存策略算
   const d = o.now ? new Date(o.now * 1000) : new Date()
   nowHM.value = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   nowLocal.value = o.now_local || nowHM.value
@@ -766,8 +781,10 @@ function bindOverview(o) {
 
 async function loadAll() {
   try {
+    // 策略按主机取（改一台只管一台）：这台没保存过自己的策略时，后端回退全局行，
+    // 行为与旧版一致；一旦保存过，就与其他主机彻底解耦
     const [o, p, rp] = await Promise.all([
-      api.powerOverview(), api.powerPolicy(), api.powerReports()
+      api.powerOverview(), api.powerHostPolicy(props.hostId), api.powerReports()
     ])
     bindOverview(o)
     applyPolicy(p)
@@ -822,14 +839,21 @@ function discardCfg() {
 }
 
 // 换主机时清掉上一台的快照：未保存的编辑属于上一台，留着会把它的值串到新主机上
-watch(() => props.hostId, () => { savedSnap.value = ''; cfgSnap.value = '' })
+watch(() => props.hostId, () => {
+  savedSnap.value = ''; cfgSnap.value = ''; savedAt.value = ''
+  // savedAt 必须一起清：不清的话换到另一台，「本机最后保存」显示的还是上一台的时间
+})
 
 async function savePolicy() {
   if (windowInvalid.value) { alert(windowInvalid.value); return }
   policySaving.value = true
   try {
-    await api.powerSavePolicy({ ...policy })
+    const r = await api.powerSaveHostPolicy(props.hostId, { ...policy })
     savedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    // 以服务端回传值作新基线。不能只靠 loadAll→applyPolicy 更新快照：
+    // applyPolicy 有「不覆盖未保存改动」的守卫（policyDirty 为真时直接 return），
+    // 保存成功那一刻表单恰恰是 dirty 的 → 快照永远停在旧值 → 「已保存却还亮未保存」。
+    savedSnap.value = normPolicy(r)
     await loadAll()
   } catch (e) { alert('策略保存失败：' + e.message) } finally { policySaving.value = false }
 }
@@ -837,7 +861,10 @@ async function savePolicy() {
 async function saveCfg() {
   cfgSaving.value = true
   try {
-    await api.powerSaveHostConfig(props.hostId, { ...cfg })
+    const r = await api.powerSaveHostConfig(props.hostId, { ...cfg })
+    // 与 savePolicy 同款坑：cfgDirty 为真时 applyCfg 的守卫会挡掉快照更新，
+    // 保存成功后必须用服务端回传值直接立新基线，脏点才会熄
+    cfgSnap.value = normCfg(r)
     await loadCfg()
   } catch (e) { alert('主机配置保存失败：' + e.message) } finally { cfgSaving.value = false }
 }

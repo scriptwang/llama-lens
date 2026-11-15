@@ -115,9 +115,10 @@ const ctlFilteredServices = computed(() => {
     if (ctlFilterEnabled.value === 'disabled' && s.unit_file_state === 'enabled') return false
     return true
   })
-  // 运行中的永远排在最前，其次异常，其余按名称
+  // 最近用过（主进程最近启动）的排最前；从未启动过的按 运行中 > 异常 > 其余，再按名称
+  const lastUsed = (s) => s.last_started_at || 0
   const rank = (s) => (s.active_state === 'active' ? 0 : s.active_state === 'failed' ? 1 : 2)
-  return list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
+  return list.sort((a, b) => lastUsed(b) - lastUsed(a) || rank(a) - rank(b) || a.name.localeCompare(b.name))
 })
 const ctlHasFilter = computed(
   () => !!(ctlFilterKeyword.value.trim() || ctlFilterStatus.value !== 'all' || ctlFilterEnabled.value !== 'all'),

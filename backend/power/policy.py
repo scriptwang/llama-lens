@@ -151,19 +151,22 @@ class PowerScheduler:
 
     # ------------------------------------------------------------------
     async def tick_once(self) -> None:
-        policy = self.pstore.get_policy()
+        gpolicy = self.pstore.get_policy()
         now = time.time()
         now_local = datetime.fromtimestamp(now)
 
-        # 实时态评估始终执行（功耗页常态可见）；策略启用才累计空闲/执行动作
+        # 实时态评估始终执行（功耗页常态可见）；策略启用才累计空闲/执行动作。
+        # 空闲判定按主机各自的策略（power_host_policy；未保存过的主机回退全局行），
+        # 「改一台只管一台」——不再一台改了全员跟着变。
         for mid, mon in list(self.registry.monitors.items()):
             try:
-                await self._tick_host(mid, mon, policy, now)
+                await self._tick_host(mid, mon, self.pstore.get_host_policy(mid), now)
             except Exception:
                 log.exception("[power] %s 主机 tick 失败", mid)
 
-        # 夜间报告（与策略启停无关，report_at 时刻总生成）
-        report_at_min = parse_hhmm(policy["report_at"])
+        # 夜间报告（与策略启停无关，report_at 时刻总生成；report_at 是面板级设置，
+        # 取全局行，不随主机策略走）
+        report_at_min = parse_hhmm(gpolicy["report_at"])
         cur_min = now_local.hour * 60 + now_local.minute
         today = now_local.strftime("%Y-%m-%d")
         # >= 而不是 ==：用 == 等于把当天的报告押在"面板正好活着且正好跑过那一分钟"上
@@ -264,7 +267,7 @@ class PowerScheduler:
         if not hcfg.get("actions_allowed"):
             raise PermissionError(
                 "%s 未开启【允许自动动作】，手动挂起/关机同样被拦截" % mid)
-        ok = await self._do_action(mid, mon, hcfg, self.pstore.get_policy(),
+        ok = await self._do_action(mid, mon, hcfg, self.pstore.get_host_policy(mid),
                                    self.detectors.get(mid), 0.0,
                                    force_action=action, manual=True)
         if not ok:
@@ -329,7 +332,8 @@ class PowerScheduler:
         hosts = []
         for mid, mon in list(self.registry.monitors.items()):
             hosts.append({"mid": mid, "name": mon.cfg.name or mid,
-                          "cfg": self._host_cfg(mid)})
+                          "cfg": self._host_cfg(mid),
+                          "policy": self.pstore.get_host_policy(mid)})
         content, stats = await asyncio.get_running_loop().run_in_executor(
             None, build_report, self.history, self.pstore, hosts, date_str)
         self.pstore.save_report(date_str, content)

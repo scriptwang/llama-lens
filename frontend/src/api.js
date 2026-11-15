@@ -80,8 +80,16 @@ export const api = {
   powerOverview: () => request('GET', '/api/power/overview'),
   powerPolicy: () => request('GET', '/api/power/policy'),
   powerSavePolicy: (body) => request('PUT', '/api/power/policy', body),
+  // 每主机策略（改一台只管一台；后端未保存过的主机回退全局行作默认）
+  powerHostPolicy: (id) => request('GET', `/api/power/hosts/${encodeURIComponent(id)}/policy`),
+  powerSaveHostPolicy: (id, body) => request('PUT', `/api/power/hosts/${encodeURIComponent(id)}/policy`, body),
   powerHostConfig: (id) => request('GET', `/api/power/hosts/${encodeURIComponent(id)}/config`),
   powerSaveHostConfig: (id, body) => request('PUT', `/api/power/hosts/${encodeURIComponent(id)}/config`, body),
+  // 压测（CPU/内存，stress-ng；未安装时后端 409，UI 二次确认后 install）
+  stressStatus: (id) => request('GET', `/api/hosts/${encodeURIComponent(id)}/sys-stress`),
+  stressStart: (id, body) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/start`, body),
+  stressStop: (id) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/stop`),
+  stressInstall: (id) => request('POST', `/api/hosts/${encodeURIComponent(id)}/sys-stress/install`),
   powerHistory: (id, params = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) q.set(k, v) })

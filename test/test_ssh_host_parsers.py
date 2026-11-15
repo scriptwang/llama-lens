@@ -1,8 +1,9 @@
 from backend.pollers.ssh_host import (
-    _parse_throttle, parse_apps, parse_df, parse_diskstats, parse_gpu,
-    parse_loadavg, parse_meminfo, parse_models, parse_netdev, parse_proc,
-    parse_ps, parse_ps_ticks, parse_service, parse_smi_cuda, parse_stat,
-    parse_uptime, split_sections,
+    _parse_throttle, parse_apps, parse_cpu_temp, parse_cpufreq, parse_df,
+    parse_diskstats, parse_gpu, parse_loadavg, parse_memdmi, parse_meminfo,
+    parse_models, parse_netdev, parse_proc, parse_ps, parse_ps_ticks,
+    parse_rapl, parse_service, parse_smi_cuda, parse_stat, parse_uptime,
+    split_sections,
 )
 
 GPU_LINE = ("0, NVIDIA GeForce RTX 3080, 550.54.15, 10240, 8000, 2240, 95, 80, "
@@ -146,3 +147,92 @@ def test_parse_service():
 def test_parse_models():
     m = parse_models("-rw-r--r-- 1 root root 27320000000 Sep  1 10:00 /models/qwen.gguf")
     assert m == {"/models/qwen.gguf": 27320000000}
+
+
+def test_parse_cpufreq():
+    # CUR=全核当前最高频，MAX=boost 上限
+    assert parse_cpufreq("CUR 3500.000\nMAX 4400\n") == (3500.0, 4400.0)
+    # CUR 缺失（arm64/部分 VM 无 cpu MHz）→ 不把 MAX 误当 CUR
+    assert parse_cpufreq("CUR \nMAX 4400\n") == (None, 4400.0)
+    # MAX 缺失（容器/VM 无 cpufreq sysfs）
+    assert parse_cpufreq("CUR 800.000\nMAX \n") == (800.0, None)
+    # 空段 / 空行：两项都缺
+    assert parse_cpufreq("") == (None, None)
+    assert parse_cpufreq("\n\n") == (None, None)
+    # 脏行（非数字）→ None，不抛错
+    assert parse_cpufreq("CUR N/A\nMAX bad\n") == (None, None)
+    # split_sections 集成：段间串扰正确
+    secs = split_sections("==CPUFREQ==\nCUR 3300.000\nMAX 4400\n==MEM==\nMemTotal: 1\n")
+    assert parse_cpufreq(secs["CPUFREQ"]) == (3300.0, 4400.0)
+
+
+def test_parse_cpu_temp():
+    out = parse_cpu_temp("Package id 0|58000\nCore 0|55000\nCore 1|61000\n")
+    assert out["package"] == 58.0
+    assert out["cores"] == [55.0, 61.0]
+
+
+def test_parse_cpu_temp_multi_socket_takes_max_package():
+    out = parse_cpu_temp("Package id 0|58000\nPackage id 1|63000\nCore 0|50000\n")
+    assert out["package"] == 63.0
+
+
+def test_parse_cpu_temp_no_package_falls_back_to_max_core():
+    out = parse_cpu_temp("Tdie|71000\nTctl|69000\n")
+    assert out["package"] == 71.0
+
+
+def test_parse_cpu_temp_empty():
+    out = parse_cpu_temp("")
+    assert out["package"] is None
+    assert out["cores"] == []
+
+
+def test_parse_rapl():
+    out = parse_rapl("1000000000\nRANGE 2147483648\nLIMIT 65000000\n")
+    assert out["energy_uj"] == 1000000000.0
+    assert out["range_uj"] == 2147483648.0
+    assert out["limit_w"] == 65.0
+
+
+def test_parse_rapl_multi_socket_sums_energy():
+    out = parse_rapl("100\n200\nRANGE 999\nLIMIT 1000\n")
+    assert out["energy_uj"] == 300.0
+
+
+def test_parse_rapl_empty_lines_tolerated():
+    # 无 RAPL 的平台：只有 RANGE/LIMIT 的空值行
+    out = parse_rapl("RANGE \nLIMIT \n")
+    assert out["energy_uj"] is None
+    assert out["range_uj"] is None
+    assert out["limit_w"] is None
+
+
+def test_parse_memdmi():
+    section = (
+        "S2|Size: 32 GB\nS2|Type: DDR4\nS2|Speed: 2533 MT/s\n"
+        "S2|Manufacturer: SK Hynix\nS2|Locator: DIMM_A1\nS2|Form Factor: DIMM\n"
+        "S2|Configured Memory Clock Speed: 2533 MT/s\n"
+        "S4|Size: 32 GB\nS4|Type: DDR4\nS4|Speed: 2533 MT/s\n"
+        "S4|Manufacturer: Samsung\nS4|Locator: DIMM_B1\nS4|Form Factor: DIMM\n"
+    )
+    out = parse_memdmi(section)
+    assert len(out["dimms"]) == 2
+    assert out["channels"] == 2
+    d0 = out["dimms"][0]
+    assert d0["size"] == "32 GB" and d0["type"] == "DDR4"
+    assert d0["locator"] == "DIMM_A1"
+    assert d0["configured_speed"] == "2533 MT/s"
+
+
+def test_parse_memdmi_empty_slot_dropped():
+    # 只有 Size: No Module Installed 的槽位整槽丢弃（awk 已过滤，这里验证解析不残留）
+    out = parse_memdmi("S1|Type: Unknown\n")
+    assert out["dimms"] == []
+    assert out["channels"] is None
+
+
+def test_parse_memdmi_empty_section():
+    out = parse_memdmi("")
+    assert out["dimms"] == []
+    assert "未读取到" in out["summary"]

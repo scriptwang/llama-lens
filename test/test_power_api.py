@@ -471,3 +471,100 @@ def test_actions_endpoint_paginates_per_host(client):
 
     assert client.get("/api/power/actions?limit=0").status_code == 422
     assert client.get("/api/power/actions?offset=-1").status_code == 422
+
+
+# ----------------------------------------------------------------------
+# 每主机策略（/api/power/hosts/{mid}/policy）
+# 2026-11-15 报障：「改了一台主机的，其他主机的全部都被改掉了」
+# —— 策略原是全局单行，前端按主机页保存，改谁都是改那唯一一行。
+# ----------------------------------------------------------------------
+def _add_host(client, mid):
+    """往测试 registry 里补一台主机（fixture 默认只有 ai）。"""
+    mon = FakeMon(mid, mid, _idle_metrics())
+    client.app.state.registry.monitors[mid] = mon
+    return mon
+
+
+def test_host_policy_get_falls_back_to_global(client):
+    """没保存过的主机读到的必须是全局行的值（含 report_at），行为与旧版一致。"""
+    mon, pstore = client._test_power
+    pstore.set_policy({"enabled": 1, "window_start": "01:00", "window_end": "02:00",
+                       "idle_minutes": 45, "action": "suspend", "check_sessions": 0,
+                       "report_at": "09:40"})
+    r = client.get("/api/power/hosts/ai/policy")
+    assert r.status_code == 200
+    b = r.json()
+    assert b["window_start"] == "01:00" and b["idle_minutes"] == 45
+    assert b["action"] == "suspend" and b["check_sessions"] == 0
+    assert b["report_at"] == "09:40"
+
+
+def test_host_policy_put_is_per_host(client):
+    """核心验收：改一台，另一台不受影响。"""
+    mon, pstore = client._test_power
+    _add_host(client, "tvai")
+
+    r1 = client.put("/api/power/hosts/ai/policy", json={
+        "enabled": 1, "window_start": "00:00", "window_end": "24:00",
+        "idle_minutes": 30, "action": "suspend", "check_sessions": 0})
+    assert r1.status_code == 200
+    assert r1.json()["idle_minutes"] == 30 and r1.json()["action"] == "suspend"
+
+    # tvai 从没保存过 → 继续读全局默认，不被 ai 的改动带跑
+    r2 = client.get("/api/power/hosts/tvai/policy").json()
+    assert r2["idle_minutes"] == 180 and r2["action"] == "log"
+
+    # tvai 保存自己的 → 两台彻底分家，回读互不串
+    r3 = client.put("/api/power/hosts/tvai/policy", json={
+        "enabled": 1, "idle_minutes": 90, "action": "poweroff"})
+    assert r3.json()["idle_minutes"] == 90 and r3.json()["action"] == "poweroff"
+    again = client.get("/api/power/hosts/ai/policy").json()
+    assert again["idle_minutes"] == 30 and again["action"] == "suspend"
+
+    # 主机策略行不存 report_at（面板级设置）
+    row = pstore._conn.execute(
+        "SELECT * FROM power_host_policy WHERE mid='tvai'").fetchone()
+    assert row is not None and "report_at" not in row.keys()
+
+
+def test_host_policy_partial_put_merges(client):
+    """PUT 缺字段 → 与当前（回退全局的）视图合并，不丢字段。"""
+    mon, pstore = client._test_power
+    pstore.set_policy({"enabled": 1, "window_start": "01:00", "window_end": "02:00",
+                       "idle_minutes": 45, "action": "suspend", "check_sessions": 0,
+                       "report_at": "09:40"})
+    r = client.put("/api/power/hosts/ai/policy", json={"idle_minutes": 30})
+    assert r.status_code == 200
+    b = r.json()
+    assert b["idle_minutes"] == 30 and b["action"] == "suspend"   # 其余字段保留
+
+
+def test_host_policy_report_at_is_panel_level(client):
+    """report_at 只决定夜间报告几点生成（全面板一张报告）：改了写全局行，
+    其他主机立即可见，且从不落进主机策略行。"""
+    mon, pstore = client._test_power
+    _add_host(client, "tvai")
+    r = client.put("/api/power/hosts/ai/policy",
+                   json={"enabled": 1, "idle_minutes": 30, "report_at": "10:00"})
+    assert r.json()["report_at"] == "10:00"
+    assert pstore.get_policy()["report_at"] == "10:00"
+    row = pstore._conn.execute(
+        "SELECT * FROM power_host_policy WHERE mid='ai'").fetchone()
+    assert row is not None and "report_at" not in row.keys()
+    assert client.get("/api/power/hosts/tvai/policy").json()["report_at"] == "10:00"
+
+
+def test_host_policy_invalid_rejected(client):
+    mon, pstore = client._test_power
+    r = client.put("/api/power/hosts/ai/policy",
+                   json={"window_start": "09:00", "window_end": "09:00"})
+    assert r.status_code == 400                      # 起止相同 = 永不检测
+    r = client.put("/api/power/hosts/ai/policy", json={"action": "reboot"})
+    assert r.status_code == 400                      # 动作不在白名单
+    # 写失败不得改动已保存值
+    assert client.get("/api/power/hosts/ai/policy").json()["action"] == "log"
+
+
+def test_host_policy_unknown_host_404(client):
+    assert client.get("/api/power/hosts/ghost/policy").status_code == 404
+    assert client.put("/api/power/hosts/ghost/policy", json={}).status_code == 404
