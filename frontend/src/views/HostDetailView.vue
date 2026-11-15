@@ -130,17 +130,6 @@
           <div v-else class="glass placeholder"><span class="icon">▣</span>数据不可用（SSH 断开）</div>
         </section>
 
-        <!-- ============ 实时生成任务区 ============ -->
-        <section id="sec-task">
-          <div class="section-title">实时生成任务</div>
-          <div class="task-row">
-            <LlamaStateCard v-if="hasCap('task_log')" :log="eng.log" :online="engineOnline" :slots="slots" :flags="flags" :now="snap.ts" />
-            <SglangStateCard v-else-if="hasCap('queue')" :engine="eng" :online="engineOnline" :alerts="alerts" />
-            <div v-else class="glass placeholder"><span class="icon">▣</span>该引擎未提供任务与队列数据</div>
-            <EventFeed :events="events" fill />
-          </div>
-        </section>
-
         <!-- ============ 模型与 Slot 区 ============ -->
         <section id="sec-model">
           <div class="section-title">{{ hasCap('slots') ? "模型与 Slot" : "模型" }}</div>
@@ -300,8 +289,6 @@ import { useEngineCaps } from '../composables/useEngineCaps'
 import TopBar from '../components/TopBar.vue'
 import BarCard from '../components/BarCard.vue'
 import GaugeCard from '../components/GaugeCard.vue'
-import LlamaStateCard from '../components/LlamaStateCard.vue'
-import SglangStateCard from '../components/SglangStateCard.vue'
 import GpuPanel from '../components/GpuPanel.vue'
 import CpuPanel from '../components/CpuPanel.vue'
 import MemPanel from '../components/MemPanel.vue'
@@ -312,7 +299,6 @@ import TopProcessTable from '../components/TopProcessTable.vue'
 import ModelInfoCard from '../components/ModelInfoCard.vue'
 import SlotTable from '../components/SlotTable.vue'
 import TrendChart from '../components/TrendChart.vue'
-import EventFeed from '../components/EventFeed.vue'
 import ServiceTab from '../components/ServiceTab.vue'
 import TerminalTab from '../components/TerminalTab.vue'
 import FilePanel from '../components/FilePanel.vue'
@@ -409,7 +395,6 @@ const secDefs = [
   { id: 'sec-overview', label: '实时总览', short: '总览' },
   { id: 'sec-gpu', label: 'GPU（按卡聚合）', short: 'GPU' },
   { id: 'sec-sys', label: '系统资源', short: '系统' },
-  { id: 'sec-task', label: '实时生成任务', short: '任务' },
   { id: 'sec-model', label: '模型与 Slot', short: '模型' },
   { id: 'sec-proc', label: '进程', short: '进程' },
   { id: 'sec-trend', label: '历史趋势', short: '趋势' },

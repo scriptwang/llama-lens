@@ -28,7 +28,7 @@ log = logging.getLogger("llmlens.sshpoller")
 
 BATCH_CMD = r"""
 echo ==GPU==
-nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.memory,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null; echo EXIT:$?
+nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pcie.link.gen.current,pcie.link.width.current,pstate,temperature.memory,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,clocks_throttle_reasons.active,clocks.max.memory --format=csv,noheader,nounits 2>/dev/null; echo EXIT:$?
 echo ==APPS==
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null
 echo ==STAT==
@@ -60,13 +60,14 @@ for h in /sys/class/hwmon/hwmon*/; do
   esac
 done
 echo ==RAPL==
-# RAPL package 域能耗计数器（µJ，每 socket 一行，后端做差分值算 W；
-# 无 intel-rapl（老平台/非 Intel）时此段只有 RANGE/LIMIT 空值行）
-# 只匹配 package 域（intel-rapl:N/）：intel-rapl:N:M 是 core 域，能耗是 package 的子集，混入会重复计数
-for d in /sys/class/powercap/intel-rapl:[0-9]/; do
-  [ -e "${{d}}energy_uj" ] && cat "${{d}}energy_uj" 2>/dev/null
+# powercap 全部能量域逐行输出 `D <dev> <energy_uj> <range_uj>`（µJ，后端差分算 W）。
+# intel-rapl:N 是 package 域，:N:M 是其子域（cores/dram）。部分 Xeon 固件 package
+# 计数器冻结（40 核满载仍读 0~1W），子域未必有、package 未必活——采全部域，
+# 后端按物理下限择优判真伪，宁显示「—」不给假数。
+for d in /sys/class/powercap/intel-rapl:[0-9]*/; do
+  e=$(cat "${{d}}energy_uj" 2>/dev/null)
+  [ -n "$e" ] && echo "D $(basename $d) $e $(cat ${{d}}max_energy_range_uj 2>/dev/null)"
 done
-echo "RANGE $(cat /sys/class/powercap/intel-rapl:0/max_energy_range_uj 2>/dev/null)"
 echo "LIMIT $(cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null)"
 echo ==MEM==
 grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|^Cached|SwapTotal|SwapFree)' /proc/meminfo
@@ -206,12 +207,13 @@ echo ==CUDA==
 nvidia-smi 2>/dev/null | sed -n 3p
 echo ==MEMDMID==
 # 内存条明细（dmidecode，root 才能读完整 SMBIOS）：S<槽位号>|字段: 值
-# 只留实插槽（Size: No Module Installed 整槽丢弃）；型号/编号/位宽用于卡片展示
+# 全部槽位保留（含 Size: No Module Installed 空槽）：卡片按「槽位全展示、空槽
+# 只标未插」呈现内存拓扑；型号/编号/位宽用于展示
 dmidecode -t memory 2>/dev/null | awk '
 /^Memory Device/ { s++; next }
 /^[ \t]+(Size|Type|Speed|Manufacturer|Locator|Form Factor|Part Number|Serial Number|Data Width|Configured Memory (Clock )?Speed):/ && s {
   f = $0; sub(/[ \t]+$/, "", f); sub(/^[ \t]+/, "", f);
-  if (f != "Size: No Module Installed") print "S" s "|" f
+  print "S" s "|" f
 }'
 echo ==END==
 """
@@ -280,6 +282,27 @@ def parse_smi_cuda(section: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# 显存位宽（bit）按公开规格查表；表外型号理论带宽显示「—」，不猜。
+# 匹配顺序：带后缀的变体必须排在其基础型号之前（"2080 ti" 先于 "2080"）。
+_GPU_BUS_BITS = (
+    ("3090", 384), ("3080 ti", 384), ("3080", 320), ("3070 ti", 256), ("3070", 256),
+    ("3060 ti", 256), ("3060", 192), ("3050", 128),
+    ("4090", 384), ("4080 super", 256), ("4080", 256), ("4070 ti super", 192),
+    ("4070 ti", 192), ("4070 super", 192), ("4070", 192), ("4060 ti", 128), ("4060", 128),
+    ("2080 ti", 352), ("2080 super", 256), ("2080", 320), ("2070 super", 256),
+    ("2070", 256), ("2060 super", 256), ("2060", 192),
+    ("1080 ti", 352), ("1080", 256), ("1070", 256),
+)
+
+
+def _gpu_bus_bits(name: str) -> Optional[int]:
+    n = (name or "").lower()
+    for key, bits in _GPU_BUS_BITS:
+        if key in n:
+            return bits
+    return None
+
+
 def parse_gpu(section: str) -> List[Dict[str, Any]]:
     gpus = []
     for line in section.splitlines():
@@ -312,8 +335,17 @@ def parse_gpu(section: str) -> List[Dict[str, Any]]:
             "ecc_corrected": _i(parts[18]),
             "ecc_uncorrected": _i(parts[19]),
             "throttle": _parse_throttle(parts[20]),
+            "mem_clock_max_mhz": _i(parts[21]) if len(parts) > 21 else None,
             "apps": [],
         })
+    for g in gpus:
+        # 理论显存带宽 = 有效显存时钟(MT/s) × 位宽 / 8。nvidia-smi 的 mem clock 是
+        # DDR 实钟，有效值 = 2×（ai 实测 3080 max 9501→19002 MT/s×320/8=760 ✓；
+        # 2080 Ti 7000→14000×352/8=616 ✓）。必须用 clocks.max.memory：
+        # 空闲 clocks.current.memory 会掉到 405 MHz（P8），按它算出 16 GB/s 垃圾。
+        bits = _gpu_bus_bits(g["name"])
+        mc = g.get("mem_clock_max_mhz")
+        g["bw_theoretical_gbps"] = round(2.0 * mc * bits / 8.0 / 1000.0, 1) if bits and mc else None
     return gpus
 
 
@@ -464,33 +496,39 @@ def parse_cpu_temp(section: str) -> Dict[str, object]:
     return {"package": package, "cores": cores}
 
 
-def parse_rapl(section: str) -> Dict[str, Optional[float]]:
-    """==RAPL== 段：裸数行=各 package 域 energy_uj（求和），RANGE=计数器回绕范围 µJ，LIMIT=package 功耗限制 µW。"""
-    total_uj: Optional[float] = None
-    range_uj: Optional[float] = None
+def parse_rapl(section: str) -> Dict[str, object]:
+    """==RAPL== 段：`D <dev> <energy_uj> <range_uj>` 每能量域一行；LIMIT=package 功耗限制 µW。
+
+    按层级分两组：pkg=package 域（intel-rapl:N），sub=子域（intel-rapl:N:M）。
+    多 socket 时各域独立差分，由 poller 求和/择优。"""
+    pkg: list = []
+    sub: list = []
     limit_w: Optional[float] = None
     for line in section.splitlines():
         line = line.strip()
         if not line:
             continue
-        if line.startswith("RANGE "):
-            range_uj = _f(line[6:].strip())
-        elif line.startswith("LIMIT "):
+        if line.startswith("LIMIT "):
             uw = _f(line[6:].strip())
             limit_w = uw / 1e6 if uw is not None else None
-        else:
-            e = _f(line)
-            if e is not None:
-                total_uj = e if total_uj is None else total_uj + e
-    return {"energy_uj": total_uj, "range_uj": range_uj, "limit_w": limit_w}
+        elif line.startswith("D "):
+            p = line.split()
+            if len(p) < 3:
+                continue
+            e = _f(p[2])
+            if e is None:
+                continue
+            r = _f(p[3]) if len(p) > 3 else None
+            (sub if p[1].count(":") >= 2 else pkg).append((p[1], e, r))
+    return {"pkg": pkg, "sub": sub, "limit_w": limit_w}
 
 
 def parse_memdmi(section: str) -> Dict[str, object]:
     """==MEMDMID== 段：行格式 `S<槽位号>|字段: 值`。
 
-    返回 {"dimms": [{index, locator, size, type, speed, configured_speed, manufacturer, form}],
-          "channels": 启发式通道数, "summary": 展示摘要文本}。
-    空槽（无 Size 字段）被丢弃——只有实插条目的槽位会进入 dimms。
+    返回 {"dimms": [{locator, size, type, speed, configured_speed, manufacturer,
+          form, empty}...全部槽位], "channels": 启发式通道数, "summary": 展示摘要文本}。
+    空槽保留并标 empty=True（展示全拓扑）；通道/带宽/摘要统计只算实插。
     """
     slots: Dict[int, Dict[str, str]] = {}
     for line in section.splitlines():
@@ -528,18 +566,27 @@ def parse_memdmi(section: str) -> Dict[str, object]:
             slot["form"] = v
         elif k == "Locator":
             slot["locator"] = v
-    dimms = [d for d in (slots.get(i) for i in sorted(slots)) if d and d.get("size")]
-    populated = len(dimms)
-    if populated == 0:
+    dimms: list = []
+    populated: list = []
+    for i in sorted(slots):
+        d = slots[i]
+        if not d:
+            continue
+        d["empty"] = (not d.get("size")) or d["size"] == "No Module Installed"
+        dimms.append(d)
+        if not d["empty"]:
+            populated.append(d)
+    n_pop = len(populated)
+    if n_pop == 0:
         channels: Optional[int] = None
         summary = "未读取到内存条信息（dmidecode 不可用或无权限）"
     else:
         # 通道数启发式：x86 上 DIMM 按通道对插，偶数槽即双/四通道（非严格，VM 里可能失真）
-        channels = 1 if populated == 1 else (2 if populated == 2 else 4 if populated >= 4 else None)
-        types = sorted({d.get("type") for d in dimms if d.get("type") and d["type"] != "Unknown"})
-        speeds = sorted({d.get("configured_speed") or d.get("speed") for d in dimms if d.get("configured_speed") or d.get("speed")})
-        mfrs = sorted({d.get("manufacturer") for d in dimms if d.get("manufacturer") and d["manufacturer"] != "Unknown"})
-        total_size = " + ".join(d["size"] for d in dimms)
+        channels = 1 if n_pop == 1 else (2 if n_pop == 2 else 4 if n_pop >= 4 else None)
+        types = sorted({d.get("type") for d in populated if d.get("type") and d["type"] != "Unknown"})
+        speeds = sorted({d.get("configured_speed") or d.get("speed") for d in populated if d.get("configured_speed") or d.get("speed")})
+        mfrs = sorted({d.get("manufacturer") for d in populated if d.get("manufacturer") and d["manufacturer"] != "Unknown"})
+        total_size = " + ".join(d["size"] for d in populated)
         bits = []
         if types:
             bits.append("/".join(types))
@@ -547,11 +594,11 @@ def parse_memdmi(section: str) -> Dict[str, object]:
             bits.append(speeds[-1])
         if mfrs:
             bits.append(mfrs[0] + (" 等" if len(mfrs) > 1 else ""))
-        summary = "%d 条实插（%s）" % (populated, total_size)
+        summary = "%d 条实插（%s）" % (n_pop, total_size)
         if bits:
             summary += " · " + " · ".join(bits)
     return {"dimms": dimms, "channels": channels, "summary": summary,
-            "bandwidth_gbps": _mem_bandwidth(dimms, channels)}
+            "bandwidth_gbps": _mem_bandwidth(populated, channels)}
 
 
 def _mem_bandwidth(dimms, channels):
@@ -1000,10 +1047,25 @@ class SshPoller:
         if ct["cores"]:
             cpu["temp_cores"] = ct["cores"]
         rp = parse_rapl(sec.get("RAPL", ""))
-        if rp["energy_uj"] is not None:
-            w = self.diff.energy_watts("rapl:%s" % self.host_id, ts, rp["energy_uj"], rp["range_uj"])
-            if w is not None:
-                cpu["power_w"] = w
+        # 各域差分求和成候选；防呆：package 计数器冻结（E5 v4 实锤：40 核满载
+        # 显示 1W）时读数远低于物理下限，判不可信 → None（前端显示「—」）。
+        usage = cpu.get("usage_pct") or 0.0
+        cores = int(cpu.get("cores") or 0)
+        if usage < 30:
+            # 空闲下限按核数：40 核服务器 package 不可能 <4W（E5 v4 冻结计数器
+            # 空闲就报 0.8~2W）；12 核桌面下限 1.2W，tvai 实测空闲 8.3W 不受影响
+            floor_w = min(5.0, max(0.5, cores * 0.1))
+        else:
+            floor_w = max(1.0, cores * 0.15 * usage / 100.0)
+        cands: list = []
+        for group in (rp["pkg"], rp["sub"]):
+            ws = [self.diff.energy_watts("rapl:%s:%s" % (self.host_id, dev), ts, e, r)
+                  for dev, e, r in group]
+            known = [w for w in ws if w is not None]
+            if known:
+                cands.append(sum(known))
+        cands = [w for w in cands if w >= floor_w]
+        cpu["power_w"] = round(max(cands), 1) if cands else None
         if rp["limit_w"] is not None:
             cpu["power_limit_w"] = rp["limit_w"]
         # 电压：hwmon 有 in*_input 才有（消费级主板普遍不暴露 Vcore，无传感器则无此字段）

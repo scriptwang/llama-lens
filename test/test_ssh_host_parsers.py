@@ -8,7 +8,7 @@ from backend.pollers.ssh_host import (
 )
 
 GPU_LINE = ("0, NVIDIA GeForce RTX 3080, 550.54.15, 10240, 8000, 2240, 95, 80, "
-            "72, 250.5, 350.0, 45, 1440, 9750, 3, 11, P0, 80, 100, 0, Not Active")
+            "72, 250.5, 350.0, 45, 1440, 405, 3, 11, P0, 80, 100, 0, Not Active, 9501")
 
 
 def test_split_sections():
@@ -30,8 +30,21 @@ def test_parse_gpu():
     assert g["fan_pct"] == 45
     assert g["throttle"] == 0
     assert g["apps"] == []
+    # 理论显存带宽用 clocks.max.memory（末列 9501）：DDR 实钟 2× → 19002 MT/s×320/8
+    # = 760.1 GB/s；current 405 是空闲 P8 档，用它算会得 16 GB/s 垃圾（线上实锤）
+    assert g["mem_clock_mhz"] == 405
+    assert g["mem_clock_max_mhz"] == 9501
+    assert g["bw_theoretical_gbps"] == 760.1
     assert parse_gpu("") == []
     assert parse_gpu("short, line") == []
+
+
+def test_parse_gpu_bw_theoretical_2080ti_and_unknown():
+    line = GPU_LINE.replace("RTX 3080", "RTX 2080 Ti").replace("9501", "7000")
+    g = parse_gpu(line)[0]
+    assert g["bw_theoretical_gbps"] == 616.0     # 2×7000 × 352 ÷ 8（2080 Ti 实机 max 档）
+    unk = parse_gpu(GPU_LINE.replace("RTX 3080", "RTX 9999"))[0]
+    assert unk["bw_theoretical_gbps"] is None    # 表外型号不猜
 
 
 def test_parse_throttle():
@@ -190,22 +203,26 @@ def test_parse_cpu_temp_empty():
 
 
 def test_parse_rapl():
-    out = parse_rapl("1000000000\nRANGE 2147483648\nLIMIT 65000000\n")
-    assert out["energy_uj"] == 1000000000.0
-    assert out["range_uj"] == 2147483648.0
+    out = parse_rapl("D intel-rapl:0 1000000000 2147483648\nLIMIT 65000000\n")
+    assert out["pkg"] == [("intel-rapl:0", 1000000000.0, 2147483648.0)]
+    assert out["sub"] == []
     assert out["limit_w"] == 65.0
 
 
-def test_parse_rapl_multi_socket_sums_energy():
-    out = parse_rapl("100\n200\nRANGE 999\nLIMIT 1000\n")
-    assert out["energy_uj"] == 300.0
+def test_parse_rapl_multi_socket_and_subdomains():
+    # package 域（intel-rapl:N）与子域（intel-rapl:N:M）分组；多 socket 各自成条
+    out = parse_rapl(
+        "D intel-rapl:0 100 999\nD intel-rapl:1 200 999\nD intel-rapl:0:0 50 999\nLIMIT 1000\n")
+    assert [d[0] for d in out["pkg"]] == ["intel-rapl:0", "intel-rapl:1"]
+    assert [d[0] for d in out["sub"]] == ["intel-rapl:0:0"]
+    assert out["limit_w"] == 0.001
 
 
 def test_parse_rapl_empty_lines_tolerated():
-    # 无 RAPL 的平台：只有 RANGE/LIMIT 的空值行
-    out = parse_rapl("RANGE \nLIMIT \n")
-    assert out["energy_uj"] is None
-    assert out["range_uj"] is None
+    # 无 RAPL 的平台：LIMIT 空值行、无 D 行
+    out = parse_rapl("\nLIMIT \n")
+    assert out["pkg"] == []
+    assert out["sub"] == []
     assert out["limit_w"] is None
 
 
@@ -226,11 +243,16 @@ def test_parse_memdmi():
     assert d0["configured_speed"] == "2533 MT/s"
 
 
-def test_parse_memdmi_empty_slot_dropped():
-    # 只有 Size: No Module Installed 的槽位整槽丢弃（awk 已过滤，这里验证解析不残留）
-    out = parse_memdmi("S1|Type: Unknown\n")
-    assert out["dimms"] == []
-    assert out["channels"] is None
+def test_parse_memdmi_empty_slot_kept_and_marked():
+    # 空槽保留（卡片要展示全插槽拓扑），标 empty；通道/摘要只算实插
+    sec = ("S1|Size: No Module Installed\nS1|Type: Unknown\n"
+           "S2|Size: 32 GB\nS2|Type: DDR4\nS2|Speed: 2533 MT/s\nS2|Locator: DIMM_A1\n")
+    out = parse_memdmi(sec)
+    assert len(out["dimms"]) == 2
+    assert out["dimms"][0]["empty"] is True
+    assert out["dimms"][1]["empty"] is False
+    assert out["channels"] == 1
+    assert "1 条实插" in out["summary"]
 
 
 def test_parse_memdmi_empty_section():
@@ -314,3 +336,10 @@ def test_parse_memdmi_ecc_width_clamped_to_64():
     d = parse_memdmi(sec)
     assert d["channels"] == 4
     assert d["bandwidth_gbps"] == round(4 * 1333 * 64 / 8 / 1000.0, 1)  # 42.7
+
+
+def test_parse_gpu_bw_none_without_max_clock():
+    # 老驱动/旧查询没有 clocks.max.memory（21 列）：理论带宽 None，不拿空闲 current 凑数
+    g = parse_gpu(GPU_LINE.rsplit(", 9501", 1)[0])[0]
+    assert g["mem_clock_max_mhz"] is None
+    assert g["bw_theoretical_gbps"] is None

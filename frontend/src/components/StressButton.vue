@@ -3,7 +3,7 @@
     <el-icon style="margin-right:3px"><Lightning /></el-icon>{{ label }}
   </el-button>
   <el-button v-else size="small" type="danger" plain :loading="stopping" @click="onStop">
-    停止压测 · {{ remaining }}s
+    停止{{ verb }} · {{ remaining }}s
   </el-button>
 </template>
 
@@ -14,28 +14,35 @@ import { api } from '../api'
 
 const props = defineProps({
   hostId: { type: String, required: true },
-  kind: { type: String, required: true },  // 'cpu' | 'mem'
+  kind: { type: String, required: true },  // 'cpu' | 'memspeed' | 'vram'
   cores: { type: Number, default: 0 },     // CPU 压测话术用
-  availMb: { type: Number, default: 0 },   // 内存压测话术用（后端按 25% 封顶 24G 计算）
+  availMb: { type: Number, default: 0 },   // 预留：测速缓冲话术用
+  gpuIdx: { type: Number, default: 0 },    // vram 测速的卡序号
 })
 
-const label = computed(() => (props.kind === 'cpu' ? 'CPU 压测' : '内存压测'))
-const running = ref(null)   // 后端会话 {kind, pid, duration, end, remaining_s, summary}
+const isCpu = computed(() => props.kind === 'cpu')
+const isVram = computed(() => props.kind === 'vram')
+const label = computed(() => (isCpu.value ? 'CPU 压测' : isVram.value ? '显存测速' : '内存测速'))
+const verb = computed(() => (isCpu.value ? '压测' : '测速'))
+const running = ref(null)   // 后端会话 {kind, pid, duration, end, remaining_s, summary[, result]}
 const busy = ref(false)
 const stopping = ref(false)
 const remaining = ref(0)
+const reported = new Set()  // 已弹过测速结果的会话 pid（避免重复弹窗）
 let tick = null
 let refreshAt = 0
 
-const DURATION_DEFAULT = 60
+const defaultDuration = computed(() => (isCpu.value ? 60 : 10))
 
 function confirmText() {
-  if (props.kind === 'cpu') {
+  if (isCpu.value) {
     const n = props.cores || '全部'
     return `将占用该主机全部 ${n} 个 CPU 逻辑核，期间引擎推理性能会明显下降，到时自动结束。`
   }
-  const gb = Math.max(1, Math.min(24, Math.round((props.availMb || 4096) * 0.25 / 1024)))
-  return `将临时占用约 ${gb} GB 内存（可用内存的 25%，封顶 24 GB），可能挤占引擎运行内存，到时自动结束。`
+  if (isVram.value) {
+    return '调用驱动自带的 CUDA 做显存整块互拷（零安装），测显存实际带宽；缓冲约占空闲显存 30%，到时自动结束。注意：会短时挤占显存，引擎正在推理时可能 OOM，建议空闲时测。结果写入卡片「显存带宽」实测值。'
+  }
+  return '并发整块拷贝测内存实际带宽（缓冲约占可用内存 25%，到时自动结束），结果写入卡片「带宽」行的实测值。'
 }
 
 async function refresh() {
@@ -43,8 +50,16 @@ async function refresh() {
     const st = await api.stressStatus(props.hostId)
     const r = st.running
     if (r && r.kind === props.kind) {
-      running.value = r
-      remaining.value = r.remaining_s
+      if (r.running) {
+        running.value = r
+        remaining.value = r.remaining_s
+      } else {
+        running.value = null
+        if (r.result && r.result.gbps != null && !reported.has(r.pid)) {
+          reported.add(r.pid)
+          ElMessage.success(`${isVram.value ? '显存' : '内存'}测速 ≈ ${r.result.gbps} GB/s（${r.summary}）`)
+        }
+      }
     } else {
       running.value = null
     }
@@ -54,21 +69,21 @@ async function refresh() {
 async function onStart() {
   if (busy.value) return
   busy.value = true
-  let duration = DURATION_DEFAULT
+  let duration = defaultDuration.value
   try {
     const { value } = await ElMessageBox.prompt(
-      `${confirmText()}\n\n压测时长（5-600 秒，默认 60）：`, '压测时长', {
-        confirmButtonText: '开始压测',
+      `${confirmText()}\n\n${verb.value}时长（5-600 秒，默认 ${defaultDuration.value}）：`, `${verb.value}时长`, {
+        confirmButtonText: '开始',
         cancelButtonText: '取消',
-        inputValue: String(DURATION_DEFAULT),
+        inputValue: String(defaultDuration.value),
         inputPattern: /^\d+$/,
         inputErrorMessage: '请输入整数秒',
       })
-    duration = Math.max(5, Math.min(600, parseInt(value) || DURATION_DEFAULT))
+    duration = Math.max(5, Math.min(600, parseInt(value) || defaultDuration.value))
   } catch { return } // 取消
   busy.value = false
   try {
-    await api.stressStart(props.hostId, { kind: props.kind, duration_s: duration })
+    await api.stressStart(props.hostId, { kind: props.kind, duration_s: duration, gpu: props.gpuIdx })
     ElMessage.success(`${label.value}已开始（${duration}s）`)
     await refresh()
   } catch (e) {
@@ -81,7 +96,7 @@ async function onStop() {
   stopping.value = true
   try {
     await api.stressStop(props.hostId)
-    ElMessage.success('已停止压测')
+    ElMessage.success(`已停止${verb.value}`)
     running.value = null
   } catch (e) {
     ElMessage.error(String((e && e.message) || e))

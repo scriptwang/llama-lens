@@ -9,6 +9,7 @@
         </svg>
         GPU{{ gpu.index }} · {{ gpu.name || 'NVIDIA GPU' }}
       </span>
+      <StressButton v-if="hostId" :host-id="hostId" kind="vram" :gpu-idx="gpu.index ?? 0" />
     </div>
 
     <div class="gpu-body">
@@ -42,6 +43,14 @@
           <div class="kv"><span class="k">温度</span><span class="v mono" :class="tempLevelClass">{{ tempText }}°C</span></div>
           <div class="kv"><span class="k">显存温度</span><span class="v mono">{{ tempMemText }}<template v-if="tempMemText !== '—'">°C</template></span></div>
           <div class="kv"><span class="k">功耗</span><span class="v mono">{{ powerText }} W</span></div>
+          <div class="kv" title="理论显存带宽 = 有效显存时钟 × 位宽 ÷ 8；位宽按公开规格查表，未收录型号显示 —">
+            <span class="k">显存带宽·理论</span>
+            <span class="v mono">{{ bwTheoreticalText }}</span>
+          </div>
+          <div class="kv" :title="bwTestTitle">
+            <span class="k">显存带宽·实测</span>
+            <span class="v mono" :class="{ 'dim': bwTestText === '未测' }">{{ bwTestText }}</span>
+          </div>
           <div class="kv"><span class="k">显存利用率</span><span class="v mono">{{ memUtilText }}</span></div>
           <div class="kv"><span class="k">风扇</span><span class="v mono">{{ fanText }}</span></div>
           <div class="kv"><span class="k">频率</span><span class="v mono">{{ clockText }}</span></div>
@@ -68,10 +77,28 @@
 <script setup>
 import { computed } from 'vue'
 import { fmtNum, alertOf } from '../utils'
+import StressButton from './StressButton.vue'
 
 const props = defineProps({
   gpu: { type: Object, required: true },
-  alerts: { type: Array, default: () => [] }
+  alerts: { type: Array, default: () => [] },
+  hostId: { type: String, default: '' }
+})
+
+const bwTheoreticalText = computed(() => {
+  const b = props.gpu.bw_theoretical_gbps
+  return b == null ? '—' : `${b} GB/s`
+})
+const bwTestText = computed(() => {
+  const st = props.gpu.speed_test
+  return st && st.gbps != null ? `${st.gbps} GB/s` : '未测'
+})
+const bwTestTitle = computed(() => {
+  const st = props.gpu.speed_test
+  if (!st || st.gbps == null) return '点右上「显存测速」跑一次 D2D 整块拷贝（零安装，走驱动自带 CUDA）'
+  const th = props.gpu.bw_theoretical_gbps
+  const pct = th ? `，约为理论值 ${(st.gbps / th * 100).toFixed(0)}%` : ''
+  return `${st.summary || '显存测速'} · ${st.at || ''}${pct}`
 })
 
 const idx = computed(() => props.gpu.index ?? 0)
@@ -189,7 +216,7 @@ const levelClass = computed(() => (cardLevel.value === 'danger' ? 'card-danger' 
 
 <style scoped>
 .gpu { padding: 12px 14px; }
-.gpu-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
+.gpu-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .gpu-name { font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; }
 .gpu-icon { width: 18px; height: 18px; color: var(--cyan); filter: drop-shadow(0 0 4px rgba(0, 229, 255, 0.5)); flex: none; }
 .gpu-body { display: flex; gap: 14px; align-items: center; }

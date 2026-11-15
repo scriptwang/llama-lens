@@ -4,7 +4,7 @@
       <span class="panel-title">内存</span>
       <span class="head-right">
         <span class="mono dim small">{{ fmtNum(totalMb, 0) }} MB 总量</span>
-        <StressButton v-if="hostId" :host-id="hostId" kind="mem" :avail-mb="mem.available_mb || 0" />
+        <StressButton v-if="hostId" :host-id="hostId" kind="memspeed" :avail-mb="mem.available_mb || 0" />
       </span>
     </div>
 
@@ -23,21 +23,33 @@
       <div class="kv"><span class="k">Swap</span><span class="v mono">{{ swapText }}</span></div>
     </div>
 
-    <template v-if="dmi && populated">
+    <template v-if="dmi && dimms.length">
       <div class="kv-row dmi-row">
         <div class="kv"><span class="k">规格</span><span class="v mono">{{ specText }}</span></div>
-        <div class="kv" :title="'Configured=当前实际运行档位，Speed=SPD 额定档位（额定高于实际说明被降频）'"><span class="k">速度</span><span class="v mono">{{ speedText }}</span></div>
+        <div class="kv" title="实际运行档位 / SPD 额定档位；两者不同说明降档运行（部分 BIOS 会把额定档写成实际档，此时两值相同）"><span class="k">速度</span><span class="v mono" :class="{ warn: downclocked }">{{ speedText }}</span></div>
         <div class="kv" title="按实插条数推断（2 条=双通道 / 4 条=四通道），非严格检测"><span class="k">通道</span><span class="v mono">{{ channelText }}</span></div>
-        <div class="kv" title="SMBIOS 理论峰值 = 通道数 × 有效频率 × 位宽/8，非实测带宽"><span class="k">带宽</span><span class="v mono">{{ bwText }}</span></div>
-        <div class="kv"><span class="k">插槽</span><span class="v mono">{{ populated }} 条实插</span></div>
-        <div class="kv"><span class="k">厂商</span><span class="v mono">{{ mfrText }}</span></div>
+        <div class="kv" title="插槽占用情况（含空槽）"><span class="k">插槽</span><span class="v mono">{{ populated }}/{{ slotsTotal }}</span></div>
+        <div class="kv" title="理论峰值 = 通道数 × 速度 × 位宽 ÷ 8，是硬件上限，实际达不到这个数"><span class="k">理论带宽</span><span class="v mono">{{ bwText }}</span></div>
+        <div class="kv" :title="stTitle"><span class="k">实测带宽</span><span class="v mono" :class="{ dim: !st }">{{ stText }}</span></div>
       </div>
       <div class="dimms small mono">
-        <div v-for="(d, i) in dimms" :key="i" class="dimm-line" :title="dimmTitle(d)">
-          <span class="dim">{{ d.locator || ('槽' + (i + 1)) }}</span>
-          <span>{{ d.size }}</span>
-          <span v-if="d.part" class="part">{{ d.part }}</span>
-          <span v-if="d.serial" class="dim">SN {{ d.serial }}</span>
+        <div class="dimm-line head">
+          <span>槽位</span><span>容量</span><span>品牌</span><span>型号</span><span>额定</span><span>实际</span><span>编号</span>
+        </div>
+        <div v-for="(d, i) in dimms" :key="i" class="dimm-line" :class="{ empty: d.empty }" :title="d.empty ? '空槽（未插内存条）' : dimmTitle(d)">
+          <template v-if="!d.empty">
+            <span class="dim">{{ shortSlot(d, i) }}</span>
+            <span>{{ d.size }}</span>
+            <span>{{ d.manufacturer || '—' }}</span>
+            <span class="part">{{ d.part || '—' }}</span>
+            <span class="dim">{{ spdNum(d.speed) }}</span>
+            <span :class="{ warn: d.configured_speed && spdNum(d.configured_speed) < spdNum(d.speed) }">{{ spdNum(d.configured_speed) }}</span>
+            <span class="dim sn">{{ d.serial || '—' }}</span>
+          </template>
+          <template v-else>
+            <span class="dim">{{ shortSlot(d, i) }}</span>
+            <span class="no">未插</span><span></span><span></span><span></span><span></span><span></span>
+          </template>
         </div>
       </div>
     </template>
@@ -72,17 +84,22 @@ const swapText = computed(() => {
 // 内存条明细（后端 dmidecode 静态采集，mem.dmi = {dimms, channels, summary}）
 const dmi = computed(() => props.mem.dmi || null)
 const dimms = computed(() => (dmi.value ? dmi.value.dimms || [] : []))
-const populated = computed(() => dimms.value.length)
+// 空槽也在 dimms 里（展示全拓扑）；统计口径只算实插
+const populated = computed(() => dimms.value.filter((d) => !d.empty).length)
+const slotsTotal = computed(() => dimms.value.length)
+const popDimms = computed(() => dimms.value.filter((d) => !d.empty))
 const specText = computed(() => {
-  const types = [...new Set(dimms.value.map((d) => d.type).filter((x) => x && x !== 'Unknown'))]
+  const types = [...new Set(popDimms.value.map((d) => d.type).filter((x) => x && x !== 'Unknown'))]
   return types.join(' / ') || '—'
 })
 // 速度：Configured=实际运行档位，Speed=SPD 额定；两值不同即「降频运行」
+const downclocked = computed(() => popDimms.value.some((d) =>
+  d.configured_speed && spdNum(d.configured_speed) < spdNum(d.speed)))
 const speedText = computed(() => {
   const num = (s) => parseInt(s) || 0
   const best = (arr) => (arr.length ? arr.reduce((a, b) => (num(a) >= num(b) ? a : b)) : '')
-  const cfg = best(dimms.value.map((d) => d.configured_speed).filter(Boolean))
-  const rated = best(dimms.value.map((d) => d.speed).filter(Boolean))
+  const cfg = best(popDimms.value.map((d) => d.configured_speed).filter((s) => spdNum(s) !== '—'))
+  const rated = best(popDimms.value.map((d) => d.speed).filter((s) => spdNum(s) !== '—'))
   if (!cfg && !rated) return '—'
   if (!cfg || cfg === rated) return rated || cfg
   return `实际 ${cfg} / 额定 ${rated}`
@@ -91,6 +108,16 @@ const bwText = computed(() => {
   const bw = dmi.value ? dmi.value.bandwidth_gbps : null
   return bw != null ? '≈ ' + bw + ' GB/s' : '—'
 })
+// 实测带宽（右上角【内存测速】跑完写回，data/memspeed 持久，面板重启不丢）
+const st = computed(() => props.mem.speed_test || null)
+const stText = computed(() => (st.value && st.value.gbps != null ? st.value.gbps + ' GB/s' : '未测'))
+const stTitle = computed(() => {
+  if (!st.value || st.value.gbps == null) return '点右上角【内存测速】实测本机内存带宽（约 10 秒，免安装）'
+  const t = new Date(st.value.at * 1000)
+  const when = `${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')} `
+    + `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`
+  return `python3 并发整块拷贝实测（${st.value.workers || '?'} 并发 × ${st.value.mb || '?'} MB，${st.value.duration || '?'}s，${when}）；理论值是硬件上限，实测通常为其 6-8 成`
+})
 const channelText = computed(() => {
   const c = dmi.value ? dmi.value.channels : null
   if (c === 1) return '单通道'
@@ -98,13 +125,25 @@ const channelText = computed(() => {
   if (c === 4) return '四通道'
   return '—'
 })
-const mfrText = computed(() => {
-  const m = [...new Set(dimms.value.map((d) => d.manufacturer).filter((x) => x && x !== 'Unknown'))]
-  return m.length ? m.join(' / ') : '—'
-})
+// 每根内存条的展示：槽位用短名（SMBIOS 原始名放悬停），频率额定/实际分列
+const spdNum = (v) => {
+  const n = parseInt(v)
+  return n || '—'
+}
+const shortSlot = (d, i) => {
+  const l = d.locator || ''
+  let m = l.match(/^Controller(\d+)-Channel([A-Za-z]+)-DIMM(\d+)$/)
+  if (m) return `Ch${m[1]}-${m[2]}${m[3]}`
+  m = l.match(/^DIMM[_-]?(\w+)$/)
+  if (m) return m[1]
+  return l || '槽' + (i + 1)
+}
 const dimmTitle = (d) =>
-  [d.locator, d.size, d.type, d.configured_speed || d.speed, d.manufacturer,
-   d.part && ('型号 ' + d.part), d.serial && ('编号 ' + d.serial)].filter(Boolean).join(' · ')
+  [d.locator && ('槽位 ' + d.locator), d.size, d.type,
+   d.manufacturer && ('品牌 ' + d.manufacturer),
+   d.part && ('型号 ' + d.part),
+   d.speed && ('额定 ' + d.speed), d.configured_speed && ('实际 ' + d.configured_speed),
+   d.serial && ('编号 ' + d.serial)].filter(Boolean).join(' · ')
 
 const level = computed(() => {
   const a = (props.alerts || []).find((x) => x.metric === 'mem')
@@ -135,8 +174,21 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 .legend .sw.cache { background: rgba(0, 255, 157, 0.55); }
 .legend .sw.free { background: rgba(143, 163, 200, 0.25); }
 .kv-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
-.dimms { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
-.dimm-line { display: flex; gap: 10px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kv .v.warn { color: var(--amber); }
+.dimms { margin-top: 10px; display: flex; flex-direction: column; gap: 1px; }
+.dimm-line {
+  display: grid;
+  grid-template-columns: 66px 52px 84px minmax(0, 1fr) 58px 58px 82px;
+  gap: 0 10px;
+  padding: 1px 0;
+  color: var(--text);
+  white-space: nowrap;
+}
+.dimm-line > span { overflow: hidden; text-overflow: ellipsis; }
+.dimm-line.head { font-size: 9px; letter-spacing: 0.5px; color: var(--text-dim); opacity: 0.7; }
 .dimm-line .dim { color: var(--text-dim); }
 .dimm-line .part { color: var(--cyan); }
+.dimm-line .warn { color: var(--amber); }
+.dimm-line.empty { opacity: 0.5; }
+.dimm-line .no { color: var(--text-faint); }
 </style>

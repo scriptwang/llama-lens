@@ -131,7 +131,12 @@ async def panel_health(request: Request):
 @router.get("/hosts/{host_id}/overview")
 async def host_overview(request: Request, host_id: str,
                         user: str = Depends(get_current_user)):
-    return _monitor(request, host_id).snapshot()
+    mon = _monitor(request, host_id)
+    snap = mon.snapshot()
+    # 测速结果注入（真实形状在 host_metrics 下；与 monitor 快照同一函数，幂等）
+    hm = snap.get("host_metrics") if isinstance(snap.get("host_metrics"), dict) else snap
+    stress_mod.attach_results(mon.cfg.id, hm)
+    return snap
 
 
 @router.get("/hosts/{host_id}/tasks")
@@ -213,12 +218,13 @@ async def host_events(request: Request, host_id: str,
 
 
 # ---------------------------------------------------------------------------
-# 压测（CPU/内存，stress-ng）。详见 backend/stress.py 的设计要点。
+# CPU 压测 / 内存测速（纯 python3 免安装）。详见 backend/stress.py 的设计要点。
 # ---------------------------------------------------------------------------
 
 class StressStartReq(BaseModel):
-    kind: str                       # "cpu" | "mem"
+    kind: str                       # "cpu" | "memspeed" | "vram"
     duration_s: int = 60            # 5-600 秒
+    gpu: int = 0                    # vram 测速的卡序号
 
 
 def _raise_stress(e: stress_mod.StressError) -> None:
@@ -230,13 +236,13 @@ async def stress_status(request: Request, host_id: str,
                         user: str = Depends(get_current_user)):
     mon = _monitor(request, host_id)
     if not mon.ssh_poller.metrics.get("reachable"):
-        # SSH 断着时别为探测 stress-ng 主动重连（探测会触发 ensure_connected）
+        # SSH 断着时别为探测 python3 主动重连（探测会触发 ensure_connected）
         return {"available": None, "running": stress_mod.status(mon)}
     try:
         avail = await stress_mod.available(mon)
     except Exception:
         avail = None
-    return {"available": avail, "running": stress_mod.status(mon)}
+    return {"available": avail, "running": await stress_mod.status_async(mon)}
 
 
 @router.post("/hosts/{host_id}/sys-stress/start")
@@ -244,7 +250,7 @@ async def stress_start(request: Request, host_id: str, body: StressStartReq,
                        user: str = Depends(get_current_user)):
     mon = _monitor(request, host_id)
     try:
-        return await stress_mod.start(mon, body.kind, body.duration_s)
+        return await stress_mod.start(mon, body.kind, body.duration_s, body.gpu)
     except stress_mod.StressError as e:
         _raise_stress(e)
 

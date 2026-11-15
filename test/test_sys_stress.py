@@ -29,12 +29,24 @@ def test_build_cpu_cmd():
     assert "stress-ng" not in cmd
 
 
-def test_build_mem_cmd():
-    cmd = stress_mod.build_mem_cmd(120, 2, 8)
+def test_build_mem_speed_cmd():
+    cmd = stress_mod.build_mem_speed_cmd(10, 4, 128)
+    assert cmd.startswith("setsid nohup timeout 25 python3 -c ")
+    assert "> /tmp/llmlens-memspeed.out" in cmd   # 结果写文件供面板回收
     script = shlex.split(cmd)[6]
-    assert "bytearray" in script
-    assert "W = max(1, 2)" in script
-    assert "8 // W" in script  # 每 worker 分到 8//2=4 GB
+    assert "b[:] = a" in script                   # 整块 copy（读+写）
+    assert "W = max(1, 4)" in script
+    assert "MB = max(16, 128)" in script
+    assert "print('RESULT'" in script
+    assert "stress-ng" not in cmd
+
+
+def test_parse_mem_speed():
+    assert stress_mod.parse_mem_speed("") is None
+    assert stress_mod.parse_mem_speed("garbage") is None
+    assert stress_mod.parse_mem_speed("RESULT 0 5") is None
+    r = stress_mod.parse_mem_speed("RESULT 4294967296 4.0\n")
+    assert r == {"gbps": 1.1}     # 4 GiB / 4s = 1.074 GB/s（10 进制口径）
 
 
 def test_mem_plan_clamped():
@@ -59,6 +71,10 @@ class StressSsh:
             return "yes" if self.has_py else ""
         if "setsid nohup" in cmd:
             return "12345\n"
+        if "llmlens-memspeed.out" in cmd:
+            return getattr(self, "speed_out", "RESULT 4294967296 4.0\n")
+        if "llmlens-vramspeed.out" in cmd:
+            return getattr(self, "vram_out", "RESULT 8589934592 8.0\n")
         if cmd.startswith("kill"):
             return None
         return ""
@@ -74,6 +90,10 @@ class StressMon:
                      "mem": {"available_mb": 8192}},
             ssh=self.ssh)
 
+    def snapshot(self):
+        return {"mid": self.cfg.id, "mem": {"total_mb": 8192},
+                "gpu": {"gpus": [{"index": 0}, {"index": 1}]}}
+
 
 class FakeRegistry:
     def __init__(self, mons):
@@ -88,6 +108,8 @@ def client(tmp_path, monkeypatch):
     stress_mod.sessions.clear()
     stress_mod._available_cache.clear()
     monkeypatch.setattr(ctl_config.settings, "auth_enabled", False)
+    monkeypatch.setattr(stress_mod, "_RESULT_DIR", str(tmp_path / "memspeed"))
+    monkeypatch.setattr(stress_mod, "_VRAM_RESULT_DIR", str(tmp_path / "vramspeed"))
     app = create_app(str(tmp_path))
     c = TestClient(app)
     c.__enter__()
@@ -125,11 +147,19 @@ def test_start_cpu_success(client):
     assert "range(12)" in client._mons["h1"].ssh.commands[-1]
 
 
-def test_start_mem_uses_25pct_available(client):
-    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "mem", "duration_s": 60})
+def test_start_memspeed_sizing(client):
+    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "memspeed", "duration_s": 10})
     assert r.status_code == 200
-    # 8192 MB 可用 × 25% = 2 GB
-    assert "2 // W" in client._mons["h1"].ssh.commands[-1]
+    # 12 核 → 并发封顶 8；8192MB×25%=2GB 预算 → 每块 2048/(2×8)=128 MB（源+目标）
+    cmd = client._mons["h1"].ssh.commands[-1]
+    assert "W = max(1, 8)" in cmd and "MB = max(16, 128)" in cmd
+    assert r.json()["summary"].startswith("内存测速 8 并发")
+
+
+def test_start_kind_mem_rejected(client):
+    # 旧的内存压测 kind 已退役（内存只测速不压测）
+    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "mem", "duration_s": 30})
+    assert r.status_code == 400
 
 
 def test_start_rejects_bad_duration(client):
@@ -157,9 +187,9 @@ def test_install_route_gone(client):
 
 def test_start_blocked_while_running(client):
     client.post("/api/hosts/h1/sys-stress/start", json={"kind": "cpu", "duration_s": 30})
-    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "mem", "duration_s": 30})
+    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "memspeed", "duration_s": 30})
     assert r.status_code == 409
-    assert "已有压测" in r.json()["detail"]
+    assert "已有压测/测速" in r.json()["detail"]
 
 
 def test_stop(client):
@@ -173,3 +203,80 @@ def test_stop(client):
 
 def test_stop_without_session_404(client):
     assert client.post("/api/hosts/h1/sys-stress/stop").status_code == 404
+
+
+def test_memspeed_result_flow_and_persistence(client):
+    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "memspeed", "duration_s": 5})
+    assert r.status_code == 200
+    sess = stress_mod.sessions["h1"]
+    sess["end"] = __import__("time").time() - 1   # 模拟已到点
+    body = client.get("/api/hosts/h1/sys-stress").json()["running"]
+    assert body["running"] is False
+    assert body["result"] == {"gbps": 1.1}
+    # 持久化：重启面板后 overview 仍带上次实测带宽
+    assert stress_mod.last_result("h1")["gbps"] == 1.1
+    ov = client.get("/api/hosts/h1/overview").json()
+    assert ov["mem"]["speed_test"]["gbps"] == 1.1
+
+
+def test_memspeed_result_missing_after_window(client):
+    client.post("/api/hosts/h1/sys-stress/start", json={"kind": "memspeed", "duration_s": 5})
+    sess = stress_mod.sessions["h1"]
+    now = __import__("time").time()
+    sess["end"] = now - (stress_mod.RESULT_LATE_S + 5)
+    client._mons["h1"].ssh.speed_out = ""          # 结果文件空（被杀/失败）
+    body = client.get("/api/hosts/h1/sys-stress").json()["running"]
+    assert body["running"] is False and body.get("result") is None
+    cats = [c for c in client._mons["h1"].ssh.commands if c.startswith("cat")]
+    client.get("/api/hosts/h1/sys-stress")
+    cats2 = [c for c in client._mons["h1"].ssh.commands if c.startswith("cat")]
+    assert len(cats) == 1 and len(cats2) == 1      # 过窗口后不再反复 cat
+
+
+def test_restart_allowed_after_natural_end(client):
+    """到点后 timeout 已杀进程，会话自动腾位——用户实报「第二次永远开不了」的根因。"""
+    client.post("/api/hosts/h1/sys-stress/start", json={"kind": "cpu", "duration_s": 30})
+    stress_mod.sessions["h1"]["end"] = __import__("time").time() - 5   # 模拟已到点
+    r = client.post("/api/hosts/h1/sys-stress/start", json={"kind": "cpu", "duration_s": 30})
+    assert r.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 显存测速（vram：ctypes→libcuda D2D 互拷，零安装；主机没有 torch，不可依赖）
+# ---------------------------------------------------------------------------
+
+def test_build_vram_cmd():
+    cmd = stress_mod.build_vram_cmd(10, 1)
+    assert cmd.startswith("setsid nohup timeout 25 python3 -c ")
+    assert "> /tmp/llmlens-vramspeed.out" in cmd
+    script = shlex.split(cmd)[6]
+    assert "libcuda.so" in script                       # 走驱动自带 CUDA
+    assert "cuMemcpyDtoDAsync" in script and "cuStreamSynchronize" in script
+    assert "byref(dev), 1)" in script                   # 按卡序号选卡
+    assert "time.time() + 10" in script
+    assert "torch" not in script
+
+
+def test_start_vram(client):
+    r = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "vram", "duration_s": 10, "gpu": 1})
+    assert r.status_code == 200
+    assert r.json()["summary"].startswith("显存测速 GPU1")
+    assert "byref(dev), 1)" in client._mons["h1"].ssh.commands[-1]
+    assert stress_mod.sessions["h1"]["gpu"] == 1
+
+
+def test_vram_result_per_gpu_persistence(client):
+    r = client.post("/api/hosts/h1/sys-stress/start",
+                    json={"kind": "vram", "duration_s": 5, "gpu": 1})
+    assert r.status_code == 200
+    sess = stress_mod.sessions["h1"]
+    sess["end"] = __import__("time").time() - 1   # 模拟已到点
+    body = client.get("/api/hosts/h1/sys-stress").json()["running"]
+    assert body["running"] is False
+    assert body["result"] == {"gbps": 1.1}        # 8 GiB/8s，与内存测速同口径
+    assert stress_mod.last_result("h1", kind="vram", gpu=1)["gbps"] == 1.1
+    assert stress_mod.last_result("h1", kind="vram", gpu=0) is None   # 每卡独立存档
+    ov = client.get("/api/hosts/h1/overview").json()
+    g1 = [g for g in ov["gpu"]["gpus"] if g["index"] == 1][0]
+    assert g1["speed_test"]["gbps"] == 1.1

@@ -311,6 +311,9 @@ class HostMonitor:
         if isinstance(host_metrics.get("process"), dict) and self.engine.process_flags:
             host_metrics["process"] = dict(host_metrics["process"])
             host_metrics["process"]["flags"] = self.engine.process_flags
+        # 上次内存/显存测速结果挂进快照（WS 与 REST 同一来源；函数内 import 防环）
+        from . import stress as _stress
+        _stress.attach_results(self.cfg.id, host_metrics)
 
         # 进程卡标题：表单没写死进程名时，用端口反查到的真实进程名，不猜 llama-server
         ident = hm.get("process_identity") or {}
