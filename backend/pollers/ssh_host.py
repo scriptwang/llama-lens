@@ -221,6 +221,9 @@ echo '==CORES=='
 grep -c '^processor' /proc/cpuinfo
 echo '==MHZ=='
 grep -m1 'cpu MHz' /proc/cpuinfo | awk '{print $4}'
+echo '==MICROCODE=='
+# 微码修订：lscpu 在不少发行版不打印这行，/proc/cpuinfo 恒有（root 亦无权限问题）
+grep -m1 -w microcode /proc/cpuinfo | awk '{print $3}'
 echo '==CUDA=='
 # CUDA 版本静态（驱动不升级不变）：一次性采集，避免每 2s 渲染整张 nvidia-smi 表
 nvidia-smi 2>/dev/null | sed -n 3p
@@ -234,6 +237,11 @@ dmidecode -t memory 2>/dev/null | awk '
   f = $0; sub(/[ \t]+$/, "", f); sub(/^[ \t]+/, "", f);
   print "S" s "|" f
 }'
+echo '==LSCPU=='
+# CPU 静态明细（lscpu，util-linux 自带零安装）：家族/型号/步进/微码/缓存/
+# 拓扑/指令集/虚拟化——CPU-Z「规格」页的关键项。LC_ALL=C 锁英文键名；
+# 只取所需行（Flags 一行全回传，Python 侧蒸馏成标签，metrics 不存原始串）。
+LC_ALL=C lscpu 2>/dev/null | grep -E '^(Architecture|Vendor ID|CPU family|Model:|Stepping|Microcode|Thread\(s\)|Core\(s\)|Socket\(s\)|L1d|L1i|L2 cache|L3 cache|Flags|Virtualization)'
 echo '==END=='
 """
 
@@ -728,6 +736,53 @@ def parse_cpu_voltage(section: str) -> Optional[float]:
     return None
 
 
+def parse_lscpu(section: str) -> Dict[str, Any]:
+    """==LSCPU== 段（LC_ALL=C lscpu 关键行）→ cpu 静态块。lscpu 缺失/段空返回
+    {}（不编造：界面按字段缺失隐藏对应行）。Flags 全量入库（cpu.flags）——
+    用户口径「写全」，界面逐位渲染不做挑选；仅虚拟化用 vmx/svm 兜底。"""
+    out: Dict[str, Any] = {}
+    flags: List[str] = []
+    for line in (section or "").splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip(), v.strip()
+        kl = k.lower()
+        if kl == "vendor id":
+            out["vendor"] = v
+        elif kl == "cpu family":
+            out["family"] = v
+        elif kl == "model":          # 注意：不是 Model name（已被 grep 排除）
+            out["cpumodel"] = v
+        elif kl == "stepping":
+            out["stepping"] = v
+        elif kl == "microcode":
+            out["microcode"] = v
+        elif kl == "architecture":
+            out["arch"] = v
+        elif kl == "virtualization":
+            out["virt"] = v
+        elif kl.startswith("thread(s)"):
+            out["threads_per_core"] = _i(v)
+        elif kl.startswith("core(s)"):
+            out["cores_per_socket"] = _i(v)
+        elif kl.startswith("socket"):
+            out["sockets"] = _i(v)
+        elif kl in ("l1d cache", "l1i cache", "l2 cache", "l3 cache"):
+            out.setdefault("cache", {})[kl.split()[0]] = v
+        elif kl == "flags":
+            flags = v.split()
+    if flags:
+        out["flags"] = flags
+        # 老/精简 lscpu 无 Virtualization 行时用 flags 兜底
+        if not out.get("virt"):
+            if "vmx" in flags:
+                out["virt"] = "VT-x"
+            elif "svm" in flags:
+                out["virt"] = "AMD-V"
+    return out
+
+
 # 虚拟接口前缀（docker 网桥/veth 等，避免流量重复计数）
 _NET_EXCLUDE_PREFIXES = ("docker", "br-", "veth", "virbr", "kube", "cni", "cali", "fla", "tun", "tap")
 
@@ -1065,6 +1120,12 @@ class SshPoller:
         cpu["model"] = sec.get("CPUMODEL", "").strip()
         cpu["cores"] = _i(sec.get("CORES", "").strip(), 0)
         cpu["mhz"] = _f(sec.get("MHZ", "").strip())
+        # CPU 静态明细（lscpu）：字段缺失就不写——界面按缺失隐藏对应行，不编造
+        for k, v in parse_lscpu(sec.get("LSCPU", "")).items():
+            if v not in (None, "", [], {}):
+                cpu[k] = v
+        if not cpu.get("microcode"):
+            cpu["microcode"] = sec.get("MICROCODE", "").strip()
         self._cuda_ver = parse_smi_cuda(sec.get("CUDA", ""))
         # 内存条明细（静态：换内存条/重装系统才会变）。
         # 存实例属性而不是直接写 metrics：_cycle 每周期用 parse_meminfo 整体重建 mem dict

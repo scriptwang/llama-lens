@@ -158,7 +158,7 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 </script>
 
 <style scoped>
-.panel { padding: 12px 16px; }
+.panel { padding: 12px 16px; display: flex; flex-direction: column; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
 .head-right { display: inline-flex; align-items: center; gap: 8px; }
 .panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; }
@@ -180,8 +180,11 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 .legend .sw.free { background: rgba(143, 163, 200, 0.25); }
 .kv-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
 .kv .v.warn { color: var(--amber); }
-.dimms { margin-top: 10px; display: flex; flex-direction: column; gap: 1px; }
+/* 内存条明细与 CPU 指令集滚动区成对策略：flex:1 吃掉卡片剩余高度、底边贴卡片底部；
+   行距 minmax(19px,1fr)——行数少摊开填满（不留底部空白），行数多固定 19px 出滚动条 */
+.dimms { margin-top: 10px; display: grid; grid-auto-rows: minmax(19px, 1fr); gap: 1px; flex: 1; min-height: 100px; overflow-y: auto; }
 .dimm-line {
+  align-items: center;
   display: grid;
   grid-template-columns: 66px 52px 84px minmax(0, 1fr) 58px 58px 82px;
   gap: 0 10px;

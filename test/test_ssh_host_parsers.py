@@ -2,7 +2,7 @@ from backend.pollers.ssh_host import (
     _gpu_bus_bits, _parse_throttle, parse_apps, parse_cpu_temp, parse_cpu_voltage,
     parse_cpufreq, parse_cpufreq_cores, parse_cpuidle,
     parse_df,
-    parse_diskstats, parse_gpu, parse_loadavg, parse_memdmi, parse_meminfo,
+    parse_diskstats, parse_gpu, parse_loadavg, parse_lscpu, parse_memdmi, parse_meminfo,
     parse_models, parse_netdev, parse_proc, parse_ps, parse_ps_ticks,
     parse_rapl, parse_service, parse_smi_cuda, parse_stat, parse_uptime,
     split_sections,
@@ -415,3 +415,46 @@ def test_gpu_bus_bits_blackwell():
     assert _gpu_bus_bits("NVIDIA GeForce RTX 5070") == 192
     assert _gpu_bus_bits("NVIDIA GeForce RTX 5060") == 128
     assert _gpu_bus_bits("NVIDIA GeForce RTX 4070 Ti") == 192   # 后缀匹配不被基础型号截胡
+
+
+LSCPU_12400F = """Architecture:                            x86_64
+Vendor ID:                               GenuineIntel
+CPU family:                              6
+Model:                                   151
+Thread(s) per core:                      2
+Core(s) per socket:                      6
+Socket(s):                               1
+Stepping:                                5
+Flags:                                   fpu vme de pse aes avx avx2 fma sse4_2 bmi2 vmx
+Virtualization:                          VT-x
+L1d cache:                               288 KiB (6 instances)
+L1i cache:                               192 KiB (6 instances)
+L2 cache:                                7.5 MiB (6 instances)
+L3 cache:                                18 MiB (1 instance)
+"""
+
+
+def test_parse_lscpu_static_and_flags_full():
+    r = parse_lscpu(LSCPU_12400F)
+    assert r["vendor"] == "GenuineIntel" and r["family"] == "6"
+    assert r["cpumodel"] == "151" and r["stepping"] == "5"
+    assert r["sockets"] == 1 and r["cores_per_socket"] == 6 and r["threads_per_core"] == 2
+    assert r["cache"]["l1d"] == "288 KiB (6 instances)" and r["cache"]["l3"] == "18 MiB (1 instance)"
+    # Model name 行被 grep 排除；Model: 才是编号——别混
+    assert "model name" not in str(r)
+    # Flags 全量入库（用户口径「写全」）：原序逐位保留，不做挑选
+    assert r["flags"] == ["fpu", "vme", "de", "pse", "aes", "avx", "avx2", "fma", "sse4_2", "bmi2", "vmx"]
+    assert r["virt"] == "VT-x"
+
+
+def test_parse_lscpu_virt_fallback_from_flags():
+    r = parse_lscpu("Flags: fpu avx512f svm\n")
+    assert r["flags"] == ["fpu", "avx512f", "svm"]
+    # 无 Virtualization 行 → flags 兜底（svm → AMD-V）
+    assert r["virt"] == "AMD-V"
+
+
+def test_parse_lscpu_empty_no_fabrication():
+    assert parse_lscpu("") == {}
+    r = parse_lscpu("Architecture: x86_64\n")
+    assert r == {"arch": "x86_64"}

@@ -27,6 +27,25 @@
       <div v-if="cpu.voltage_v != null" class="kv" title="hwmon 电压传感器读数（多数消费级主板不暴露 Vcore，取不到即不显示此行）"><span class="k">电压</span><span class="v mono">{{ voltageText }}</span></div>
       <div v-if="cpu.deep_idle_pct != null" class="kv" title="cpu0 cpuidle 计数器差分：唤醒延迟≥100µs 的深睡档（C6 级及更深）驻留占比。高=核心大块时间在停机等活（省电）；压测时应趋近 0。容器无 cpuidle 不显示此行"><span class="k">深睡 C6+</span><span class="v mono">{{ deepIdleText }}</span></div>
     </div>
+
+    <!-- 静态身份区（lscpu 一次性采集）：填齐与内存卡的对齐高度，缺字段整行隐藏 -->
+    <div v-if="specText || topoText || cacheText" class="kv-row static-row">
+      <div v-if="specText" class="kv" title="lscpu：家族 / 型号 / 步进（CPU-Z「规格」页的身份三件套，判 stepping 修订用）"><span class="k">家族·型号·步进</span><span class="v mono">{{ specText }}</span></div>
+      <div v-if="cpu.microcode" class="kv" title="微码修订号——更新要刷 BIOS/固件，面板只读现值"><span class="k">微码</span><span class="v mono">{{ cpu.microcode }}</span></div>
+      <div v-if="topoText" class="kv" title="封装×物理核×每核线程（lscpu 拓扑）"><span class="k">拓扑</span><span class="v mono">{{ topoText }}</span></div>
+      <div v-if="cpu.virt" class="kv" title="硬件虚拟化扩展——跑虚拟机/嵌套虚拟化前提"><span class="k">虚拟化</span><span class="v mono">{{ cpu.virt }}</span></div>
+      <div v-if="cacheText" class="kv" title="逻辑缓存合计（lscpu，全插槽求和）"><span class="k">缓存</span><span class="v mono">{{ cacheText }}</span></div>
+    </div>
+    <div v-if="flagTags.length" class="isa-row">
+      <span class="k">指令集</span>
+      <el-popover placement="top-start" trigger="hover" :width="480" popper-class="isa-pop">
+        <template #reference>
+          <span class="isa-trigger mono">{{ flagTags.length }} 位 · 悬停查看</span>
+        </template>
+        <div class="pop-chips"><span v-for="t in flagTags" :key="t" class="chip mono">{{ t }}</span></div>
+        <div class="pop-foot">lscpu Flags 全量原样（{{ flagTags.length }} 位），含义见 Intel/AMD 指令集手册同名条目</div>
+      </el-popover>
+    </div>
   </div>
 </template>
 
@@ -91,6 +110,30 @@ function coreClass(v) {
   return ''
 }
 
+// 静态身份（lscpu）：任一字段缺失即该行/标签不显示——不拿空值凑数
+const specText = computed(() => {
+  const c = props.cpu
+  if (c.family == null && c.cpumodel == null && c.stepping == null) return ''
+  const bits = []
+  if (c.family != null) bits.push('家族 ' + c.family)
+  if (c.cpumodel != null) bits.push('型号 ' + c.cpumodel)
+  if (c.stepping != null) bits.push('步进 ' + c.stepping)
+  return bits.join(' · ')
+})
+const topoText = computed(() => {
+  const c = props.cpu
+  if (!c.sockets || !c.cores_per_socket || !c.threads_per_core) return ''
+  return `${c.sockets} 路 × ${c.cores_per_socket} 核 × ${c.threads_per_core} 线程`
+})
+const cacheText = computed(() => {
+  const c = props.cpu.cache
+  if (!c) return ''
+  const order = [['l1d', 'L1d'], ['l1i', 'L1i'], ['l2', 'L2'], ['l3', 'L3']]
+  const bits = order.filter(([k]) => c[k]).map(([k, n]) => `${n} ${String(c[k]).replace(/\s*\([^)]*\)/g, '').replace(/\s+/g, '')}`)
+  return bits.join(' · ')
+})
+const flagTags = computed(() => props.cpu.flags || [])
+
 const level = computed(() => {
   const a = (props.alerts || []).find((x) => x.metric === 'cpu')
   return a ? a.level : 'normal'
@@ -99,7 +142,7 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 </script>
 
 <style scoped>
-.panel { padding: 12px 16px; }
+.panel { padding: 12px 16px; display: flex; flex-direction: column; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
 .head-right { display: inline-flex; align-items: center; gap: 8px; }
 .panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; }
@@ -143,4 +186,18 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
   transition: width 0.3s ease;
 }
 .kv-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+/* 静态区吃掉剩余高度（行轨道 1fr、内容居中）：指令集收进 popper 后 CPU 卡变矮，
+   靠这里把富余摊匀、与内存卡底边对齐，不留底部空白 */
+.static-row { margin-top: 6px; border-top: 1px solid rgba(143, 163, 200, 0.1); padding-top: 6px; flex: 1; min-height: 0; grid-auto-rows: 1fr; align-items: center; }
+.isa-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.isa-row .k { font-size: 11px; color: var(--text-dim); }
+.isa-trigger {
+  font-size: 10px;
+  padding: 2px 9px;
+  border: 1px dashed rgba(0, 229, 255, 0.35);
+  border-radius: 3px;
+  color: var(--cyan);
+  cursor: pointer;
+}
+.isa-trigger:hover { background: rgba(0, 229, 255, 0.08); }
 </style>
