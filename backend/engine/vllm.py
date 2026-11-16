@@ -35,6 +35,9 @@ CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "gen_tokens": ("vllm:generation_tokens_total", "vllm:generation_tokens"),
     "spec_draft": ("vllm:spec_decode_num_draft_tokens_total", "vllm:spec_decode_draft_tokens"),
     "spec_accept": ("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_accepted_tokens"),
+    # prefix/Radix 上下文缓存计数（十三批 cache_hit 序列；2026-11-16 2080ai 实抓 39.1M/43.5M）
+    "pc_hits": ("vllm:prefix_cache_hits_total",),
+    "pc_queries": ("vllm:prefix_cache_queries_total",),
 }
 
 
@@ -57,6 +60,7 @@ class VllmEngine(EngineAdapter):
             "gen_speed_tps": 0.0,
             "prompt_speed_tps": 0.0,
             "requests": {"running": None, "waiting": None, "swapped": None},
+            "cache_hit_rate": None,        # 窗口差分命中率 0–1（见 _apply_metrics）
             "kv": {"used": None, "total": None, "pct": None, "remaining": None,
                    "unit": "percent"},
             "speculative": {"draft_tokens": None, "accepted_tokens": None,
@@ -69,6 +73,8 @@ class VllmEngine(EngineAdapter):
         self._model_name: str = ""
         # prompt_speed 滑窗样本 (ts, prompt_tokens 累计)——见 _apply_metrics 注释
         self._prompt_hist: deque = deque(maxlen=16)
+        # cache_hit 滑窗样本 (ts, pc_hits 累计, pc_queries 累计)——同一 10s 窗法
+        self._pc_hist: deque = deque(maxlen=16)
         # 模型元数据探针按 path 缓存；失败最多重试 5 次（防 ssh 断时慢周期刷屏）
         self._meta_path: str = ""
         self._meta_fails = 0
@@ -123,6 +129,7 @@ class VllmEngine(EngineAdapter):
             self._counters = {}
             self._counter_ts = None
             self._prompt_hist.clear()
+            self._pc_hist.clear()
         return online
 
     def _apply_metrics(self, metrics: Dict[str, Any], now: float) -> None:
@@ -147,7 +154,8 @@ class VllmEngine(EngineAdapter):
         spec = st["speculative"]
         # 计数器字段先解析名字（首轮就确定，否则速度永远算不出来）
         cur: Dict[str, float] = {}
-        for field in ("prompt_tokens", "gen_tokens", "spec_draft", "spec_accept"):
+        for field in ("prompt_tokens", "gen_tokens", "spec_draft", "spec_accept",
+                      "pc_hits", "pc_queries"):
             v = self._pick(metrics, field)
             if v is not None:
                 cur[field] = v
@@ -178,6 +186,25 @@ class VllmEngine(EngineAdapter):
                 d = cur["prompt_tokens"] - v0
                 if d >= 0:                       # 计数器回退（引擎重启）→ 留旧值重建基线
                     st["prompt_speed_tps"] = round(d / span, 2)
+                break
+
+        # 上下文缓存命中率（十三批）：prefix_cache 计数窗口差分，与 prompt_speed 同窗法。
+        # 比率 = deque 最老锚点（~16s 滚窗）到当下的累计差分；流量停后旧样本被空拍
+        # 推出 deque 才转 None——停流后尾巴 ~16s 仍出值是滚窗本性，不是残留 bug。
+        if (self._resolved.get("pc_queries") and "pc_queries" in cur and "pc_hits" in cur):
+            self._pc_hist.append((now, cur["pc_hits"], cur["pc_queries"]))
+            for ts0, h0, q0 in self._pc_hist:
+                span = now - ts0
+                if span < 8.0:
+                    continue
+                dq = cur["pc_queries"] - q0
+                if dq > 0:                     # 计数回退（引擎重启）→ 重建基线
+                    dh = max(0.0, cur["pc_hits"] - h0)
+                    st["cache_hit_rate"] = round(min(1.0, dh / dq), 4)
+                else:
+                    # 整个窗口无新查询 → 置 None 留洞。不清会把上一窗口的旧命中率
+                    # 每秒复读进 ring（2026-11-16 live 实锤：流量停后满屏 0.0 假数据）。
+                    st["cache_hit_rate"] = None
                 break
 
         if draft is not None and accept is not None:
@@ -246,6 +273,9 @@ class VllmEngine(EngineAdapter):
             out["req_running"] = req["running"]
         if req.get("waiting") is not None:
             out["req_waiting"] = req["waiting"]
+        hit = self.state.get("cache_hit_rate")
+        if hit is not None:
+            out["cache_hit"] = hit
         return out or None
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,

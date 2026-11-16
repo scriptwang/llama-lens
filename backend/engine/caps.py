@@ -22,10 +22,12 @@ CAP_TASK_LOG = "task_log"            # 任务级日志状态机（llama journal�
 CAP_MODEL_INVENTORY = "model_inventory"   # 模型清单（可切换由 spec.model_switchable 决定）
 CAP_CHAT_PROXY = "chat_proxy"        # OpenAI 兼容试玩/压测代理
 CAP_METRICS_SCRAPE = "metrics_scrape"     # Prometheus /metrics 抓取
+CAP_CACHE_HIT = "cache_hit"             # 上下文缓存命中率（vLLM prefix_cache 计数差分 / SGLang·Strata 自报 gauge）
 
 ALL_CAPS = frozenset({
     CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_SLOTS, CAP_QUEUE,
     CAP_SPECULATIVE, CAP_TASK_LOG, CAP_MODEL_INVENTORY, CAP_CHAT_PROXY, CAP_METRICS_SCRAPE,
+    CAP_CACHE_HIT,
 })
 
 # 快照 context 块的两种口径（前端文案与阈值语义不同，但都是"占用百分比"）

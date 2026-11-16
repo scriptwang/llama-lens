@@ -41,6 +41,43 @@ vllm:generation_tokens 50
 """
 
 
+# ---------------------------------------------------------- 缓存命中率（十三批 cache_hit）
+PC_A = "vllm:prefix_cache_hits_total 1000\nvllm:prefix_cache_queries_total 4000\n"
+PC_B = "vllm:prefix_cache_hits_total 1400\nvllm:prefix_cache_queries_total 5000\n"
+
+
+def test_cache_hit_window_delta():
+    e = _engine()
+    e._apply_metrics(parse(PC_A), 100.0)
+    assert e.state["cache_hit_rate"] is None          # 首轮只建基线
+    e._apply_metrics(parse(PC_B), 105.0)              # 窗 5s < 8s → 不更新
+    assert e.state["cache_hit_rate"] is None
+    e._apply_metrics(parse(PC_B), 109.0)              # 窗 9s：hits 400 / queries 1000
+    assert e.state["cache_hit_rate"] == 0.4
+    assert e.ring_extras()["cache_hit"] == 0.4
+
+
+def test_cache_hit_stale_value_expires_after_traffic():
+    e = _engine()
+    e._apply_metrics(parse(PC_A), 100.0)
+    e._apply_metrics(parse(PC_B), 109.0)              # 有流量 → 0.4
+    assert e.state["cache_hit_rate"] == 0.4
+    # 空拍把带流量的旧样本推出 deque（16 拍）后，dq=0 → 必须过期。
+    # 不置 None 会把 0.4 每秒复读进 ring（2026-11-16 live 实锤满屏 0.0）。
+    for t in range(110, 126):
+        e._apply_metrics(parse(PC_B), float(t))
+    assert e.state["cache_hit_rate"] is None
+    assert "cache_hit" not in (e.ring_extras() or {})
+
+
+def test_cache_hit_no_traffic_leaves_gap():
+    e = _engine()
+    e._apply_metrics(parse(PC_A), 100.0)
+    e._apply_metrics(parse(PC_A), 120.0)              # 无新查询 → None 留洞，不伪造 0
+    assert e.state["cache_hit_rate"] is None
+    assert "cache_hit" not in (e.ring_extras() or {})
+
+
 class FakeEvents:
     def __init__(self):
         self.calls = []

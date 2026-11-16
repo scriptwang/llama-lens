@@ -142,7 +142,7 @@
             <TrendChart title="Token 生成速度" unit="tok/s" :series="chartGen" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="预填充速度" unit="tok/s" :series="chartPrompt" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart :title="ctxKind === 'kv' ? 'KV 池占用' : '上下文占用'" :unit="ctxKind === 'kv' ? '%' : 'tokens'" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :y-max="ctxKind === 'kv' ? 100 : (ctxTotal || null)" :height="170" />
-            <TrendChart v-if="hasQueue" title="请求队列" unit="req" :series="chartQueue" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
+            <TrendChart v-if="hasCacheHit" title="缓存命中率" unit="%" :series="chartCacheHit" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :y-max="100" :height="170" />
             <div class="trend-group">GPU</div>
             <TrendChart title="GPU 利用率" unit="%" :series="chartGpuUtil" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" />
             <TrendChart title="GPU 显存" unit="MB" :series="chartGpuMem" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
@@ -713,20 +713,22 @@ function seriesOf(name, opts = {}) {
   return { name: opts.name || name, ts: s.ts, values: s.values, color: opts.color, step: opts.step, area: opts.area, stack: opts.stack, markLine: opts.markLine, connectNulls: opts.connectNulls }
 }
 
-// 请求队列（十一批补 MTP 移除后的第 4 图位）：gauge 原值，vLLM/SGLang/Strata 有；
-// llama.cpp 无队列概念 → 整图隐藏，不占空框
+// 队列 gauge 仍在快照里（req_* 序列照采），但「请求队列」图已撤——单机低并发时
+// 它就是一条 0 线加偶发台阶，没有信息量（2026-11-16 用户「不要这个展示」）。
 const hasQueue = computed(() => !!eng.value.queue)
-const chartQueue = computed(() => {
-  const out = []
-  const r = seriesOf('req_running', { name: '执行中', color: chartTheme().cyan })
-  const w = seriesOf('req_waiting', { name: '排队', color: chartTheme().amber })
-  if (r) out.push(r)
-  if (w) out.push(w)
-  return out
+// 缓存命中率（十三批，接替第 4 图位）：序列口径 0–1 比值，显示 ×100 转 %。
+// 来源口径：vLLM = prefix_cache 计数 ~10s 窗差分（无流量留洞不画假 0）；
+// SGLang/Strata = 引擎自报 gauge 的采样均值（与状态卡「缓存命中」同一来源）。
+const hasCacheHit = computed(() => hasCap('cache_hit'))
+const chartCacheHit = computed(() => {
+  const s = seriesOf('cache_hit')
+  if (!s) return []
+  return [{ ...s, name: '命中率', color: chartTheme().cyan, area: true,
+            values: s.values.map((v) => (v == null ? null : Math.round(v * 1000) / 10)) }]
 })
 // 聚合吞吐口径：vLLM 类批量引擎的速度是全并发之和，与 llama.cpp 单流数值不可直接比
 const speedNote = computed(() => hasQueue.value
-  ? '口径：所有并发请求的 token 之和（批量吞吐），非单请求速度；当前并发见「请求队列」图'
+  ? '口径：所有并发请求的 token 之和（批量吞吐），非单请求速度；当前并发见状态卡'
   : '')
 
 const chartGen = computed(() => {

@@ -383,6 +383,9 @@ class SglangEngine(EngineAdapter):
             out["req_running"] = req["running"]
         if req.get("waiting") is not None:
             out["req_waiting"] = req["waiting"]
+        hit = self.state.get("cache_hit_rate")   # /health 自报 gauge 的采样均值（口径同状态卡）
+        if hit is not None:
+            out["cache_hit"] = hit
         return out or None
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,

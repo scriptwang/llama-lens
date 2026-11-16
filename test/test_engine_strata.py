@@ -675,7 +675,7 @@ def test_ring_extras_uses_mtp_acceptance_series_unscaled():
     assert rx["mtp_acceptance"] == round(641 / 1125, 4)
     # 队列并发序列（十一批）：METRICS_BUSY 的 running/waiting 原值入库
     assert rx.get("req_running") is not None and "req_waiting" in rx
-    assert set(rx) <= {"mtp_acceptance", "req_running", "req_waiting"}
+    assert set(rx) <= {"mtp_acceptance", "req_running", "req_waiting", "cache_hit"}
 
 
 # ---------------------------------------------------------------- 慢采 / 模型 / 槽位

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Optional, Tuple
 
 from .caps import (
-    CAP_CHAT_PROXY, CAP_CONTEXT, CAP_METRICS_SCRAPE, CAP_MODEL_INFO, CAP_MODEL_INVENTORY,
+    CAP_CACHE_HIT, CAP_CHAT_PROXY, CAP_CONTEXT, CAP_METRICS_SCRAPE, CAP_MODEL_INFO, CAP_MODEL_INVENTORY,
     CAP_ONLINE, CAP_QUEUE, CAP_SLOTS, CAP_SPEED, CAP_SPECULATIVE, CAP_TASK_LOG, validate_caps,
     CTX_KIND_CTX, CTX_KIND_KV,
 )
@@ -105,7 +105,7 @@ SPECS: Dict[str, EngineSpec] = {
         metrics_source=SRC_JSON,
         capabilities=frozenset({
             CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE,
-            CAP_SPECULATIVE, CAP_CHAT_PROXY,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_CACHE_HIT,
         }),
     ),
     "ninfer": EngineSpec(
@@ -143,7 +143,7 @@ SPECS: Dict[str, EngineSpec] = {
         metrics_source=SRC_PROMETHEUS,
         capabilities=frozenset({
             CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_QUEUE,
-            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_METRICS_SCRAPE,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_METRICS_SCRAPE, CAP_CACHE_HIT,
         }),
         notes="vllm:* 指标族（num_requests_running/waiting、gpu_cache_usage_perc、spec_decode_*）",
     ),
@@ -161,7 +161,7 @@ SPECS: Dict[str, EngineSpec] = {
         metrics_source=SRC_JSON,
         capabilities=frozenset({
             CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_SLOTS, CAP_QUEUE,
-            CAP_SPECULATIVE, CAP_CHAT_PROXY,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_CACHE_HIT,
         }),
         # 模型是「pack 目录 + GGUF 分片」，没有可改写 -m 的单文件（切换 = 改 Strata config）
         model_globs=(),
@@ -190,7 +190,7 @@ SPECS: Dict[str, EngineSpec] = {
         metrics_source=SRC_JSON,
         capabilities=frozenset({
             CAP_ONLINE, CAP_MODEL_INFO, CAP_SPEED, CAP_CONTEXT, CAP_SLOTS, CAP_QUEUE,
-            CAP_SPECULATIVE, CAP_CHAT_PROXY,
+            CAP_SPECULATIVE, CAP_CHAT_PROXY, CAP_CACHE_HIT,
         }),
         model_globs=(".basalt",),
         model_switchable=False,
