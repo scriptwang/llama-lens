@@ -139,26 +139,6 @@
           </div>
         </section>
 
-        <!-- ============ 进程区 ============ -->
-        <section id="sec-proc">
-          <div class="section-title">进程</div>
-          <template v-if="sshOk">
-            <div class="proc-grid">
-              <LlamaProcessCard
-                :process="process"
-                :service="service"
-                :title="procCardTitle"
-                :not-found-text="procNotFoundText"
-              />
-              <div class="proc-side">
-                <TopProcessTable :rows="topCpu" mode="cpu" />
-                <TopProcessTable :rows="topMem" mode="mem" />
-              </div>
-            </div>
-          </template>
-          <div v-else class="glass placeholder"><span class="icon">▣</span>数据不可用（SSH 断开）</div>
-        </section>
-
         <!-- ============ 趋势区 ============ -->
         <section id="sec-trend">
           <div class="section-title trend-title-row">
@@ -294,8 +274,6 @@ import CpuPanel from '../components/CpuPanel.vue'
 import MemPanel from '../components/MemPanel.vue'
 import DiskPanel from '../components/DiskPanel.vue'
 import NetPanel from '../components/NetPanel.vue'
-import LlamaProcessCard from '../components/LlamaProcessCard.vue'
-import TopProcessTable from '../components/TopProcessTable.vue'
 import ModelInfoCard from '../components/ModelInfoCard.vue'
 import SlotTable from '../components/SlotTable.vue'
 import TrendChart from '../components/TrendChart.vue'
@@ -396,7 +374,6 @@ const secDefs = [
   { id: 'sec-gpu', label: 'GPU（按卡聚合）', short: 'GPU' },
   { id: 'sec-sys', label: '系统资源', short: '系统' },
   { id: 'sec-model', label: '模型与 Slot', short: '模型' },
-  { id: 'sec-proc', label: '进程', short: '进程' },
   { id: 'sec-trend', label: '历史趋势', short: '趋势' },
   { id: 'sec-eff', label: '效率统计', short: '效率' },
 ]
@@ -626,24 +603,6 @@ const net = computed(() => hm.value.net || {})
 const process = computed(() => hm.value.process || {})
 // 进程身份来源（后端按引擎端口在 OS 侧反查）：pid/comm/unit/怎么找到的
 const procIdentity = computed(() => hm.value.process_identity || {})
-// 标题：真实进程名（配置写死的或端口反查的）+ 引擎显示名，两边都看得见
-const procCardTitle = computed(() => {
-  const m = processMatch.value, d = engineDisplay.value
-  if (m && d && m !== d) return `${m} 进程 · ${d}`
-  return (m || d || '引擎') + ' 进程'
-})
-// 「没找到进程」的原因按查找方式给：端口上没监听者 ≠ 进程名写错，别误导人去改进程名
-const procNotFoundText = computed(() => {
-  if (processMatchKind.value === 'cmdline') return `未找到 ${processMatch.value} 进程（按配置的 cmdline 固定串匹配）`
-  if (processMatchKind.value === 'name' || processMatchKind.value === 'argv0') {
-    return `未找到 ${processMatch.value} 进程；端口 ${procIdentity.value.port || '?'} 上也没有监听者（引擎多半没起来）`
-  }
-  const port = procIdentity.value.port
-  return port ? `端口 ${port} 上没有监听进程：引擎多半没起来，或它不在本机监听` : ''
-})
-const service = computed(() => hm.value.service || {})
-const topCpu = computed(() => (hm.value.top && hm.value.top.cpu) || [])
-const topMem = computed(() => (hm.value.top && hm.value.top.mem) || [])
 const slots = computed(() => eng.value.slots || [])
 
 const topStats = computed(() => {
@@ -1105,13 +1064,6 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(2, 1fr);
   gap: 12px;
 }
-.proc-grid {
-  display: grid;
-  grid-template-columns: 2fr 1fr;
-  gap: 12px;
-}
-.proc-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.proc-side > .top { flex: 1; }
 .trend-title-row { justify-content: flex-start; gap: 16px; }
 .win-switch { display: inline-flex; gap: 4px; margin-left: auto; }
 .win-switch button {
@@ -1149,7 +1101,6 @@ onBeforeUnmount(() => {
 @media (max-width: 1500px) {
   .gpu-grid { grid-template-columns: 1fr; }
   .model-grid { grid-template-columns: 1fr; }
-  .proc-grid { grid-template-columns: 1fr; }
   .gauge-row { grid-template-columns: repeat(2, 1fr); }
   .task-row { grid-template-columns: 1fr; }
 }

@@ -313,7 +313,7 @@ html[data-theme='terminal'] .new-btn {
 }
 html[data-theme='terminal'] .new-btn:hover { background: rgba(152, 195, 121, 0.2); }
 
-/* ---------------- LlamaProcessCard ---------------- */
+/* ---------------- 服务卡（.service/.cmdline 类，ServiceTab 系） ---------------- */
 html[data-theme='terminal'] .service {
   border-top: none;
   background-image: var(--term-dash);
