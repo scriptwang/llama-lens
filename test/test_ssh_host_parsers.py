@@ -1,9 +1,9 @@
 from backend.pollers.ssh_host import (
-    _gpu_bus_bits, _parse_throttle, parse_apps, parse_cpu_temp, parse_cpu_voltage,
+    _gpu_bus_bits, _parse_throttle, parse_apps, parse_blkinfo, parse_cpu_temp, parse_cpu_voltage,
     parse_cpufreq, parse_cpufreq_cores, parse_cpuidle,
     parse_df,
     parse_diskstats, parse_gpu, parse_loadavg, parse_lscpu, parse_memdmi, parse_meminfo,
-    parse_models, parse_netdev, parse_proc, parse_ps, parse_ps_ticks,
+    parse_models, parse_netdev, parse_netinfo, parse_proc, parse_ps, parse_ps_ticks,
     parse_rapl, parse_service, parse_smi_cuda, parse_stat, parse_uptime,
     split_sections,
 )
@@ -94,27 +94,68 @@ def test_parse_netdev_excludes_virtual():
         "Inter-|   Receive\n"
         "  eth0: 123456789 0 0 0 0 0 0 0 987654321 0 0 0 0 0 0 0 0 0\n"
         "    lo: 1000 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0 0 0\n"
-        " docker0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n")
-    assert [i["name"] for i in net] == ["eth0"]
+        " docker0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
+        "   fwbr1000i0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
+        "   fwln1000i0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
+        "   fwpr1000p0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
+        "   vnet0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
+        "   vmbr0: 700 0 0 0 0 0 0 0 800 0 0 0 0 0 0 0 0 0\n")
+    # PVE 防火墙 tap 对（fwbr/fwln/fwpr）与 vnet 全滤；vmbr0 桥保留（宿主逻辑口）
+    assert [i["name"] for i in net] == ["eth0", "vmbr0"]
     assert net[0]["rx_bytes"] == 123456789
     assert net[0]["tx_bytes"] == 987654321
 
 
+def test_parse_netinfo():
+    r = parse_netinfo(
+        "eth0|up|1000|1500\n"
+        "vmbr0|up||1500\n"
+        "eth1|down|-1|1500\n"
+        "IP|eth0|10.0.0.20/24\n"
+        "IP|eth0|10.0.0.21/24\n"
+        "IP|vmbr0|10.0.0.10/24\n")
+    assert r["eth0"]["speed_mbps"] == 1000 and r["eth0"]["state"] == "up"
+    assert r["eth0"]["ips"] == ["10.0.0.20/24", "10.0.0.21/24"]
+    assert r["vmbr0"]["speed_mbps"] is None      # 桥无 speed：不编
+    assert r["eth1"]["speed_mbps"] is None       # down 卡报 -1：钳掉
+    assert r["vmbr0"]["ips"] == ["10.0.0.10/24"]
+    assert r["eth1"]["ips"] == []
+
+
+def test_parse_blkinfo():
+    r = parse_blkinfo(
+        "nvme0n1|Samsung SSD 980 PRO |2000409264|0\n"
+        "sda|WDC WD40EFRX-68N |7814037168|1\n")
+    assert r["nvme0n1"]["model"] == "Samsung SSD 980 PRO"
+    assert r["nvme0n1"]["rotational"] is False
+    assert abs(r["nvme0n1"]["size_gb"] - 953.9) < 1   # 2TB 裸容量 953.9 GiB（931 是可用分区口径）
+    assert r["sda"]["rotational"] is True
+
+
 def test_parse_diskstats():
     d = parse_diskstats(
-        " 259       0 nvme0n1 1000 0 50000 200 2000 0 80000 400 0 600 0\n"
-        "   8       0 sda 100 0 5000 20 2000 0 8000 40 0 60 0 0 0\n")
-    assert d == {"sectors_read": 55000, "sectors_written": 88000}
+        " 259       0 nvme0n1 1000 0 50000 200 2000 0 80000 400 0 600 0 0 0\n"
+        "   8       0 sda 100 0 5000 20 2000 0 8000 40 0 60 0 0 0 0\n")
+    assert d["sectors_read"] == 55000 and d["sectors_written"] == 88000
+    by = {x["name"]: x for x in d["devices"]}
+    assert by["nvme0n1"]["r_sect"] == 50000 and by["nvme0n1"]["ticks"] == 600
+    assert by["sda"]["reads"] == 100 and by["sda"]["writes"] == 2000
 
 
 def test_parse_df():
+    # df -B1 --output=source,target,fstype,size,used,avail,pcent,ipcent 的真实列序
     mounts = parse_df(
-        "Filesystem     1B-blocks       Used  Available Use% Mounted on\n"
-        "/dev/nvme0n1p2 / 100000000000 50000000000 50000000000  50%\n")
-    assert len(mounts) == 1
+        "Filesystem     Target     Type  Size  Used Avail Use% IUse%\n"
+        "/dev/nvme0n1p2 /          ext4  100000000000 50000000000 50000000000  50% 5%\n"
+        "tmpfs          /dev/shm   tmpfs 64000000 1000 63999000  1% -\n")
+    assert len(mounts) == 2
     assert mounts[0]["mount"] == "/"
+    assert mounts[0]["fs_type"] == "ext4"
     assert mounts[0]["use_pct"] == 50.0
+    assert mounts[0]["inode_pct"] == 5.0
     assert abs(mounts[0]["size_gb"] - 93.1) < 0.1
+    # tmpfs 的 ipcent 是 "-"：无 inode_pct 字段，不编 0
+    assert "inode_pct" not in mounts[1]
 
 
 def test_parse_proc():

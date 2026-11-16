@@ -92,10 +92,17 @@ echo '==UPTIME=='
 cat /proc/uptime
 echo '==NET=='
 cat /proc/net/dev
+echo '==NETINFO=='
+# 每网卡静态+状态：operstate/speed/mtu + IPv4（down 网卡读 speed 会报错，重定向吞掉）
+for f in /sys/class/net/*; do n=${{f##*/}}; [ "$n" = lo ] && continue; echo "$n|$(cat $f/operstate 2>/dev/null)|$(cat $f/speed 2>/dev/null)|$(cat $f/mtu 2>/dev/null)"; done
+ip -o -4 addr show 2>/dev/null | awk '{{print "IP|" $2 "|" $4}}'
 echo '==DISKIO=='
 awk '$3 ~ /^(sd|vd|nvme)/ && $3 !~ /p[0-9]+$/ && $3 !~ /^[sv]d[a-z]+[0-9]+$/ {{print}}' /proc/diskstats
+echo '==BLKINFO=='
+# 每块物理盘身份：型号/容量(512e)/是否机械（loop/zram/dm 除外）
+for d in /sys/block/*; do n=${{d##*/}}; case "$n" in loop*|zram*|dm-*) continue;; esac; m=$(cat $d/device/model 2>/dev/null); s=$(cat $d/size 2>/dev/null); r=$(cat $d/queue/rotational 2>/dev/null); echo "$n|$m|$s|$r"; done
 echo '==DF=='
-df -B1 --output=source,target,size,used,avail,pcent {df_mounts} 2>/dev/null
+df -B1 --output=source,target,fstype,size,used,avail,pcent,ipcent {df_mounts} 2>/dev/null
 echo '==PROC=='
 # 进程身份以端口为准：谁监听引擎端口，谁就是引擎进程。
 # 表单里手填的进程名/命令行只作兜底（端口反查失败、或引擎不监听本机时才用）。
@@ -783,8 +790,12 @@ def parse_lscpu(section: str) -> Dict[str, Any]:
     return out
 
 
-# 虚拟接口前缀（docker 网桥/veth 等，避免流量重复计数）
-_NET_EXCLUDE_PREFIXES = ("docker", "br-", "veth", "virbr", "kube", "cni", "cali", "fla", "tun", "tap")
+# 虚拟接口前缀（docker 网桥/veth 等，避免流量重复计数）。
+# PVE 实报 33 网卡刷屏：fwbr/fwln/fwpr 是容器/VM veth 的防火墙 tap 对（与 veth 同
+# 一流量三处计数）、vnet 是 VM 侧 tap——与已排除的 veth/virbr 同理，全部滤掉；
+# vmbr0（上联桥）保留——它是宿主逻辑口，人要看。
+_NET_EXCLUDE_PREFIXES = ("docker", "br-", "veth", "virbr", "kube", "cni", "cali", "fla", "tun", "tap",
+                         "fwbr", "fwln", "fwpr", "vnet")
 
 
 def is_real_iface(name: str) -> bool:
@@ -811,17 +822,67 @@ def parse_netdev(section: str) -> List[Dict[str, Any]]:
     return ifaces
 
 
-def parse_diskstats(section: str) -> Dict[str, int]:
-    """汇总所有块设备的扇区读/写（近似总速率）。"""
+def parse_netinfo(section: str) -> Dict[str, Dict[str, Any]]:
+    """==NETINFO== 段：`name|operstate|speed|mtu` 与 `IP|iface|cidr` →
+    {name: {state, speed_mbps, mtu, ips}}。down 网卡 speed 读不到=None（不编）。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    for line in (section or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("IP|"):
+            p = line.split("|")
+            if len(p) == 3:
+                out.setdefault(p[1], {}).setdefault("ips", []).append(p[2])
+            continue
+        p = line.split("|")
+        if len(p) < 4:
+            continue
+        d = out.setdefault(p[0], {})
+        d["state"] = p[1] or None
+        sp = _i(p[2]) if p[2].strip().lstrip("-").isdigit() else None
+        d["speed_mbps"] = sp if sp and sp > 0 else None
+        d["mtu"] = _i(p[3]) if p[3].strip().isdigit() else None
+    for d in out.values():
+        d.setdefault("ips", [])
+    return out
+
+
+def parse_diskstats(section: str) -> Dict[str, Any]:
+    """汇总所有块设备的扇区读/写（近似总速率）+ 每设备原始计数器
+    （reads/writes 完成数、扇区、io_ticks——cycle 侧做差分算 MB/s/IOPS/util）。"""
     sectors_read = 0
     sectors_written = 0
+    devices: List[Dict[str, Any]] = []
     for line in section.splitlines():
         fields = line.split()
         if len(fields) < 10:
             continue
         sectors_read += _i(fields[5], 0)
         sectors_written += _i(fields[9], 0)
-    return {"sectors_read": sectors_read, "sectors_written": sectors_written}
+        devices.append({
+            "name": fields[2],
+            "reads": _i(fields[3], 0),
+            "writes": _i(fields[7], 0),
+            "r_sect": _i(fields[5], 0),
+            "w_sect": _i(fields[9], 0),
+            "ticks": _i(fields[12], 0) if len(fields) > 12 else 0,
+        })
+    return {"sectors_read": sectors_read, "sectors_written": sectors_written, "devices": devices}
+
+
+def parse_blkinfo(section: str) -> Dict[str, Dict[str, Any]]:
+    """==BLKINFO== 段：name|model|size(512e)|rotational → {name: {...}}。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    for line in (section or "").splitlines():
+        p = line.split("|")
+        if len(p) != 4:
+            continue
+        size_gb = round((_i(p[2], 0) or 0) * 512 / 1024 ** 3, 1)
+        out[p[0].strip()] = {"model": (p[1] or "").strip() or None,
+                             "size_gb": size_gb or None,
+                             "rotational": p[3].strip() == "1"}
+    return out
 
 
 def parse_df(section: str) -> List[Dict[str, Any]]:
@@ -836,13 +897,18 @@ def parse_df(section: str) -> List[Dict[str, Any]]:
         if source in seen:
             continue
         seen.add(source)
-        mounts.append({
+        # df -PT 列序：source target fstype size used avail pcent [ipcent]
+        m = {
             "mount": fields[1],
-            "size_gb": _i(fields[2], 0) / (1024 ** 3),
-            "used_gb": _i(fields[3], 0) / (1024 ** 3),
-            "avail_gb": _i(fields[4], 0) / (1024 ** 3),
-            "use_pct": _f(fields[5].rstrip("%"), 0.0),
-        })
+            "fs_type": fields[2],
+            "size_gb": _i(fields[3], 0) / (1024 ** 3),
+            "used_gb": _i(fields[4], 0) / (1024 ** 3),
+            "avail_gb": _i(fields[5], 0) / (1024 ** 3),
+            "use_pct": _f(fields[6].rstrip("%"), 0.0),
+        }
+        if len(fields) > 7 and fields[7].rstrip("%").isdigit():
+            m["inode_pct"] = float(fields[7].rstrip("%"))   # tmpfs 等显示 "-" → 无此字段
+        mounts.append(m)
     return mounts
 
 
@@ -1250,26 +1316,57 @@ class SshPoller:
             meminfo["dmi"] = self._mem_dmi
         m["mem"] = meminfo
 
-        # 磁盘（df + diskstats 差分）
+        # 磁盘（df + diskstats 差分；每物理盘细分——汇总值曾把 4 块盘糊成一个数，
+        # ZFS 宿主上「读 0」看着像错其实是 ARC 吞读，按盘拆开才可核对）
         diskio = parse_diskstats(sec.get("DISKIO", ""))
+        blk = parse_blkinfo(sec.get("BLKINFO", ""))
+        devices = []
+        for dv in diskio["devices"]:
+            nm = dv["name"]
+            k = "dsk:%s:%s" % (self.host_id, nm)
+            rmb = (self.diff.bytes_rate(k + ":r", ts, dv["r_sect"]) or 0) * 512 / 1024 / 1024
+            wmb = (self.diff.bytes_rate(k + ":w", ts, dv["w_sect"]) or 0) * 512 / 1024 / 1024
+            riops = self.diff.bytes_rate(k + ":ri", ts, dv["reads"]) or 0
+            wiops = self.diff.bytes_rate(k + ":wi", ts, dv["writes"]) or 0
+            # io_ticks 差分(ms/s)=忙毫秒每秒=util%
+            util = (self.diff.bytes_rate(k + ":t", ts, dv["ticks"]) or 0) / 10.0
+            b = blk.get(nm) or {}
+            devices.append({
+                "name": nm,
+                "model": b.get("model"),
+                "size_gb": b.get("size_gb"),
+                "rotational": b.get("rotational"),
+                "read_mb_s": round(rmb, 2),
+                "write_mb_s": round(wmb, 2),
+                "r_iops": round(riops, 1),
+                "w_iops": round(wiops, 1),
+                "util_pct": round(min(100.0, util), 1),
+            })
         m["disk"] = {
             "mounts": parse_df(sec.get("DF", "")),
             "read_mb_s": (self.diff.bytes_rate("diskr:%s" % self.host_id, ts, diskio["sectors_read"]) or 0) * 512 / 1024 / 1024,
             "write_mb_s": (self.diff.bytes_rate("diskw:%s" % self.host_id, ts, diskio["sectors_written"]) or 0) * 512 / 1024 / 1024,
+            "devices": devices,
         }
 
-        # 网络（差分）
+        # 网络（差分 + NETINFO 静态/状态合并）
         ifaces = parse_netdev(sec.get("NET", ""))
+        ninfo = parse_netinfo(sec.get("NETINFO", ""))
         net_out = []
         for itf in ifaces:
             rx_rate = self.diff.bytes_rate("netrx:%s:%s" % (self.host_id, itf["name"]), ts, itf["rx_bytes"])
             tx_rate = self.diff.bytes_rate("nettx:%s:%s" % (self.host_id, itf["name"]), ts, itf["tx_bytes"])
+            extra = ninfo.get(itf["name"]) or {}
             net_out.append({
                 "name": itf["name"],
                 "rx_mb_s": (rx_rate or 0) / 1024 / 1024,
                 "tx_mb_s": (tx_rate or 0) / 1024 / 1024,
                 "rx_total_mb": itf["rx_bytes"] / 1024 / 1024,
                 "tx_total_mb": itf["tx_bytes"] / 1024 / 1024,
+                "state": extra.get("state"),
+                "speed_mbps": extra.get("speed_mbps"),
+                "mtu": extra.get("mtu"),
+                "ips": extra.get("ips") or [],
             })
         m["net"] = {"ifaces": net_out}
 
