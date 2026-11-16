@@ -296,3 +296,8 @@ a:hover { text-decoration: underline; }
   background: rgba(0, 229, 255, 0.06);
 }
 .isa-pop .pop-foot { margin-top: 8px; font-size: 10px; color: var(--text-faint); }
+
+/* 模型元数据 popper（ModelInfoCard，teleport 到 body 故样式在全局） */
+.model-pop .pop-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; max-height: 320px; overflow-y: auto; font-size: 11px; }
+.model-pop .pk { color: var(--text-dim); white-space: nowrap; }
+.model-pop .pv { color: var(--text); word-break: break-all; text-align: right; }

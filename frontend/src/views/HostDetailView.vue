@@ -81,26 +81,7 @@
               :fmt="fmtCtxNum"
               :fmt-compact="fmtTokens"
             />
-            <GaugeCard
-              v-if="specKind === 'mtp'"
-              title="MTP 接受率"
-              :value="mtpPct"
-              unit="%"
-              :level="mtpLevel"
-              :spark="sparkMtp"
-              :sub="mtpGaugeSub"
-              :zones="mtpZones"
-              :zone-colors="mtpZoneColors"
-            />
-            <BarCard
-              v-else-if="specKind === 'accept_length'"
-              title="投机接受长度"
-              :value="specLen"
-              unit="tok/step"
-              :spark="sparkSpec"
-              :sub="specSub"
-              :digits="2"
-            />
+            <ModelInfoCard :model="model" />
           </div>
         </section>
 
@@ -128,15 +109,6 @@
             </div>
           </template>
           <div v-else class="glass placeholder"><span class="icon">▣</span>数据不可用（SSH 断开）</div>
-        </section>
-
-        <!-- ============ 模型与 Slot 区 ============ -->
-        <section id="sec-model">
-          <div class="section-title">{{ hasCap('slots') ? "模型与 Slot" : "模型" }}</div>
-          <div class="model-grid">
-            <ModelInfoCard :model="model" />
-            <SlotTable v-if="hasCap('slots')" :slots="slots" />
-          </div>
         </section>
 
         <!-- ============ 趋势区 ============ -->
@@ -168,8 +140,6 @@
             <TrendChart title="Token 生成速度" unit="tok/s" :series="chartGen" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="预填充速度" unit="tok/s" :series="chartPrompt" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart :title="ctxKind === 'kv' ? 'KV 池占用（驻留+缓存）' : '上下文占用'" unit="tokens" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :y-max="ctxTotal || null" :height="170" />
-            <TrendChart v-if="specKind === 'mtp'" title="MTP 接受率" unit="%" :series="chartMtp" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" :y-min="0" />
-            <TrendChart v-else-if="specKind === 'accept_length'" title="投机接受长度" unit="tok/step" :series="chartSpec" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <div class="trend-group">GPU</div>
             <TrendChart title="GPU 利用率" unit="%" :series="chartGpuUtil" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" />
             <TrendChart title="GPU 显存" unit="MB" :series="chartGpuMem" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
@@ -268,14 +238,12 @@ import { chartTheme } from '../theme'
 import { useEngineCaps } from '../composables/useEngineCaps'
 import TopBar from '../components/TopBar.vue'
 import BarCard from '../components/BarCard.vue'
-import GaugeCard from '../components/GaugeCard.vue'
 import GpuPanel from '../components/GpuPanel.vue'
 import CpuPanel from '../components/CpuPanel.vue'
 import MemPanel from '../components/MemPanel.vue'
 import DiskPanel from '../components/DiskPanel.vue'
 import NetPanel from '../components/NetPanel.vue'
 import ModelInfoCard from '../components/ModelInfoCard.vue'
-import SlotTable from '../components/SlotTable.vue'
 import TrendChart from '../components/TrendChart.vue'
 import ServiceTab from '../components/ServiceTab.vue'
 import TerminalTab from '../components/TerminalTab.vue'
@@ -373,7 +341,6 @@ const secDefs = [
   { id: 'sec-overview', label: '实时总览', short: '总览' },
   { id: 'sec-gpu', label: 'GPU（按卡聚合）', short: 'GPU' },
   { id: 'sec-sys', label: '系统资源', short: '系统' },
-  { id: 'sec-model', label: '模型与 Slot', short: '模型' },
   { id: 'sec-trend', label: '历史趋势', short: '趋势' },
   { id: 'sec-eff', label: '效率统计', short: '效率' },
 ]
@@ -422,7 +389,7 @@ const sshOk = computed(() => !!(snap.value && snap.value.host_metrics.reachable)
 
 // 引擎能力与语义（P3）：区块显隐与文案一律来自快照的 capabilities / display / kind，
 // 前端不再比较引擎名；能力缺失 → 区块隐藏，不硬造数据。
-const { eng, caps, hasCap, engineDisplay, ctxKind, specKind, processMatch, processMatchKind } =
+const { eng, caps, hasCap, engineDisplay, ctxKind, processMatch, processMatchKind } =
   useEngineCaps(snap)
 
 // 当前主机生成速度同步到全局：浏览器标签页标题（App.vue）与 Terminal 窗口标题栏
@@ -439,7 +406,6 @@ const offlineNote = computed(() =>
 
 // ---------------- AI 核心 ----------------
 const ctx = computed(() => eng.value.ctx || (eng.value.log && eng.value.log.context) || {})
-const mtp = computed(() => (eng.value.log && eng.value.log.mtp) || {})
 const flags = computed(() => (hm.value.process && hm.value.process.flags) || {})
 
 const ctxUsedVal = computed(() => {
@@ -516,12 +482,6 @@ const ctxTotal = computed(() => {
   return t === null || t === undefined ? null : t
 })
 
-const mtpPct = computed(() => {
-  // llama 系走任务日志 mtp.acceptance；无任务日志能力的引擎（ninfer/vllm）退回统一字段
-  const a = mtp.value.acceptance ?? eng.value.speculative?.accept_rate
-  return a === null || a === undefined ? null : a * 100
-})
-const mtpLevel = computed(() => alertLevel(alerts.value, 'mtp'))
 const speedSub = computed(() => {
   const src = snap.value && eng.value.speed_source ? `来源 ${eng.value.speed_source}` : ''
   return [src, offlineNote.value].filter(Boolean).join(' · ')
@@ -603,7 +563,6 @@ const net = computed(() => hm.value.net || {})
 const process = computed(() => hm.value.process || {})
 // 进程身份来源（后端按引擎端口在 OS 侧反查）：pid/comm/unit/怎么找到的
 const procIdentity = computed(() => hm.value.process_identity || {})
-const slots = computed(() => eng.value.slots || [])
 
 const topStats = computed(() => {
   const s = snap.value
@@ -612,11 +571,8 @@ const topStats = computed(() => {
   const hm = s.host_metrics || {}
   const log = en.log || {}
   const ctx = en.ctx || log.context || {}
-  const mtp = log.mtp || {}
   const mem = hm.mem || {}
   const cpu = hm.cpu || {}
-  const spec = en.speculative || {}
-  const mtpAcc = mtp.acceptance ?? spec.accept_rate   // 无任务日志引擎退回统一字段
   return {
     online: !!en.online,
     gen: en.gen_speed_tps,
@@ -628,9 +584,6 @@ const topStats = computed(() => {
     detectedType: en.detected_type === undefined ? null : en.detected_type,
     detectEvidence: en.detect_evidence || '',
     caps: en.capabilities || [],
-    specKind: (en.speculative || {}).kind || '',
-    mtp: mtpAcc === null || mtpAcc === undefined ? null : mtpAcc * 100,
-    spec: spec.accept_length === null || spec.accept_length === undefined ? null : spec.accept_length,
     ctxUsed: ctx.used,
     ctxRemain: ctx.remaining,
     ctxTotal: ctx.total,
@@ -651,18 +604,6 @@ const topStats = computed(() => {
   }
 })
 
-// ---------------- 实时总览仪表 ----------------
-// MTP 接受率阈值反向：低为差（<65 红 / 65-80 黄 / ≥80 绿）
-const mtpZones = computed(() => chartTheme().mtpZones)
-const mtpZoneColors = computed(() => chartTheme().mtpZoneColors)
-const mtpGaugeSub = computed(() => {
-  const a = mtp.value.accepted
-  const g = mtp.value.generated
-  const ml = mtp.value.mean_len
-  if (a === null || a === undefined || g === null || g === undefined) return ''
-  const spec = flags.value.spec_type ? `${flags.value.spec_type}×${flags.value.spec_draft_n_max ?? '?'} ` : ''
-  return `${spec}${fmtNum(a)} / ${fmtNum(g)} · mean ${ml === null || ml === undefined ? '—' : ml.toFixed(2)}`
-})
 
 // ---------------- 总览 60s spark ----------------
 function mapTail(name, fn) {
@@ -679,19 +620,6 @@ function mapTail(name, fn) {
 }
 
 const sparkCtx = computed(() => mapTail('ctx_used', (v) => v))
-const sparkMtp = computed(() => mapTail('mtp_acceptance', (v) => v * 100))
-const sparkSpec = computed(() => mapTail('accept_length', (v) => v))
-const specLen = computed(() => {
-  const a = eng.value.speculative && eng.value.speculative.accept_length
-  return a === null || a === undefined ? null : a
-})
-const specSub = computed(() => {
-  const spec = eng.value.speculative || {}
-  const parts = []
-  if (spec.algorithm) parts.push(spec.algorithm)
-  if (spec.num_draft_tokens) parts.push(`draft ${spec.num_draft_tokens}`)
-  return parts.join(' · ')
-})
 
 // ---------------- 趋势图 ----------------
 const windows = [
@@ -869,16 +797,6 @@ const chartCtx = computed(() => {
       data: [{ yAxis: total }]
     }
   }
-  return [s]
-})
-const chartSpec = computed(() => {
-  const s = seriesOf('accept_length', { name: '接受长度', color: chartTheme().green, step: true, connectNulls: true })
-  return s ? [s] : []
-})
-const chartMtp = computed(() => {
-  const s = seriesOf('mtp_acceptance', { name: '接受率', color: chartTheme().green, step: true, connectNulls: true })
-  if (!s) return []
-  s.values = s.values.map((v) => (v === null ? null : v * 100))
   return [s]
 })
 
@@ -1059,11 +977,6 @@ onBeforeUnmount(() => {
 /* 子面板允许收缩：CPU 核心多时最小内容宽度大，不收缩会把右侧内存面板挤出视口 */
 .sys-grid > * { min-width: 0; }
 .sys-grid:last-child { margin-bottom: 0; }
-.model-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 12px;
-}
 .trend-title-row { justify-content: flex-start; gap: 16px; }
 .win-switch { display: inline-flex; gap: 4px; margin-left: auto; }
 .win-switch button {
@@ -1100,7 +1013,6 @@ onBeforeUnmount(() => {
 .trend-group:first-child { margin-top: -4px; }
 @media (max-width: 1500px) {
   .gpu-grid { grid-template-columns: 1fr; }
-  .model-grid { grid-template-columns: 1fr; }
   .gauge-row { grid-template-columns: repeat(2, 1fr); }
   .task-row { grid-template-columns: 1fr; }
 }

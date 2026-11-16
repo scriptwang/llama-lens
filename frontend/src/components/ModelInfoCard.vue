@@ -2,7 +2,16 @@
   <div class="model glass">
     <div class="panel-head">
       <span class="panel-title">模型</span>
-      <span v-if="model.owned_by" class="mono faint small">{{ model.owned_by }}</span>
+      <el-popover v-if="metaRows.length" trigger="hover" :width="460" popper-class="model-pop">
+        <template #reference>
+          <span class="meta-trigger mono">{{ metaRows.length }} 项 · 悬停查看</span>
+        </template>
+        <div class="pop-kv">
+          <template v-for="[k, v] in metaRows" :key="k">
+            <span class="pk">{{ k }}</span><span class="pv mono">{{ v }}</span>
+          </template>
+        </div>
+      </el-popover>
     </div>
 
     <template v-if="hasData">
@@ -10,32 +19,17 @@
         <span class="mname">{{ model.name || '—' }}</span>
         <span v-if="model.ftype" class="badge dim mono">{{ model.ftype }}</span>
       </div>
-      <div class="kv"><span class="k">路径</span><span class="v mono">{{ model.path || '—' }}</span></div>
+      <div class="kv"><span class="k">路径</span><span class="v mono ellipsis" :title="model.path">{{ model.path || '—' }}</span></div>
       <div class="grid2">
-        <div class="kv"><span class="k">参数量</span><span class="v mono">{{ paramsText }}</span></div>
-        <div class="kv"><span class="k">嵌入维度</span><span class="v mono">{{ fmtNum(model.n_embd) }}</span></div>
-        <div class="kv"><span class="k">词表大小</span><span class="v mono">{{ fmtNum(model.n_vocab) }}</span></div>
-        <div class="kv"><span class="k">vocab_type</span><span class="v mono">{{ model.vocab_type ?? '—' }}</span></div>
-        <div class="kv"><span class="k">n_ctx</span><span class="v mono">{{ fmtNum(model.n_ctx) }}</span></div>
-        <div class="kv"><span class="k">n_ctx_train</span><span class="v mono">{{ fmtNum(model.n_ctx_train) }}</span></div>
-        <div class="kv"><span class="k">文件体积</span><span class="v mono">{{ sizeText }}</span></div>
-        <div class="kv"><span class="k">mmproj</span><span class="v mono">{{ mmprojText }}</span></div>
-        <div v-if="model.quantization" class="kv"><span class="k">量化</span><span class="v mono">{{ model.quantization }}</span></div>
-        <div v-if="model.kv_cache_dtype" class="kv"><span class="k">KV 缓存</span><span class="v mono">{{ model.kv_cache_dtype }}</span></div>
-        <div v-if="model.max_model_len" class="kv"><span class="k">最大上下文</span><span class="v mono">{{ fmtNum(model.max_model_len) }}</span></div>
-        <div v-if="model.model_type" class="kv"><span class="k">model_type</span><span class="v mono">{{ model.model_type }}</span></div>
+        <div v-for="[k, v] in compactRows" :key="k" class="kv"><span class="k">{{ k }}</span><span class="v mono">{{ v }}</span></div>
       </div>
-      <div class="kv">
+      <div class="kv mod-row">
         <span class="k">模态</span>
         <span class="v">
           <span class="tag" :class="{ on: modalities.vision }">vision</span>
           <span class="tag" :class="{ on: modalities.video }">video</span>
           <span class="tag" :class="{ on: modalities.audio }">audio</span>
         </span>
-      </div>
-      <div v-if="capabilities.length" class="kv">
-        <span class="k">能力</span>
-        <span class="v mono small">{{ capabilities.join(', ') }}</span>
       </div>
     </template>
     <div v-else class="placeholder"><span class="icon">⌁</span>暂无模型数据</div>
@@ -51,29 +45,67 @@ const props = defineProps({
 })
 
 const hasData = computed(() => !!(props.model.name || props.model.path))
-const paramsText = computed(() => {
-  const n = props.model.n_params
-  if (!n) return '—'
-  return `${fmtNum(n)} (${fmtParams(n)})`
-})
-const sizeText = computed(() => (props.model.file_size ? fmtBytes(props.model.file_size) : '—'))
+const modalities = computed(() => props.model.modalities || {})
 const mmprojText = computed(() => {
   const p = props.model.mmproj_path
-  if (!p) return '—'
+  if (!p) return null
   const s = props.model.mmproj_size ? ` · ${fmtBytes(props.model.mmproj_size)}` : ''
   return p.split('/').pop() + s
 })
-const modalities = computed(() => props.model.modalities || {})
-const capabilities = computed(() => props.model.capabilities || [])
+
+// 常驻只留必有值；缺值行直接消失（不再一排横杠）
+const compactRows = computed(() => {
+  const m = props.model
+  const rows = []
+  if (m.n_params) rows.push(['参数量', fmtParams(m.n_params)])
+  if (m.file_size) rows.push(['文件体积', fmtBytes(m.file_size)])
+  const ctxv = m.n_ctx ?? m.max_model_len
+  if (ctxv) rows.push(['上下文', fmtNum(ctxv)])
+  if (m.n_vocab) rows.push(['词表', fmtNum(m.n_vocab)])
+  return rows
+})
+
+// 其余全量元数据进悬停（popper）——只列有值的行
+const metaRows = computed(() => {
+  const m = props.model
+  const pairs = [
+    ['路径', m.path],
+    ['参数量', m.n_params ? `${fmtNum(m.n_params)} (${fmtParams(m.n_params)})` : null],
+    ['文件体积', m.file_size ? fmtBytes(m.file_size) : null],
+    ['量化', m.quantization || m.ftype || null],
+    ['嵌入维度', m.n_embd != null ? fmtNum(m.n_embd) : null],
+    ['词表大小', m.n_vocab != null ? fmtNum(m.n_vocab) : null],
+    ['vocab_type', m.vocab_type ?? null],
+    ['n_ctx', m.n_ctx != null ? fmtNum(m.n_ctx) : null],
+    ['最大上下文', m.max_model_len != null ? fmtNum(m.max_model_len) : null],
+    ['n_ctx_train', m.n_ctx_train != null ? fmtNum(m.n_ctx_train) : null],
+    ['KV 缓存', m.kv_cache_dtype ?? null],
+    ['model_type', m.model_type ?? null],
+    ['mmproj', mmprojText.value],
+    ['能力', (m.capabilities || []).join(', ') || null],
+    ['来源', m.owned_by ?? null],
+  ]
+  return pairs.filter(([, v]) => v !== null && v !== undefined && v !== '')
+})
 </script>
 
 <style scoped>
 .model { padding: 12px 16px; }
-.panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
-.panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; }
-.model-name-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-.mname { font-size: 14px; font-weight: 600; color: var(--cyan); }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; white-space: nowrap; }
+.model-name-row { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; min-width: 0; }
+.mname { font-size: 14px; font-weight: 600; color: var(--cyan); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kv { display: flex; gap: 8px; font-size: 12px; min-width: 0; margin-bottom: 5px; }
+.k { color: var(--text-dim); flex: 0 0 66px; }
+.v { color: var(--text); min-width: 0; word-break: break-all; }
+.v.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; column-gap: 14px; }
+.mod-row { margin-top: 2px; }
+.meta-trigger {
+  font-size: 10px; color: var(--cyan);
+  border: 1px dashed rgba(0, 229, 255, 0.45); border-radius: 3px;
+  padding: 2px 8px; cursor: default; white-space: nowrap;
+}
 .tag {
   display: inline-block;
   padding: 1px 8px;
@@ -84,4 +116,5 @@ const capabilities = computed(() => props.model.capabilities || [])
   color: var(--text-faint);
 }
 .tag.on { color: var(--green); border-color: rgba(0, 255, 157, 0.4); background: rgba(0, 255, 157, 0.07); }
+.placeholder { color: var(--text-faint); font-size: 12px; padding: 14px 2px; }
 </style>
