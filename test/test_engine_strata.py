@@ -498,7 +498,9 @@ def test_basalt_mtp_is_on_and_must_not_display_as_unknown():
     asyncio.run(e._fast_cycle())              # 快采每秒重建槽行，标记必须在快采侧也补上
     assert e.state["slots"][0]["speculative"] is True
     assert e.state["speculative"]["accept_rate"] == 0.744
-    assert e.ring_extras() == {"mtp_acceptance": 0.744}  # 趋势图有数据可画
+    rx = e.ring_extras()
+    assert rx["mtp_acceptance"] == 0.744          # 趋势图有数据可画
+    assert "req_running" in rx and "req_waiting" in rx   # 队列并发（十一批）
 
 
 def test_slot_draft_totals_tells_mirrored_from_independent():
@@ -669,7 +671,11 @@ def test_ring_extras_uses_mtp_acceptance_series_unscaled():
     e = _engine()
     e._apply_metrics(METRICS_IDLE, 0.0)
     e._apply_metrics(METRICS_BUSY, 2.0)
-    assert e.ring_extras() == {"mtp_acceptance": round(641 / 1125, 4)}
+    rx = e.ring_extras()
+    assert rx["mtp_acceptance"] == round(641 / 1125, 4)
+    # 队列并发序列（十一批）：METRICS_BUSY 的 running/waiting 原值入库
+    assert rx.get("req_running") is not None and "req_waiting" in rx
+    assert set(rx) <= {"mtp_acceptance", "req_running", "req_waiting"}
 
 
 # ---------------------------------------------------------------- 慢采 / 模型 / 槽位

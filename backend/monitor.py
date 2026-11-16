@@ -18,6 +18,7 @@ from .diff import DiffEngine
 from .engine import create_engine
 from .engine.detect import Detection, detect_engine
 from .engine.httpbase import EngineHttp
+from .history import ENGINE_SERIES
 from .engine.spec import PLACEHOLDER_ENGINE_TYPE, is_auto
 from .store import RingBuffer, downsample
 from .pollers.ssh_conn import SshConnection
@@ -346,8 +347,7 @@ class HostMonitor:
             if pts:
                 series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
 
-        for name in ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance",
-                     "accept_length"):
+        for name in ENGINE_SERIES:      # 环形序列白名单唯一来源（history.py）
             add(self.ring_engine, name)
         for name in HOST_SERIES:
             add(self.ring_host, name)

@@ -110,13 +110,29 @@ def test_queue_and_kv_pct():
     assert e.state["kv"]["used"] is None           # vLLM 不给 used/total，留空不硬造
 
 
+METRICS_V1_3 = """\
+vllm:num_requests_running 3
+vllm:num_requests_waiting 0
+vllm:kv_cache_usage_perc 0.70
+vllm:prompt_tokens_total 14000
+vllm:generation_tokens_total 5800
+vllm:spec_decode_num_draft_tokens_total 1200
+vllm:spec_decode_num_accepted_tokens_total 800
+"""
+
+
 def test_speeds_from_counter_deltas():
     e = _engine()
     e._apply_metrics(parse(METRICS_V1_1), 100.0)
     assert e.state["gen_speed_tps"] == 0.0
     e._apply_metrics(parse(METRICS_V1_2), 102.0)
-    assert e.state["gen_speed_tps"] == 1000.0      # (2800-800)/2
-    assert e.state["prompt_speed_tps"] == 2000.0   # (6000-2000)/2
+    assert e.state["gen_speed_tps"] == 1000.0      # (2800-800)/2 逐秒差分保留
+    # prompt 不再吃逐秒差分：chunked prefill 1s 拍内完成会漏采恒 0（十一批改 10s 滑窗）
+    assert e.state["prompt_speed_tps"] == 0.0      # 窗口仅 2s (<8s) 不更新
+    e._apply_metrics(parse(METRICS_V1_3), 113.0)
+    assert e.state["prompt_speed_tps"] == 923.08   # (14000-2000)/(113-100) 滑窗
+    assert e.state["gen_speed_tps"] == 272.73      # (5800-2800)/(113-102)
+
 
 
 def test_counter_reset_keeps_last_speed():
@@ -146,6 +162,9 @@ def test_ring_extras_use_persisted_series_names():
     extras = e.ring_extras()
     assert extras and set(extras) <= set(ENGINE_SERIES)
     assert extras["mtp_acceptance"] == 0.7     # 序列口径是 0–1 比值（前端 ×100），不得写百分比
+    # vLLM 的 KV 只有百分比 → kv_pct 独立序列（趋势图 kind=kv 走 % 轴）；队列并发同批入库
+    assert extras["kv_pct"] == 67.0
+    assert extras["req_running"] == 6 and extras["req_waiting"] == 2
 
 
 def test_missing_metrics_leaves_fields_empty_not_zero():
@@ -200,3 +219,65 @@ def test_factory_resolves_vllm_adapter():
     eng = create_engine(_cfg(), FakeEvents(), None, None)
     assert eng.type_name == "vllm"
     assert eng.display_name == "vLLM"
+
+
+# ---------------------------------------------------------------- 模型元数据探针（十一批）
+def test_parse_meta_hf_dir_fields_and_size_fallback():
+    import json as _json
+    from backend.engine.meta import parse_meta
+    raw = {"num_hidden_layers": 48, "hidden_size": 5120, "vocab_size": 151936,
+           "num_key_value_heads": 4, "num_nextn_predict_layers": 1,
+           "num_local_experts": 512, "num_experts_per_tok": 10,
+           "model_type": "qwen3_next", "arch": "Qwen3NextForCausalLM",
+           "quant_quant_method": "modelopt", "quant_bits": 4,
+           "weight_bytes": 13500000000, "dir_bytes": 14200000000}
+    out = parse_meta("META " + _json.dumps(raw))
+    assert out["n_layers"] == 48 and out["n_vocab"] == 151936
+    assert out["mtp_layers"] == 1                      # MTP 头
+    assert out["n_experts"] == 512 and out["n_experts_active"] == 10
+    assert out["quantization"] == "modelopt"
+    assert out["weight_bytes"] == 13500000000
+    assert out["file_size"] == 14200000000             # 目录字节兜底卡片体积口径
+
+
+def test_parse_meta_junk_returns_none():
+    from backend.engine.meta import parse_meta
+    assert parse_meta("") is None
+    assert parse_meta("nothing here") is None
+    assert parse_meta("META not-json") is None
+    assert parse_meta("META {}") is None
+
+
+class _FakeSsh:
+    def __init__(self, text):
+        self.text = text
+        self.cmd = None
+
+    async def exec_command(self, cmd, timeout=None):
+        self.cmd = cmd
+        return self.text
+
+
+def test_probe_model_meta_pure_python_and_cached_per_path():
+    from backend.engine.meta import probe_model_meta
+    ssh = _FakeSsh('META {"num_hidden_layers": 64}')
+    out = asyncio.run(probe_model_meta(ssh, "/root/models/Qwen"))
+    assert out == {"n_layers": 64}
+    assert ssh.cmd.startswith("python3 -c ")           # 纯 python3，监控机免安装
+    assert "/root/models/Qwen" in ssh.cmd
+    assert asyncio.run(probe_model_meta(_FakeSsh(None), "/x")) is None
+
+
+def test_slow_cycle_attaches_meta_once_per_path():
+    models = (True, 200, {"object": "list",
+                          "data": [{"id": "q", "root": "/root/models/q",
+                                    "max_model_len": 262144}]})
+    e = _engine(FakeHttp(models=models))
+    ssh = _FakeSsh('META {"num_hidden_layers": 48, "dir_bytes": 14000000000}')
+    e.ssh = ssh
+    asyncio.run(e._slow_cycle())
+    m = e.state["model"]
+    assert m["n_layers"] == 48 and m["file_size"] == 14000000000
+    n = len(ssh.cmd or "")
+    asyncio.run(e._slow_cycle())
+    assert ssh.cmd and len(ssh.cmd) == n               # 第二次不再重新探针（按 path 缓存）

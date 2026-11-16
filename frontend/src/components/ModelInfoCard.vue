@@ -58,10 +58,12 @@ const compactRows = computed(() => {
   const m = props.model
   const rows = []
   if (m.n_params) rows.push(['参数量', fmtParams(m.n_params)])
+  if (m.n_layers) rows.push(['层数', `${fmtNum(m.n_layers)} 层`])
   if (m.file_size) rows.push(['文件体积', fmtBytes(m.file_size)])
   const ctxv = m.n_ctx ?? m.max_model_len
   if (ctxv) rows.push(['上下文', fmtNum(ctxv)])
   if (m.n_vocab) rows.push(['词表', fmtNum(m.n_vocab)])
+  if (m.mtp_layers) rows.push(['MTP 头', `${m.mtp_layers} 层`])
   return rows
 })
 
@@ -73,14 +75,23 @@ const metaRows = computed(() => {
     ['参数量', m.n_params ? `${fmtNum(m.n_params)} (${fmtParams(m.n_params)})` : null],
     ['文件体积', m.file_size ? fmtBytes(m.file_size) : null],
     ['量化', m.quantization || m.ftype || null],
-    ['嵌入维度', m.n_embd != null ? fmtNum(m.n_embd) : null],
+    ['嵌入维度', m.hidden_size != null ? fmtNum(m.hidden_size) : (m.n_embd != null ? fmtNum(m.n_embd) : null)],
+    ['FFN 维度', m.intermediate_size != null ? fmtNum(m.intermediate_size) : null],
+    ['注意力头', m.n_heads != null ? fmtNum(m.n_heads) : null],
+    ['KV 头', m.n_kv_heads != null ? fmtNum(m.n_kv_heads) : null],
+    ['MoE 专家', m.n_experts != null
+      ? `${fmtNum(m.n_experts)}${m.n_experts_active != null ? `（每 token 激活 ${m.n_experts_active}）` : ''}`
+      : null],
+    ['MTP 头', m.mtp_layers != null ? `${m.mtp_layers} 层` : null],
+    ['权重字节', m.weight_bytes != null ? fmtBytes(m.weight_bytes) : null],
+    ['目录字节', m.dir_size != null ? fmtBytes(m.dir_size) : null],
+    ['架构', m.arch || m.model_type || null],
     ['词表大小', m.n_vocab != null ? fmtNum(m.n_vocab) : null],
     ['vocab_type', m.vocab_type ?? null],
     ['n_ctx', m.n_ctx != null ? fmtNum(m.n_ctx) : null],
     ['最大上下文', m.max_model_len != null ? fmtNum(m.max_model_len) : null],
     ['n_ctx_train', m.n_ctx_train != null ? fmtNum(m.n_ctx_train) : null],
     ['KV 缓存', m.kv_cache_dtype ?? null],
-    ['model_type', m.model_type ?? null],
     ['mmproj', mmprojText.value],
     ['能力', (m.capabilities || []).join(', ') || null],
     ['来源', m.owned_by ?? null],

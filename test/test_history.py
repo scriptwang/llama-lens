@@ -6,11 +6,15 @@ from backend.history import HistoryStore, HistoryWriter
 
 def test_store_write_query(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
-    store.write_engine([("h1", 1000, 10.0, 20.0, 100, None, None),
-                       ("h1", 1001, 11.0, 21.0, 101, 0.9, 3.5)])
+    store.write_engine([("h1", 1000, 10.0, 20.0, 100, None, None, 42.0, 1.0, 0.0),
+                       ("h1", 1001, 11.0, 21.0, 101, 0.9, 3.5, 72.5, 1.0, 2.0)])
     store.write_host([("h1", 1000, 50.0, 1000.0, 100.0, 5.0, 1.0, 2.0,
                        0.5, 0.4, 0.3, 0.2, json.dumps({"0": {"util": 90.0}}))])
-    assert len(store.query_engine("h1", 999, 1002)) == 2
+    rows = store.query_engine("h1", 999, 1002)
+    assert len(rows) == 2
+    # 新三序列（kv_pct/req_running/req_waiting）读回（ts=1000 行 idx 6/7/8）
+    r0 = [r for r in rows if r[0] == 1000][0]
+    assert r0[6] == 42.0 and r0[7] == 1.0 and r0[8] == 0.0
     hrows = store.query_host("h1", 999, 1002)
     assert len(hrows) == 1
     assert json.loads(hrows[0][11])["0"]["util"] == 90.0
@@ -36,7 +40,7 @@ def test_aggregate_minute(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
     m = 1800000000  # 分钟边界
     for i in range(60):
-        store.write_engine([("h1", m + i, 10.0 + i, 20.0, 100 + i, None, 3.5 + i)])
+        store.write_engine([("h1", m + i, 10.0 + i, 20.0, 100 + i, None, 3.5 + i, 40.0, 2.0, 1.0)])
         store.write_host([("h1", m + i, 50.0, 1000.0 + i, None, 1.0, 1.0,
                            2.0, None, None, None, None, None)])
     store.aggregate_minute("h1", m)
@@ -82,7 +86,7 @@ def test_cleanup_cutoff_advances_after_long_uptime(tmp_path, monkeypatch):
     w = HistoryWriter(store, flush_interval=1.0, raw_days=7, agg_days=90, events_days=30)
 
     clock["t"] = float(started + day)          # 启动后第 1 天写入的原始行
-    store.write_engine([("h1", started + day, 1.0, 2.0, 3.0, None, None)])
+    store.write_engine([("h1", started + day, 1.0, 2.0, 3.0, None, None, None, None, None)])
     assert len(store.query_engine("h1", started, started + 2 * day)) == 1
 
     clock["t"] = float(started + 10 * day)     # 进程跑了 10 天后的例行清理（raw_days=7）

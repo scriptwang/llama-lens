@@ -373,10 +373,17 @@ class SglangEngine(EngineAdapter):
         return self.state["gen_speed_tps"], self.state["prompt_speed_tps"], "api"
 
     def ring_extras(self) -> Optional[Dict[str, float]]:
+        out: Dict[str, float] = {}
         al = (self.state["speculative"] or {}).get("accept_length")
-        if al is None:
-            return None
-        return {"accept_length": al}
+        if al is not None:
+            out["accept_length"] = al
+        # 队列并发（十一批，趋势「请求队列」图）
+        req = self.state.get("requests") or {}
+        if req.get("running") is not None:
+            out["req_running"] = req["running"]
+        if req.get("waiting") is not None:
+            out["req_waiting"] = req["waiting"]
+        return out or None
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,
                     prompt: float, source: str) -> Dict[str, Any]:

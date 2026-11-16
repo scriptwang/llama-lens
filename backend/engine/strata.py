@@ -71,6 +71,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .base import EngineAdapter
 from .httpbase import EngineHttp, PollRunner
+from .meta import probe_model_meta
 from .prom import counter_delta
 from .spec import get_spec
 
@@ -385,6 +386,8 @@ class StrataEngine(EngineAdapter):
                                   fast_interval=ecfg.interval,
                                   slow_interval=ecfg.slow_interval,
                                   label=cfg.id)
+        self._meta_path: str = ""
+        self._meta_fails = 0
         self.state: Dict[str, Any] = {
             "online": False,
             "model": {},
@@ -746,6 +749,15 @@ class StrataEngine(EngineAdapter):
         if ok and isinstance(props, dict):
             if props.get("model_path"):
                 self.state["model"]["path"] = str(props["model_path"])
+            # 体积/结构探针（十一批）：GGUF 单文件走 stat 分支；按 path 缓存一次
+            path = self.state["model"].get("path")
+            if path and path != self._meta_path and self._meta_fails < 5:
+                meta = await probe_model_meta(self.ssh, path)
+                if meta:
+                    self.state["model"].update(meta)
+                    self._meta_path = path
+                else:
+                    self._meta_fails += 1
             if props.get("total_slots") is not None and self.state["requests"]["max_running"] is None:
                 self.state["requests"]["max_running"] = _as_int(props.get("total_slots"))
             if props.get("build_info") and not self.state["server"].get("version"):
@@ -794,6 +806,12 @@ class StrataEngine(EngineAdapter):
             # 序列名必须是 history.ENGINE_SERIES 里的 mtp_acceptance，口径 0–1 比值
             # （与 ninfer 同一约定，前端 spark/趋势图统一 ×100，这里不得再乘）
             out["mtp_acceptance"] = spec["accept_rate"]
+        # 队列并发（十一批，趋势「请求队列」图）：live 槽位 gauge 原值
+        req = self.state["requests"]
+        if req.get("running") is not None:
+            out["req_running"] = req["running"]
+        if req.get("waiting") is not None:
+            out["req_waiting"] = req["waiting"]
         return out or None
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,

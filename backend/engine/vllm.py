@@ -14,10 +14,12 @@ KV 占用从 vllm:gpu_cache_usage_perc 改名 vllm:kv_cache_usage_perc）。
 """
 import logging
 import time
+from collections import deque
 from typing import Any, Dict, Optional, Tuple
 
 from .base import EngineAdapter
 from .httpbase import EngineHttp, PollRunner
+from .meta import probe_model_meta
 from .prom import counter_delta, gauge, parse
 from .spec import get_spec
 
@@ -65,6 +67,11 @@ class VllmEngine(EngineAdapter):
         self._counters: Dict[str, float] = {}
         self._counter_ts: Optional[float] = None
         self._model_name: str = ""
+        # prompt_speed 滑窗样本 (ts, prompt_tokens 累计)——见 _apply_metrics 注释
+        self._prompt_hist: deque = deque(maxlen=16)
+        # 模型元数据探针按 path 缓存；失败最多重试 5 次（防 ssh 断时慢周期刷屏）
+        self._meta_path: str = ""
+        self._meta_fails = 0
 
     # ------------------------------------------------------------------
     @property
@@ -115,6 +122,7 @@ class VllmEngine(EngineAdapter):
         if not online:
             self._counters = {}
             self._counter_ts = None
+            self._prompt_hist.clear()
         return online
 
     def _apply_metrics(self, metrics: Dict[str, Any], now: float) -> None:
@@ -153,14 +161,24 @@ class VllmEngine(EngineAdapter):
 
         dt = 0.0 if self._counter_ts is None else now - self._counter_ts
         if dt > 0:
-            for field, key in (("gen_tokens", "gen_speed_tps"),
-                               ("prompt_tokens", "prompt_speed_tps")):
-                name = self._resolved.get(field)
-                if not name or field not in cur:
-                    continue
-                d = counter_delta(self._counters.get(name), cur[field])
+            name = self._resolved.get("gen_tokens")
+            if name and "gen_tokens" in cur:
+                d = counter_delta(self._counters.get(name), cur["gen_tokens"])
                 if d is not None:
-                    st[key] = round(d / dt, 2)
+                    st["gen_speed_tps"] = round(d / dt, 2)
+
+        # prompt_speed 用 ~10s 滑窗差分：vLLM V1 chunked prefill 常在一个 1s 拍内
+        # 完成整段 prompt，逐秒差分漏采 → 恒 0（SGLang 同病同治，2026-10-02 已实锤）。
+        if self._resolved.get("prompt_tokens") and "prompt_tokens" in cur:
+            self._prompt_hist.append((now, cur["prompt_tokens"]))
+            for ts0, v0 in self._prompt_hist:
+                span = now - ts0
+                if span < 8.0:
+                    continue
+                d = cur["prompt_tokens"] - v0
+                if d >= 0:                       # 计数器回退（引擎重启）→ 留旧值重建基线
+                    st["prompt_speed_tps"] = round(d / span, 2)
+                break
 
         if draft is not None and accept is not None:
             d_draft = counter_delta(self._counters.get(self._resolved.get("spec_draft", "")), draft)
@@ -193,6 +211,15 @@ class VllmEngine(EngineAdapter):
             m["max_model_len"] = int(items[0]["max_model_len"])
         if items[0].get("root"):
             m["path"] = str(items[0]["root"])
+        # 模型结构元数据（层数/词表/量化/MTP 头/体积）：path 成功探针一次即缓存
+        path = m.get("path")
+        if path and path != self._meta_path and self._meta_fails < 5:
+            meta = await probe_model_meta(self.ssh, path)
+            if meta:
+                m.update(meta)
+                self._meta_path = path
+            else:
+                self._meta_fails += 1
         if mid != self._model_name:
             self._model_name = mid
             self.events.set_model(time.time(), mid)
@@ -203,12 +230,23 @@ class VllmEngine(EngineAdapter):
 
     def ring_extras(self) -> Optional[Dict[str, float]]:
         spec = self.state["speculative"]
-        if spec.get("accept_rate") is None:
-            return None
-        # 时序列名必须是 history.ENGINE_SERIES 里的 mtp_acceptance；
-        # 自造 accept_rate 会被 HistoryWriter 静默丢弃（ts_engine 无该列）。
-        # 序列口径是 0–1 比值（前端 spark/趋势图统一 ×100），不得再 ×100。
-        return {"mtp_acceptance": spec["accept_rate"]}
+        out: Dict[str, float] = {}
+        if spec.get("accept_rate") is not None:
+            # 时序列名必须是 history.ENGINE_SERIES 里的 mtp_acceptance；
+            # 自造 accept_rate 会被 HistoryWriter 静默丢弃（ts_engine 无该列）。
+            # 序列口径是 0–1 比值（前端 spark/趋势图统一 ×100），不得再 ×100。
+            out["mtp_acceptance"] = spec["accept_rate"]
+        # vLLM 的 KV 只有百分比（kv/gpu_cache_usage_perc），tokens 口径不存在：
+        # kv_pct 独立成序列，趋势图按 ctx.kind=kv 走 % 轴（十一批，修「KV 看不到」）
+        pct = self.state["kv"].get("pct")
+        if pct is not None:
+            out["kv_pct"] = pct
+        req = self.state["requests"]
+        if req.get("running") is not None:
+            out["req_running"] = req["running"]
+        if req.get("waiting") is not None:
+            out["req_waiting"] = req["waiting"]
+        return out or None
 
     def build_block(self, host_metrics: Dict[str, Any], gen: float,
                     prompt: float, source: str) -> Dict[str, Any]:

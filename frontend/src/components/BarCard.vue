@@ -1,5 +1,5 @@
 <template>
-  <div class="barcard glass" :class="levelClass">
+  <div class="barcard glass" :class="levelClass" :title="hint">
     <div class="barcard-head">
       <span class="barcard-title">{{ title }}</span>
       <span v-if="badge" class="badge danger small">{{ badge }}</span>
@@ -41,10 +41,11 @@ const props = defineProps({
   barMax: { type: Number, default: null }, // null = 动态（60s 峰值取整）
   progress: { type: Number, default: null }, // 0-1；设置后条位显示进度（预填充），刻度 0/50/100%
   spark: { type: Array, default: () => [] }, // [[ts, value], ...] 60s
+  hint: { type: String, default: '' }, // 悬停 tooltip（口径说明等）
   sub: { type: String, default: '' },
   badge: { type: String, default: '' },
   foot: { type: String, default: '' }, // 底行前缀；后接 60s 峰/谷/均
-  fmt: { type: Function, default: null }, // 大数字格式化（缺省 toFixed(digits)）,
+  fmt: { type: Function, default: null }, // 大数字格式化（缺省 toFixed(digits)）
   fmtCompact: { type: Function, default: null }, // 刻度/峰谷均格式化（缺省整数）
   // 分段堆叠条（仿 MemPanel 内存条）：[{pct, cls: used|cache|free, title}]；
   // 设置后替代单段 bar 与刻度行（KV 池：驻留[缓存可回收] + 可用）

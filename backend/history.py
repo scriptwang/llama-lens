@@ -20,7 +20,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS ts_engine (
   host_id TEXT NOT NULL, ts INTEGER NOT NULL,
   gen_speed REAL, prompt_speed REAL, ctx_used REAL, mtp_acceptance REAL,
-  accept_length REAL,
+  accept_length REAL, kv_pct REAL, req_running REAL, req_waiting REAL,
   PRIMARY KEY (host_id, ts)
 );
 CREATE TABLE IF NOT EXISTS ts_host (
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS ts_host (
 CREATE TABLE IF NOT EXISTS ts_engine_1m (
   host_id TEXT NOT NULL, ts INTEGER NOT NULL,
   gen_avg REAL, gen_max REAL, prompt_avg REAL, ctx_max REAL, mtp_avg REAL,
-  accept_avg REAL,
+  accept_avg REAL, kv_avg REAL, req_run_avg REAL, req_wait_avg REAL,
   PRIMARY KEY (host_id, ts)
 );
 CREATE TABLE IF NOT EXISTS ts_host_1m (
@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_host_ts ON events(host_id, ts);
 """
 
-ENGINE_SERIES = ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance", "accept_length")
+ENGINE_SERIES = ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance", "accept_length",
+               "kv_pct", "req_running", "req_waiting")
 HOST_SERIES = ("cpu", "mem_used", "mem_buff_cache", "swap_used",
                "net_rx", "net_tx", "proc_cpu", "load_1", "load_5", "load_15")
 GPU_KINDS = {"gpu_util": "util", "gpu_mem": "mem", "gpu_temp": "temp", "gpu_power": "power"}
@@ -93,7 +94,10 @@ class HistoryStore:
         self._conn.executescript(SCHEMA)
         self._conn.commit()
         # 旧库非破坏性迁移：新列缺失时 ALTER 追加（旧行为保持不变）
-        for table, col in (("ts_engine", "accept_length REAL"), ("ts_engine_1m", "accept_avg REAL")):
+        for table, col in (("ts_engine", "accept_length REAL"), ("ts_engine_1m", "accept_avg REAL"),
+                  ("ts_engine", "kv_pct REAL"), ("ts_engine", "req_running REAL"),
+                  ("ts_engine", "req_waiting REAL"), ("ts_engine_1m", "kv_avg REAL"),
+                  ("ts_engine_1m", "req_run_avg REAL"), ("ts_engine_1m", "req_wait_avg REAL")):
             try:
                 cols = [r[1] for r in self._conn.execute("PRAGMA table_info(%s)" % table)]
                 if col.split()[0] not in cols:
@@ -123,7 +127,7 @@ class HistoryStore:
             return
         with self._lock:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO ts_engine VALUES (?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO ts_engine VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
     def write_host(self, rows: List[Tuple]) -> None:
@@ -139,7 +143,7 @@ class HistoryStore:
             return
         with self._lock:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO ts_engine_1m VALUES (?,?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO ts_engine_1m VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
     def write_host_1m(self, rows: List[Tuple]) -> None:
@@ -162,7 +166,8 @@ class HistoryStore:
     # 读
     # ------------------------------------------------------------------
     def query_engine(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
-        sql = ("SELECT ts, gen_speed, prompt_speed, ctx_used, mtp_acceptance, accept_length "
+        sql = ("SELECT ts, gen_speed, prompt_speed, ctx_used, mtp_acceptance, accept_length, "
+               "kv_pct, req_running, req_waiting "
                "FROM ts_engine WHERE host_id=? AND ts BETWEEN ? AND ?")
         params: List[Any] = [host_id, t0, t1]
         if stride > 1:
@@ -185,7 +190,8 @@ class HistoryStore:
             return self._conn.execute(sql, params).fetchall()
 
     def query_engine_1m(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
-        sql = ("SELECT ts, gen_avg, gen_max, prompt_avg, ctx_max, mtp_avg, accept_avg "
+        sql = ("SELECT ts, gen_avg, gen_max, prompt_avg, ctx_max, mtp_avg, accept_avg, "
+               "kv_avg, req_run_avg, req_wait_avg "
                "FROM ts_engine_1m WHERE host_id=? AND ts BETWEEN ? AND ?")
         params: List[Any] = [host_id, t0, t1]
         if stride > 1:
@@ -241,7 +247,8 @@ class HistoryStore:
             def _max(idx):
                 vs = [r[idx] for r in ll if r[idx] is not None]
                 return max(vs) if vs else None
-            self.write_engine_1m([(host_id, t0, _avg(1), _max(1), _avg(2), _max(3), _avg(4), _avg(5))])
+            self.write_engine_1m([(host_id, t0, _avg(1), _max(1), _avg(2), _max(3), _avg(4), _avg(5),
+                                  _avg(6), _avg(7), _avg(8))])
         hh = self.query_host(host_id, t0, t1)
         if hh:
             def _havg(idx):
@@ -366,7 +373,8 @@ class HistoryWriter:
             self._engine_rows, self._host, self._events = {}, {}, []
         if engine_rows:
             rows = [(h, ts, d.get("gen_speed"), d.get("prompt_speed"),
-                     d.get("ctx_used"), d.get("mtp_acceptance"), d.get("accept_length"))
+                     d.get("ctx_used"), d.get("mtp_acceptance"), d.get("accept_length"),
+                     d.get("kv_pct"), d.get("req_running"), d.get("req_waiting"))
                     for (h, ts), d in engine_rows.items()]
             self._store.write_engine(rows)
         if host:

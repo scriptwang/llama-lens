@@ -20,12 +20,12 @@ MEMORY_MAX_WINDOW = 3600
 RAW_MAX_WINDOW = 604800
 
 _ENGINE_COLS = {"gen_speed": 1, "prompt_speed": 2, "ctx_used": 3, "mtp_acceptance": 4,
-               "accept_length": 5}
+               "accept_length": 5, "kv_pct": 6, "req_running": 7, "req_waiting": 8}
 _HOST_COLS = {"cpu": 1, "mem_used": 2, "mem_buff_cache": 3, "swap_used": 4,
               "net_rx": 5, "net_tx": 6, "proc_cpu": 7,
               "load_1": 8, "load_5": 9, "load_15": 10}
 _ENGINE_1M_COLS = {"gen_speed": 1, "prompt_speed": 3, "ctx_used": 4, "mtp_acceptance": 5,
-                  "accept_length": 6}
+                  "accept_length": 6, "kv_pct": 7, "req_running": 8, "req_waiting": 9}
 _HOST_1M_COLS = {"cpu": 1, "mem_used": 2, "swap_used": 3,
                  "net_rx": 4, "net_tx": 5, "proc_cpu": 6}
 _GPU_KEYS = (("util", "gpu_util_"), ("mem", "gpu_mem_"), ("temp", "gpu_temp_"),

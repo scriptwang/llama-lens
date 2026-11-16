@@ -54,6 +54,7 @@
           <div class="gauge-row">
             <BarCard
               title="Token 生成速度"
+              :hint="speedNote"
               :value="engineOnline ? eng.gen_speed_tps : null"
               unit="tok/s"
               :spark="sparkGen"
@@ -62,6 +63,7 @@
             />
             <BarCard
               title="预填充速度"
+              :hint="speedNote"
               :value="promptVal"
               unit="tok/s"
               :progress="prefillProgress"
@@ -139,7 +141,8 @@
             <div class="trend-group">{{ engineDisplay }}</div>
             <TrendChart title="Token 生成速度" unit="tok/s" :series="chartGen" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="预填充速度" unit="tok/s" :series="chartPrompt" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
-            <TrendChart :title="ctxKind === 'kv' ? 'KV 池占用（驻留+缓存）' : '上下文占用'" unit="tokens" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :y-max="ctxTotal || null" :height="170" />
+            <TrendChart :title="ctxKind === 'kv' ? 'KV 池占用' : '上下文占用'" :unit="ctxKind === 'kv' ? '%' : 'tokens'" :series="chartCtx" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :y-max="ctxKind === 'kv' ? 100 : (ctxTotal || null)" :height="170" />
+            <TrendChart v-if="hasQueue" title="请求队列" unit="req" :series="chartQueue" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <div class="trend-group">GPU</div>
             <TrendChart title="GPU 利用率" unit="%" :series="chartGpuUtil" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" />
             <TrendChart title="GPU 显存" unit="MB" :series="chartGpuMem" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
@@ -471,8 +474,9 @@ const ctxSegments = computed(() => {
 // 可用余量的 60s spark：ctx_used 序列按容量取反
 const sparkKvAvail = computed(() => {
   const t = ctxTotal.value
-  if (t === null || t === undefined) return []
-  return mapTail('ctx_used', (v) => Math.max(0, t - v))
+  if (t !== null && t !== undefined) return mapTail('ctx_used', (v) => Math.max(0, t - v))
+  // vLLM 无 tokens 容量：可用余量 = 100 − kv_pct
+  return mapTail('kv_pct', (v) => Math.max(0, 100 - v))
 })
 const fmtCtxNum = (v) => fmtNum(v, 0)
 const ctxBadge = computed(() => (ctx.value.truncated ? '已截断' : ''))
@@ -709,6 +713,22 @@ function seriesOf(name, opts = {}) {
   return { name: opts.name || name, ts: s.ts, values: s.values, color: opts.color, step: opts.step, area: opts.area, stack: opts.stack, markLine: opts.markLine, connectNulls: opts.connectNulls }
 }
 
+// 请求队列（十一批补 MTP 移除后的第 4 图位）：gauge 原值，vLLM/SGLang/Strata 有；
+// llama.cpp 无队列概念 → 整图隐藏，不占空框
+const hasQueue = computed(() => !!eng.value.queue)
+const chartQueue = computed(() => {
+  const out = []
+  const r = seriesOf('req_running', { name: '执行中', color: chartTheme().cyan })
+  const w = seriesOf('req_waiting', { name: '排队', color: chartTheme().amber })
+  if (r) out.push(r)
+  if (w) out.push(w)
+  return out
+})
+// 聚合吞吐口径：vLLM 类批量引擎的速度是全并发之和，与 llama.cpp 单流数值不可直接比
+const speedNote = computed(() => hasQueue.value
+  ? '口径：所有并发请求的 token 之和（批量吞吐），非单请求速度；当前并发见「请求队列」图'
+  : '')
+
 const chartGen = computed(() => {
   const s = seriesOf('gen_speed', { name: 'gen', color: chartTheme().cyan, area: true })
   return s ? [s] : []
@@ -784,6 +804,10 @@ const chartLoad = computed(() => {
   return out
 })
 const chartCtx = computed(() => {
+  if (ctxKind === 'kv') {
+    const p = seriesOf('kv_pct', { name: 'kv%', color: chartTheme().cyan, area: true })
+    return p ? [p] : []
+  }
   const s = seriesOf('ctx_used', { name: 'n_tokens', color: chartTheme().cyan })
   if (!s) return []
   const total = ctxTotal.value

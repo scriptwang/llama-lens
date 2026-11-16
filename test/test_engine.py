@@ -164,7 +164,9 @@ def test_sglang_apply_loads():
     # 第二次：KV 占用 1500 → 1650（decode token 不变），窗口 2s → 75 t/s
     eng._apply_loads(_loads_payload(prefill=300, used=1150), 1002.0)
     assert eng.state["prompt_speed_tps"] == 75.0
-    assert eng.ring_extras() == {"accept_length": 3.2}
+    rx = eng.ring_extras()
+    assert rx["accept_length"] == 3.2
+    assert rx["req_running"] == 4 and rx["req_waiting"] == 0   # 队列并发（十一批）
 
 
 def test_sglang_prompt_speed_window():
@@ -467,13 +469,17 @@ def test_health_engine_fields(tmp_path):
 # ---------------------------------------------------------------- history
 def test_history_accept_length_write_query(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
-    store.write_engine([("h1", 1000, 40.0, 120.0, 500.0, 0.85, 3.5)])
+    store.write_engine([("h1", 1000, 40.0, 120.0, 500.0, 0.85, 3.5, 72.5, 2.0, 1.0)])
     rows = store.query_engine("h1", 0, 2000)
     assert rows[0][5] == 3.5
     cols = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine)")]
     assert "accept_length" in cols
+    # 十一批新列：kv_pct / req_running / req_waiting（vLLM KV% 与队列并发）
+    assert {"kv_pct", "req_running", "req_waiting"} <= set(cols)
     cols1m = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine_1m)")]
     assert "accept_avg" in cols1m
+    assert rows[0][6] == 72.5 and rows[0][7] == 2.0 and rows[0][8] == 1.0
+    assert {"kv_avg", "req_run_avg", "req_wait_avg"} <= set(cols1m)
     store.close()
 
 
@@ -492,6 +498,9 @@ def test_history_migration_adds_accept_length(tmp_path):
     store = HistoryStore(db)
     cols = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine)")]
     assert "accept_length" in cols
+    # 十一批新列：kv_pct / req_running / req_waiting（vLLM KV% 与队列并发）
+    assert {"kv_pct", "req_running", "req_waiting"} <= set(cols)
     cols1m = [r[1] for r in store._conn.execute("PRAGMA table_info(ts_engine_1m)")]
     assert "accept_avg" in cols1m
+    assert {"kv_avg", "req_run_avg", "req_wait_avg"} <= set(cols1m)
     store.close()
