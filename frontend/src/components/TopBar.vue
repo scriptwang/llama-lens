@@ -2,8 +2,25 @@
   <header class="topbar">
     <router-link to="/" class="back">← 主机</router-link>
     <div class="host-info">
-      <span class="dot" :class="dotClass"></span>
-      <span class="hostname" :title="hostName">{{ hostName }}</span>
+      <!-- 主机名即切换器（点击展开）：省去「回门户再点进来」的往返（2026-11-16 用户） -->
+      <el-dropdown trigger="click" @command="switchHost" @visible-change="onSwitchOpen">
+        <span class="host-switch">
+          <span class="dot" :class="dotClass"></span>
+          <span class="hostname" :title="hostName">{{ hostName }}</span>
+          <el-icon class="caret"><ArrowDown /></el-icon>
+        </span>
+        <template #dropdown>
+          <el-dropdown-menu class="host-switch-menu">
+            <el-dropdown-item v-for="h in switchHosts" :key="h.id" :command="h.id"
+                              :disabled="h.id === hostId">
+              <span class="sw-dot" :class="swDotClass(h)"></span>
+              <span class="sw-name" :class="{ cur: h.id === hostId }">{{ h.name || h.id }}</span>
+              <span v-if="h.engine_name" class="sw-eng mono">{{ h.engine_name }}</span>
+            </el-dropdown-item>
+            <li v-if="!switchHosts.length" class="sw-empty dim">加载中…</li>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
       <span v-if="modelName" class="model mono dim" :title="modelTitle">· {{ modelName }}</span>
     </div>
 
@@ -91,6 +108,8 @@ import DiagnosticDialog from './DiagnosticDialog.vue'
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
+import { ArrowDown } from '@element-plus/icons-vue'
+import { useRouter } from 'vue-router'
 import http from '../api/client'
 import { api } from '../api'
 import { tabTitle } from '../speed'
@@ -112,6 +131,29 @@ const props = defineProps({
 const emit = defineEmits(['update:mode'])
 
 const diagVisible = ref(false)
+
+// ---------------- 主机切换器（顶栏主机名下拉，2026-11-16 用户：不用回门户再点进来） ----------------
+const router = useRouter()
+const switchHosts = ref([])
+let switchLoaded = false
+
+async function onSwitchOpen(open) {
+  if (!open) return
+  try {
+    switchHosts.value = await api.hosts()   // 打开即刷新：状态点要当下真相，不缓存
+  } catch { /* 未登录/网络抖动：保持旧列表，不清空 */ }
+}
+
+function switchHost(id) {
+  if (id && id !== props.hostId) router.push(`/host/${id}`)
+}
+
+// 徽章阶梯与门户 HostCard/顶栏一致：不可达红 → 无引擎灰 → 引擎离线琥珀 → 在线绿
+function swDotClass(h) {
+  if (!h.ssh_ok) return 'danger'
+  if (!h.online) return h.engine_name === '未识别' ? 'muted' : 'amber'
+  return 'online'
+}
 
 // ---------------- 电源快捷入口（与功耗页同一套接口 + 审计链） ----------------
 // pwr = /api/power/overview 里本主机那一条：state / suspended / mac / actions_allowed
@@ -502,6 +544,10 @@ watch(() => props.hostId, loadPwr)
 .back { color: var(--text-dim); font-size: 13px; flex: none; }
 .back:hover { color: var(--cyan); text-decoration: none; }
 .host-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.host-switch { display: inline-flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; outline: none; }
+.host-switch:hover .hostname { color: var(--cyan); }
+.host-switch .caret { font-size: 12px; color: var(--text-faint); }
+.host-switch:hover .caret { color: var(--cyan); }
 .hostname { font-size: 15px; font-weight: 600; min-width: 96px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .model { color: var(--text-dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stats { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; }

@@ -297,6 +297,17 @@ a:hover { text-decoration: underline; }
 }
 .isa-pop .pop-foot { margin-top: 8px; font-size: 10px; color: var(--text-faint); }
 
+/* 顶栏主机切换下拉（TopBar，popper teleport 到 body） */
+.host-switch-menu .el-dropdown-menu__item { min-width: 220px; }
+.host-switch-menu .sw-dot { width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; flex: 0 0 auto; background: var(--text-faint); }
+.host-switch-menu .sw-dot.online { background: var(--green); }
+.host-switch-menu .sw-dot.amber { background: var(--amber); }
+.host-switch-menu .sw-dot.danger { background: var(--red); }
+.host-switch-menu .sw-dot.muted { background: var(--text-faint); }
+.host-switch-menu .sw-name.cur { color: var(--cyan); font-weight: 600; }
+.host-switch-menu .sw-eng { margin-left: 10px; font-size: 10px; color: var(--text-dim); }
+.host-switch-menu .sw-empty { padding: 8px 16px; font-size: 11px; list-style: none; }
+
 /* 模型元数据 popper（ModelInfoCard，teleport 到 body 故样式在全局） */
 .model-pop .pop-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; max-height: 320px; overflow-y: auto; font-size: 11px; }
 .model-pop .pk { color: var(--text-dim); white-space: nowrap; }
