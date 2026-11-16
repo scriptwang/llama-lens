@@ -2,28 +2,26 @@
   <div class="panel glass">
     <div class="panel-head">
       <span class="panel-title">网络</span>
-      <span class="mono dim small">{{ ifaces.length }} 个网卡</span>
+      <span class="mono dim small">{{ ifaces.length }} 网卡</span>
     </div>
     <div class="scroll">
       <table class="tbl mono">
         <thead>
-          <tr>
-            <th>网卡</th><th>IP</th><th class="num">下行</th><th class="num">上行</th>
-            <th class="num">累计 ↓</th><th class="num">累计 ↑</th><th class="num">链路</th><th>状态</th>
-          </tr>
+          <tr><th>网卡</th><th>IP</th><th>驱动</th><th class="num">下行</th><th class="num">上行</th><th class="num">累计 ↓</th><th class="num">累计 ↑</th><th class="num">链路</th><th class="num">状态</th></tr>
         </thead>
         <tbody>
-          <tr v-for="n in ifaces" :key="n.name">
-            <td>{{ n.name }}</td>
-            <td class="dim">{{ (n.ips || []).map(stripCidr).join(' ') || '—' }}</td>
-            <td class="num" style="color: var(--cyan)">{{ n.rx_mb_s.toFixed(2) }} MB/s</td>
-            <td class="num" style="color: var(--green)">{{ n.tx_mb_s.toFixed(2) }} MB/s</td>
-            <td class="num dim">{{ fmtBytes(n.rx_total_mb * 1024 * 1024) }}</td>
-            <td class="num dim">{{ fmtBytes(n.tx_total_mb * 1024 * 1024) }}</td>
-            <td class="num dim">{{ linkText(n.speed_mbps) }}</td>
-            <td><span :class="n.state === 'up' ? 'net-up' : 'net-down'">{{ n.state || '—' }}</span></td>
+          <tr v-for="i in ifaces" :key="i.name">
+            <td :title="hwText(i)">{{ i.name }}</td>
+            <td class="dim">{{ stripCidr(i.ips) || '—' }}</td>
+            <td class="dim">{{ i.driver || '虚拟' }}</td>
+            <td class="num" style="color: var(--cyan)">{{ i.rx_mb_s.toFixed(2) }}</td>
+            <td class="num" style="color: var(--green)">{{ i.tx_mb_s.toFixed(2) }}</td>
+            <td class="num" :class="{ 'net-err': hasErr(i) }" :title="errText(i)">{{ fmtTotal(i.rx_total_mb) }}</td>
+            <td class="num" :class="{ 'net-err': hasErr(i) }" :title="errText(i)">{{ fmtTotal(i.tx_total_mb) }}</td>
+            <td class="num dim">{{ linkText(i.speed_mbps) }}</td>
+            <td class="num" :class="i.state === 'up' ? 'net-up' : i.state === 'down' ? 'net-down' : 'dim'">{{ i.state || '—' }}</td>
           </tr>
-          <tr v-if="!ifaces.length"><td colspan="8" class="faint">无数据</td></tr>
+          <tr v-if="!ifaces.length"><td colspan="9" class="faint">无数据</td></tr>
         </tbody>
       </table>
     </div>
@@ -32,29 +30,51 @@
 
 <script setup>
 import { computed } from 'vue'
-import { fmtBytes } from '../utils'
 
 const props = defineProps({
   net: { type: Object, default: () => ({}) }
 })
+
 const ifaces = computed(() => props.net.ifaces || [])
-const stripCidr = (ip) => ip.split('/')[0]
-function linkText(mbps) {
-  if (mbps === null || mbps === undefined) return '—'
-  if (mbps >= 1000) {
-    const g = mbps / 1000
-    return (Number.isInteger(g) ? g : g.toFixed(1)) + ' Gb/s'
-  }
-  return mbps + ' Mb/s'
+
+function stripCidr(ips) {
+  return (ips || []).map(s => s.split('/')[0]).join(' ')
+}
+function linkText(s) {
+  if (s === null || s === undefined) return '—'
+  if (s >= 10000) return (s / 1000) + ' Gb/s'
+  if (s >= 1000) return (s / 1000 % 1 ? (s / 1000).toFixed(1) : s / 1000) + ' Gb/s'
+  return s + ' Mb/s'
+}
+function hwText(i) {
+  const parts = []
+  if (i.driver) parts.push('驱动 ' + i.driver)
+  if (i.pci) parts.push('PCI ' + i.pci)
+  if (i.mac) parts.push('MAC ' + i.mac)
+  if (i.mtu) parts.push('MTU ' + i.mtu)
+  return parts.join(' · ') || null
+}
+function hasErr(i) {
+  return (i.rx_errs || 0) + (i.tx_errs || 0) + (i.rx_drop || 0) + (i.tx_drop || 0) > 0
+}
+function errText(i) {
+  if (!hasErr(i)) return '无错误/丢包'
+  return `err ↓${i.rx_errs || 0}/↑${i.tx_errs || 0} · drop ↓${i.rx_drop || 0}/↑${i.tx_drop || 0}（累计）`
+}
+function fmtTotal(mb) {
+  if (mb === null || mb === undefined) return '—'
+  if (mb >= 1024 * 1024) return (mb / 1024 / 1024).toFixed(1) + ' TB'
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB'
+  return mb.toFixed(0) + ' MB'
 }
 </script>
 
 <style scoped>
-.panel { padding: 12px 16px; }
+.panel { padding: 12px 16px; display: flex; flex-direction: column; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
 .panel-title { font-size: 11px; color: var(--text-dim); letter-spacing: 1px; }
-/* 网卡限高滚动（滤掉 PVE fwbr/fwln/fwpr/vnet 防火墙对后仍多的主机）；卡底半透明不钉表头 */
 .scroll { max-height: 240px; overflow-y: auto; }
 .net-up { color: var(--green); }
 .net-down { color: var(--red); }
+.net-err { color: var(--amber); }
 </style>

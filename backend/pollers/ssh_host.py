@@ -93,16 +93,25 @@ cat /proc/uptime
 echo '==NET=='
 cat /proc/net/dev
 echo '==NETINFO=='
-# 每网卡静态+状态：operstate/speed/mtu + IPv4（down 网卡读 speed 会报错，重定向吞掉）
-for f in /sys/class/net/*; do n=${{f##*/}}; [ "$n" = lo ] && continue; echo "$n|$(cat $f/operstate 2>/dev/null)|$(cat $f/speed 2>/dev/null)|$(cat $f/mtu 2>/dev/null)"; done
+# 每网卡静态+状态：name|operstate|speed|mtu|mac|driver|pci + IPv4（down 卡读 speed 会报错，重定向吞掉）
+# driver/pci 走 /sys symlink（不依赖 ethtool）：虚拟口（vmbr0 等）无 device 目录 → 空
+for f in /sys/class/net/*; do n=${{f##*/}}; [ "$n" = lo ] && continue; echo "$n|$(cat $f/operstate 2>/dev/null)|$(cat $f/speed 2>/dev/null)|$(cat $f/mtu 2>/dev/null)|$(cat $f/address 2>/dev/null)|$(basename $(readlink $f/device/driver 2>/dev/null) 2>/dev/null)|$(basename $(readlink $f/device 2>/dev/null) 2>/dev/null)"; done
 ip -o -4 addr show 2>/dev/null | awk '{{print "IP|" $2 "|" $4}}'
 echo '==DISKIO=='
 awk '$3 ~ /^(sd|vd|nvme)/ && $3 !~ /p[0-9]+$/ && $3 !~ /^[sv]d[a-z]+[0-9]+$/ {{print}}' /proc/diskstats
 echo '==BLKINFO=='
-# 每块物理盘身份：型号/容量(512e)/是否机械（loop/zram/dm 除外）
-for d in /sys/block/*; do n=${{d##*/}}; case "$n" in loop*|zram*|dm-*) continue;; esac; m=$(cat $d/device/model 2>/dev/null); s=$(cat $d/size 2>/dev/null); r=$(cat $d/queue/rotational 2>/dev/null); echo "$n|$m|$s|$r"; done
+# 每块盘/分区身份：型号/容量(512e)/是否机械。/sys/block 只有整盘，/sys/class/block 才含分区——
+# 分区容量是「未分区 vs 已分区未纳入」的账本依据（loop/zram/dm 除外）
+for d in /sys/class/block/*; do n=${{d##*/}}; case "$n" in loop*|zram*|dm-*) continue;; esac; m=$(cat $d/device/model 2>/dev/null); s=$(cat $d/size 2>/dev/null); r=$(cat $d/queue/rotational 2>/dev/null); echo "$n|$m|$s|$r"; done
 echo '==DF=='
 df -B1 --output=source,target,fstype,size,used,avail,pcent,ipcent {df_mounts} 2>/dev/null
+echo '==MOUNTS=='
+# 挂载项（ro/relatime/zfs compress 等）：device mountpoint fstype options …
+cat /proc/mounts 2>/dev/null
+echo '==LVM=='
+# LVM 归属+空间账：PV→VG + PV 容量/空闲 extent（字节）。/dev/mapper/<vg>-<lv> 经 VG 反查母盘，
+# 才能把「已用/可用」归到物理盘行；VG 跨多 PV 时不归属（不编）
+pvs --nosuffix --units=b --noheadings -o pv_name,vg_name,pv_size,pv_free 2>/dev/null
 echo '==PROC=='
 # 进程身份以端口为准：谁监听引擎端口，谁就是引擎进程。
 # 表单里手填的进程名/命令行只作兜底（端口反查失败、或引擎不监听本机时才用）。
@@ -812,19 +821,25 @@ def parse_netdev(section: str) -> List[Dict[str, Any]]:
         if name == "lo" or not is_real_iface(name):
             continue
         fields = rest.split()
-        if len(fields) < 9:
+        if len(fields) < 12:
             continue
         ifaces.append({
             "name": name,
             "rx_bytes": _i(fields[0], 0),
             "tx_bytes": _i(fields[8], 0),
+            # 累计错误/丢包：rx 段 errs=2 drop=3；tx 段 errs=10 drop=11（/proc/net/dev）
+            "rx_errs": _i(fields[2], 0),
+            "rx_drop": _i(fields[3], 0),
+            "tx_errs": _i(fields[10], 0),
+            "tx_drop": _i(fields[11], 0),
         })
     return ifaces
 
 
 def parse_netinfo(section: str) -> Dict[str, Dict[str, Any]]:
-    """==NETINFO== 段：`name|operstate|speed|mtu` 与 `IP|iface|cidr` →
-    {name: {state, speed_mbps, mtu, ips}}。down 网卡 speed 读不到=None（不编）。"""
+    """==NETINFO== 段：`name|operstate|speed|mtu|mac|driver|pci` 与 `IP|iface|cidr` →
+    {name: {state, speed_mbps, mtu, mac, driver, pci, ips}}。
+    down 网卡 speed 读不到=None（不编）；虚拟口（vmbr0/br-…）无 device 目录 → driver/pci=None。"""
     out: Dict[str, Dict[str, Any]] = {}
     for line in (section or "").splitlines():
         line = line.strip()
@@ -843,6 +858,10 @@ def parse_netinfo(section: str) -> Dict[str, Dict[str, Any]]:
         sp = _i(p[2]) if p[2].strip().lstrip("-").isdigit() else None
         d["speed_mbps"] = sp if sp and sp > 0 else None
         d["mtu"] = _i(p[3]) if p[3].strip().isdigit() else None
+        if len(p) > 6:
+            d["mac"] = p[4].strip() or None
+            d["driver"] = p[5].strip() or None
+            d["pci"] = p[6].strip() or None
     for d in out.values():
         d.setdefault("ips", [])
     return out
@@ -900,6 +919,7 @@ def parse_df(section: str) -> List[Dict[str, Any]]:
         # df -PT 列序：source target fstype size used avail pcent [ipcent]
         m = {
             "mount": fields[1],
+            "device": source,
             "fs_type": fields[2],
             "size_gb": _i(fields[3], 0) / (1024 ** 3),
             "used_gb": _i(fields[4], 0) / (1024 ** 3),
@@ -910,6 +930,41 @@ def parse_df(section: str) -> List[Dict[str, Any]]:
             m["inode_pct"] = float(fields[7].rstrip("%"))   # tmpfs 等显示 "-" → 无此字段
         mounts.append(m)
     return mounts
+
+
+def parse_mount_opts(section: str) -> Dict[str, str]:
+    """==MOUNTS==（/proc/mounts）：`device mountpoint fstype options …` → {mountpoint: options}。
+    ro/relatime/zfs compress=… 等挂载项，tooltip 用。"""
+    out: Dict[str, str] = {}
+    for line in (section or "").splitlines():
+        p = line.split()
+        if len(p) >= 4:
+            out[p[1]] = p[3]
+    return out
+
+
+def _parent_blk(dev: str) -> str:
+    """分区反查母盘：nvme0n1p2→nvme0n1；sda1→sda；mmcblk0p1→mmcblk0；vda→vda。
+    LVM(/dev/mapper/…)、ZFS(pool/…) 无法在此映射 → 原样返回，查不到 blk 即不标（不编）。"""
+    n = dev.rsplit("/", 1)[-1]
+    m = re.match(r"^(nvme\d+n\d+|mmcblk\d+|[svx]d[a-z]+)", n)
+    return m.group(1) if m else n
+
+
+def parse_lvm(section: str) -> Dict[str, Dict[str, Any]]:
+    """==LVM==（pvs 字节单位）：`pv_name vg_name pv_size pv_free` →
+    {vg: {parents:[母盘…], pv_bytes, free_bytes}}。无 pvs/无 PV → 空 dict。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    for line in (section or "").splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[0].startswith("/dev/"):
+            par = _parent_blk(p[0])
+            d = out.setdefault(p[1], {"parents": [], "pv_bytes": 0, "free_bytes": 0})
+            if par not in d["parents"]:
+                d["parents"].append(par)
+            d["pv_bytes"] += _i(p[2], 0) or 0
+            d["free_bytes"] += _i(p[3], 0) or 0
+    return out
 
 
 
@@ -1342,8 +1397,79 @@ class SshPoller:
                 "w_iops": round(wiops, 1),
                 "util_pct": round(min(100.0, util), 1),
             })
+        # 挂载点补全：挂载项（/proc/mounts）+ 母盘归属——分区直接反查；
+        # LVM(/dev/mapper/<vg>-<lv>) 经 pvs 的 VG→PV 反查（单 PV 才归，跨盘不编）
+        mounts = parse_df(sec.get("DF", ""))
+        mopts = parse_mount_opts(sec.get("MOUNTS", ""))
+        lvm = parse_lvm(sec.get("LVM", ""))
+        for mt in mounts:
+            o = mopts.get(mt["mount"])
+            if o:
+                mt["opts"] = o
+            dev = mt.get("device") or ""
+            if dev.startswith("/dev/"):
+                par = None
+                if dev.startswith("/dev/mapper/"):
+                    bname = dev.rsplit("/", 1)[-1]
+                    vg = next((v for v in sorted(lvm, key=len, reverse=True)
+                               if bname.startswith(v + "-")), None)
+                    if vg and len(lvm[vg]["parents"]) == 1:
+                        par = lvm[vg]["parents"][0]
+                else:
+                    p = _parent_blk(dev)
+                    if blk.get(p):
+                        par = p
+                if par:
+                    b = blk.get(par)
+                    if b:
+                        mt["blk"] = par
+                        mt["model"] = b.get("model")
+                        mt["rotational"] = b.get("rotational")
+                        mt["blk_size_gb"] = b.get("size_gb")
+        # 空间账（每物理盘）：已用=归属 FS 实际写入 + LVM 已分配无 FS 的 LV（lv 比 fs 大的差额）；
+        # 可用=FS 空闲 + LVM 空闲 extent + 未分区——「未分配」是可用，不是空白；
+        # 差额（EFI/boot/lv 超额）悬停标「已分区未纳入」；VG 跨多 PV 不归属（不编）
+        GB = 1024 ** 3
+        lvm_alloc: Dict[str, float] = {}
+        lvm_free: Dict[str, float] = {}
+        for info in lvm.values():
+            if len(info["parents"]) != 1:
+                continue
+            par = info["parents"][0]
+            lvm_alloc[par] = lvm_alloc.get(par, 0.0) + (info["pv_bytes"] - info["free_bytes"])
+            lvm_free[par] = lvm_free.get(par, 0.0) + info["free_bytes"]
+        agg: Dict[str, Dict[str, Any]] = {}
+        for mt in mounts:
+            par = mt.get("blk")
+            if not par:
+                continue
+            a = agg.setdefault(par, {"used": 0.0, "fs_size": 0.0,
+                                     "avail": 0.0, "mounts": []})
+            a["used"] += mt["used_gb"]
+            a["fs_size"] += mt["size_gb"]
+            a["avail"] += mt["avail_gb"]
+            a["mounts"].append(mt["mount"])
+        for d in devices:
+            nm = d["name"]
+            a = agg.get(nm, {"used": 0.0, "fs_size": 0.0, "avail": 0.0, "mounts": []})
+            raw = d.get("size_gb") or 0.0
+            part_sum = sum((b.get("size_gb") or 0.0) for bn, b in blk.items()
+                           if bn != nm and _parent_blk(bn) == nm)
+            la = lvm_alloc.get(nm, 0.0) / GB
+            lf = lvm_free.get(nm, 0.0) / GB
+            unpart = max(0.0, raw - part_sum)
+            used = min(raw, a["used"] + max(0.0, la - a["fs_size"]))
+            free = min(raw - used, a["avail"] + lf + unpart)
+            reserved = raw - used - free
+            d["used_gb"] = round(used, 1)
+            d["free_gb"] = round(free, 1)
+            d["lvm_free_gb"] = round(lf, 1) or None
+            d["unpart_gb"] = round(unpart, 1) or None
+            d["reserved_gb"] = round(reserved, 1) if reserved > 2 else None
+            if a["mounts"]:
+                d["fs_mounts"] = a["mounts"]
         m["disk"] = {
-            "mounts": parse_df(sec.get("DF", "")),
+            "mounts": mounts,
             "read_mb_s": (self.diff.bytes_rate("diskr:%s" % self.host_id, ts, diskio["sectors_read"]) or 0) * 512 / 1024 / 1024,
             "write_mb_s": (self.diff.bytes_rate("diskw:%s" % self.host_id, ts, diskio["sectors_written"]) or 0) * 512 / 1024 / 1024,
             "devices": devices,
@@ -1366,6 +1492,13 @@ class SshPoller:
                 "state": extra.get("state"),
                 "speed_mbps": extra.get("speed_mbps"),
                 "mtu": extra.get("mtu"),
+                "mac": extra.get("mac"),
+                "driver": extra.get("driver"),
+                "pci": extra.get("pci"),
+                "rx_errs": itf["rx_errs"],
+                "rx_drop": itf["rx_drop"],
+                "tx_errs": itf["tx_errs"],
+                "tx_drop": itf["tx_drop"],
                 "ips": extra.get("ips") or [],
             })
         m["net"] = {"ifaces": net_out}

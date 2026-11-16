@@ -1,7 +1,7 @@
 from backend.pollers.ssh_host import (
-    _gpu_bus_bits, _parse_throttle, parse_apps, parse_blkinfo, parse_cpu_temp, parse_cpu_voltage,
+    _gpu_bus_bits, _parent_blk, _parse_throttle, parse_apps, parse_blkinfo, parse_cpu_temp, parse_cpu_voltage,
     parse_cpufreq, parse_cpufreq_cores, parse_cpuidle,
-    parse_df,
+    parse_df, parse_mount_opts, parse_lvm,
     parse_diskstats, parse_gpu, parse_loadavg, parse_lscpu, parse_memdmi, parse_meminfo,
     parse_models, parse_netdev, parse_netinfo, parse_proc, parse_ps, parse_ps_ticks,
     parse_rapl, parse_service, parse_smi_cuda, parse_stat, parse_uptime,
@@ -92,7 +92,7 @@ def test_parse_loadavg_uptime():
 def test_parse_netdev_excludes_virtual():
     net = parse_netdev(
         "Inter-|   Receive\n"
-        "  eth0: 123456789 0 0 0 0 0 0 0 987654321 0 0 0 0 0 0 0 0 0\n"
+        "  eth0: 123456789 0 3 5 0 0 0 0 987654321 0 1 7 0 0 0 0 0 0\n"
         "    lo: 1000 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0 0 0\n"
         " docker0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
         "   fwbr1000i0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0 0 0\n"
@@ -104,31 +104,41 @@ def test_parse_netdev_excludes_virtual():
     assert [i["name"] for i in net] == ["eth0", "vmbr0"]
     assert net[0]["rx_bytes"] == 123456789
     assert net[0]["tx_bytes"] == 987654321
+    # 累计错误/丢包（/proc/net/dev rx errs=2 drop=3 · tx errs=10 drop=11）
+    assert (net[0]["rx_errs"], net[0]["rx_drop"]) == (3, 5)
+    assert (net[0]["tx_errs"], net[0]["tx_drop"]) == (1, 7)
+    assert net[1]["rx_errs"] == 0
 
 
 def test_parse_netinfo():
     r = parse_netinfo(
-        "eth0|up|1000|1500\n"
-        "vmbr0|up||1500\n"
-        "eth1|down|-1|1500\n"
+        "eth0|up|1000|1500|f0:de:bc:9a:78:56|e1000e|0000:00:1f.6\n"
+        "vmbr0|up||1500|aa:bb:cc:dd:ee:ff||\n"
+        "eth1|down|-1|1500|f0:de:bc:9a:78:57||\n"
         "IP|eth0|10.0.0.20/24\n"
         "IP|eth0|10.0.0.21/24\n"
         "IP|vmbr0|10.0.0.10/24\n")
     assert r["eth0"]["speed_mbps"] == 1000 and r["eth0"]["state"] == "up"
+    assert r["eth0"]["mac"] == "f0:de:bc:9a:78:56"
+    assert r["eth0"]["driver"] == "e1000e" and r["eth0"]["pci"] == "0000:00:1f.6"
     assert r["eth0"]["ips"] == ["10.0.0.20/24", "10.0.0.21/24"]
     assert r["vmbr0"]["speed_mbps"] is None      # 桥无 speed：不编
+    assert r["vmbr0"]["driver"] is None          # 虚拟口无 device：不编驱动
     assert r["eth1"]["speed_mbps"] is None       # down 卡报 -1：钳掉
     assert r["vmbr0"]["ips"] == ["10.0.0.10/24"]
     assert r["eth1"]["ips"] == []
 
 
 def test_parse_blkinfo():
+    # /sys/class/block：整盘+分区都在（分区无 device/model）
     r = parse_blkinfo(
         "nvme0n1|Samsung SSD 980 PRO |2000409264|0\n"
+        "nvme0n1p2||1907849216|0\n"
         "sda|WDC WD40EFRX-68N |7814037168|1\n")
     assert r["nvme0n1"]["model"] == "Samsung SSD 980 PRO"
     assert r["nvme0n1"]["rotational"] is False
     assert abs(r["nvme0n1"]["size_gb"] - 953.9) < 1   # 2TB 裸容量 953.9 GiB（931 是可用分区口径）
+    assert r["nvme0n1p2"]["model"] is None            # 分区进账本（未分区 vs 已分区的依据）
     assert r["sda"]["rotational"] is True
 
 
@@ -150,12 +160,48 @@ def test_parse_df():
         "tmpfs          /dev/shm   tmpfs 64000000 1000 63999000  1% -\n")
     assert len(mounts) == 2
     assert mounts[0]["mount"] == "/"
+    assert mounts[0]["device"] == "/dev/nvme0n1p2"
     assert mounts[0]["fs_type"] == "ext4"
     assert mounts[0]["use_pct"] == 50.0
     assert mounts[0]["inode_pct"] == 5.0
     assert abs(mounts[0]["size_gb"] - 93.1) < 0.1
     # tmpfs 的 ipcent 是 "-"：无 inode_pct 字段，不编 0
     assert "inode_pct" not in mounts[1]
+
+
+def test_parse_mount_opts():
+    opts = parse_mount_opts(
+        "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+        "proc /proc proc rw,nosuid 0 0\n"
+        "pool/data /pool zfs rw,xattr,posixacl 0 0\n")
+    assert opts["/"] == "rw,relatime"
+    assert opts["/pool"] == "rw,xattr,posixacl"
+
+
+def test_parent_blk():
+    assert _parent_blk("/dev/nvme0n1p2") == "nvme0n1"
+    assert _parent_blk("/dev/sda1") == "sda"
+    assert _parent_blk("/dev/mmcblk0p1") == "mmcblk0"
+    assert _parent_blk("/dev/vdb") == "vdb"
+    # LVM/ZFS 映射不了：原样返回（cycle 侧查不到 blk 就不标，不编）
+    assert _parent_blk("/dev/mapper/pve-root") == "pve-root"
+
+
+def test_parse_lvm():
+    # pve 实形（--nosuffix --units=b）：单 PV VG 可归属；跨盘 VG parents 两个，cycle 侧不归属
+    r = parse_lvm(
+        "  /dev/nvme0n1p3 pve    966367641600 21474836480\n"
+        "  /dev/sdd1      vg_hdd 2000325779968 2000325779968\n"
+        "  /dev/sdb1      bigvg  12000000000000 6000000000000\n"
+        "  /dev/sdc1      bigvg  11000000000000 5500000000000\n")
+    assert r["pve"]["parents"] == ["nvme0n1"]
+    assert r["pve"]["pv_bytes"] == 966367641600
+    assert r["pve"]["free_bytes"] == 21474836480
+    assert r["vg_hdd"]["parents"] == ["sdd"]          # 全空闲 PV：alloc=0
+    assert r["bigvg"]["parents"] == ["sdb", "sdc"]    # 跨盘 VG
+    assert r["bigvg"]["free_bytes"] == 11500000000000
+    assert parse_lvm("") == {}                        # 无 LVM/无 pvs：空段
+    assert parse_lvm("  WARNING: foo\n") == {}
 
 
 def test_parse_proc():
