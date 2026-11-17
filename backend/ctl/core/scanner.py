@@ -79,6 +79,21 @@ def parse_unit_timestamp(value: str) -> Optional[int]:
     return None
 
 
+# journalctl -o short-iso 行首时间戳（带主机本地偏移，如 2026-11-16T09:21:59+08:00）
+_JOURNAL_TS_FMT = "%Y-%m-%dT%H:%M:%S%z"
+
+
+def parse_journal_started_line(line: str) -> Optional[int]:
+    """journal 的 systemd「Started <unit>」行 → epoch 秒；行首是 short-iso 时间。"""
+    v = (line or "").strip()
+    if not v:
+        return None
+    try:
+        return int(datetime.strptime(v.split(maxsplit=1)[0], _JOURNAL_TS_FMT).timestamp())
+    except ValueError:
+        return None
+
+
 def _unit_detail(client, name: str, match_type: str) -> dict:
     validate_unit_name(name)
     code, out, _ = exec_cmd(
@@ -121,9 +136,23 @@ def _unit_detail(client, name: str, match_type: str) -> dict:
         "execstart": execstart,
         "match_type": match_type,
         "created_at": created_at,
-        # 最近使用时间 ≈ 主进程最近一次启动时刻（systemd Invocation 语义）
-        "last_started_at": parse_unit_timestamp(props.get("ExecMainStartTimestamp", "")),
+        # 最近启动：跨重启真实值。ExecMainStartTimestamp 是**本次开机**的运行时属性——
+        # 机器重启就清零（非自启单元显示「–」，上次开机真实启动记录被抹掉；
+        # 自启单元则变成开机点，历史同样断掉）。持久 journal 里有完整历史，
+        # 倒查最近一条 systemd「Started <unit>」事件；journal 缺失再退回本次开机值。
+        "last_started_at": _last_started(client, name, props),
     }
+
+
+def _last_started(client, name: str, props: dict) -> Optional[int]:
+    """最近一次成功启动（跨 boot）。-u 有索引，-g 只在该单元条目里过滤；
+    --reverse + head -1：找到第一条即短路退出，从未启动的单元日志本就短，成本可控。"""
+    _, jout, _ = exec_cmd(
+        client,
+        f"journalctl -u {shlex.quote(name)} -b all -o short-iso --reverse -q "
+        f"-g {shlex.quote('^Started ' + re.escape(name))} 2>/dev/null | head -1")
+    return (parse_journal_started_line(jout)
+            or parse_unit_timestamp(props.get("ExecMainStartTimestamp", "")))
 
 
 def scan_services(client, rules: dict) -> list:

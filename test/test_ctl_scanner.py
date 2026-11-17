@@ -65,6 +65,36 @@ def test_unit_detail_stat_cmd_renders_literal_pct_y(monkeypatch):
     assert stat_cmds[0] == "stat -c %Y /etc/systemd/system/nginx.service 2>/dev/null"
 
 
+def test_unit_detail_last_started_prefers_journal_across_reboot(monkeypatch):
+    """重启后 ExecMainStartTimestamp 清零（非自启单元），journal 里的上次真实启动必须顶上。"""
+    from backend.ctl.core import scanner
+
+    def fake_exec_cmd(client, command, timeout=None):
+        if "systemctl show" in command:
+            return 0, ("ActiveState=inactive\nSubState=dead\nUnitFileState=disabled\n"
+                       "FragmentPath=/etc/systemd/system/x.service\n"), ""   # 重启后：无 ExecMain
+        if "journalctl -u" in command:
+            assert "-b all" in command and "--reverse" in command
+            return 0, ("2026-11-16T09:21:59+08:00 2080ai systemd[1]: "
+                       "Started x.service - demo unit\n"), ""
+        return 1, "", ""
+
+    monkeypatch.setattr(scanner, "exec_cmd", fake_exec_cmd)
+    monkeypatch.setattr(scanner, "sftp_exists", lambda c, p: False)
+    d = scanner._unit_detail(_FakeClient(), "x.service", "name")
+    from datetime import datetime
+    want = int(datetime.strptime("2026-11-16T09:21:59+08:00", "%Y-%m-%dT%H:%M:%S%z").timestamp())
+    assert d["last_started_at"] == want
+
+
+def test_parse_journal_started_line():
+    from backend.ctl.core.scanner import parse_journal_started_line
+    assert parse_journal_started_line(
+        "2026-11-16T09:21:59+08:00 host systemd[1]: Started x.service - d") is not None
+    assert parse_journal_started_line("") is None
+    assert parse_journal_started_line("-- No entries --") is None
+
+
 def test_unit_detail_missing_fragment_skips_stat(monkeypatch):
     from backend.ctl.core import scanner
 
