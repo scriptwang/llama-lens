@@ -1189,7 +1189,7 @@ def _fmt_bytes(n: int) -> str:
 # ---------------------------------------------------------------------------
 
 class SshPoller:
-    """每主机一个 SSH 采集器：静态信息一次 + 周期批量采集。"""
+    """每主机一个 SSH 采集器：静态信息每连接代一次（断线重连后重采）+ 周期批量采集。"""
 
     def __init__(self, host_cfg: HostConfig, ssh: SshConnection, diff: DiffEngine,
                  ring: RingBuffer, events: EventDetector):
@@ -1211,6 +1211,10 @@ class SshPoller:
         # 最近一次采集得到的进程身份（port 反查优先），monitor 用它回填配置留空的字段
         self.identity: Dict[str, Any] = {}
         self._static_done = False
+        # 静态段是否对应当前连接代：断线后对端可能重启（BIOS/内核/内存频率都可能变），
+        # 重连成功后的首次周期必须重采，否则 dmidecode 等静态值一直报重启前的旧值。
+        # 2026-11-17 tvai 实锤：重启后内存实际 2533→2400 MT/s，面板仍显 2533。
+        self._static_fresh = False
         self._cuda_ver: Optional[str] = None
         self._mem_dmi: Optional[Dict[str, object]] = None
         self._last_ts: Optional[float] = None
@@ -1252,6 +1256,7 @@ class SshPoller:
         # 存实例属性而不是直接写 metrics：_cycle 每周期用 parse_meminfo 整体重建 mem dict
         self._mem_dmi = parse_memdmi(sec.get("MEMDMID", ""))
         self._static_done = True
+        self._static_fresh = True
         log.info("[%s] 静态信息: %s", self.host_id, sysinfo)
 
     async def start(self) -> None:
@@ -1276,7 +1281,11 @@ class SshPoller:
         out = await self.ssh.exec_command(self._build_batch_cmd())
         if out is None:
             self.metrics["reachable"] = False
+            self._static_fresh = False  # 断线：静态段可能已失效，重连后必须重采
             return
+        if not self._static_fresh:
+            # 重连恢复（或启动时静态采集尚未成功）：对端可能刚重启，静态段重采一次
+            await self._collect_static()
         self.metrics["reachable"] = True
         sec = split_sections(out)
         self._parse_cycle(sec, ts)
