@@ -8,6 +8,7 @@
 独立成库的原因：策略/WOL 属"控制面"数据，与只读监控时序（history.db）、
 网关（gateway.db）解耦，各自迁移/清理互不影响。兼容 Python 3.9。
 """
+import json
 import logging
 import os
 import re
@@ -68,7 +69,10 @@ CREATE TABLE IF NOT EXISTS power_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   date TEXT NOT NULL UNIQUE,
   generated_at INTEGER NOT NULL,
-  content TEXT NOT NULL
+  content TEXT NOT NULL,
+  summary TEXT
+  -- 结构化摘要 JSON（build_report 第二返回值：每主机 online/idle/energy/hourly/events）。
+  -- 前端【夜间报告】按主机渲染图表读它，不解析 Markdown 全文；旧库缺列自动 ALTER 补
 );
 """
 
@@ -128,6 +132,12 @@ class PowerStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
+        # 旧库补列（CREATE IF NOT EXISTS 对已存在的表无效）：power_reports.summary
+        cols = [r[1] for r in self._conn.execute(
+            "PRAGMA table_info(power_reports)").fetchall()]
+        if "summary" not in cols:
+            self._conn.execute("ALTER TABLE power_reports ADD COLUMN summary TEXT")
+            self._conn.commit()
         if not self._conn.execute("SELECT 1 FROM power_policy WHERE id=1").fetchone():
             self._conn.execute("INSERT INTO power_policy(id) VALUES (1)")
         self._conn.commit()
@@ -326,13 +336,16 @@ class PowerStore:
     # ------------------------------------------------------------------
     # 夜间报告
     # ------------------------------------------------------------------
-    def save_report(self, date_str: str, content: str) -> None:
+    def save_report(self, date_str: str, content: str,
+                    summary: Optional[Dict[str, Any]] = None) -> None:
+        payload = json.dumps(summary, ensure_ascii=False) if summary is not None else None
         with self._lock:
             self._conn.execute(
-                "INSERT INTO power_reports (date, generated_at, content) VALUES (?,?,?) "
+                "INSERT INTO power_reports (date, generated_at, content, summary) "
+                "VALUES (?,?,?,?) "
                 "ON CONFLICT(date) DO UPDATE SET generated_at=excluded.generated_at,"
-                " content=excluded.content",
-                (date_str, int(time.time()), content))
+                " content=excluded.content, summary=excluded.summary",
+                (date_str, int(time.time()), content, payload))
             self._conn.commit()
 
     def get_report(self, date_str: str) -> Optional[Dict[str, Any]]:

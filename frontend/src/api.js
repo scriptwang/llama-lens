@@ -109,6 +109,7 @@ export const api = {
     return request('GET', `/api/power/actions?${q.toString()}`)
   },
   powerReports: () => request('GET', '/api/power/reports'),
-  powerReport: (date) => request('GET', `/api/power/reports/${encodeURIComponent(date)}`),
+  powerReport: (date, mid) => request('GET',
+    `/api/power/reports/${encodeURIComponent(date)}` + (mid ? `?mid=${encodeURIComponent(mid)}` : '')),
   powerRegenerateReport: (date) => request('POST', `/api/power/reports/${encodeURIComponent(date)}/regenerate`),
 }

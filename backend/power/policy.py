@@ -336,7 +336,7 @@ class PowerScheduler:
                           "policy": self.pstore.get_host_policy(mid)})
         content, stats = await asyncio.get_running_loop().run_in_executor(
             None, build_report, self.history, self.pstore, hosts, date_str)
-        self.pstore.save_report(date_str, content)
+        self.pstore.save_report(date_str, content, stats)
         self._emit(hosts[0]["mid"] if hosts else "-", "info", "power_report",
                    "夜间报告已生成: %s（总 %.1f Wh）" % (date_str, stats["total_wh"]))
         log.info("[power] 夜间报告已生成: %s（%d 主机，总 %.1f Wh）",

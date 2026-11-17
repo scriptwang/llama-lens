@@ -503,11 +503,62 @@ async def list_reports(request: Request,
 
 @router.get("/reports/{date}")
 async def get_report(request: Request, date: str,
+                     mid: Optional[str] = Query(default=None),
                      user: str = Depends(get_current_user)):
-    r = _pstore(request).get_report(date)
+    """不带 mid：报告行原样（Markdown，兼容旧调用）。带 mid：只回**该主机**的
+    结构化视图（前端【夜间报告】按主机画图，不再返回他机数据）。"""
+    pstore = _pstore(request)
+    r = pstore.get_report(date)
     if r is None:
         raise HTTPException(status_code=404, detail="report not found: %s" % date)
-    return r
+    if mid is None:
+        return r
+    summary = None
+    if r.get("summary"):
+        try:
+            summary = json.loads(r["summary"])
+        except ValueError:
+            summary = None
+    if summary is None:
+        # 旧行没有 summary：现场重算并回填（历史库不可用则保持 None → 前端回落 Markdown）
+        summary = await _rebuild_summary(request, date)
+    if summary is None:
+        return {"date": date, "generated_at": r["generated_at"],
+                "window": None, "host": None, "content": r.get("content") or ""}
+    host = next((h for h in summary.get("hosts", []) if h.get("mid") == mid), None)
+    if host is None:
+        raise HTTPException(status_code=404,
+                            detail="该报告不含此主机: %s（%s）" % (mid, date))
+    return {"date": date, "generated_at": r["generated_at"],
+            "window": summary.get("window"), "total_wh": summary.get("total_wh"),
+            "host": host, "content": None}
+
+
+async def _rebuild_summary(request: Request, date: str) -> Optional[Dict[str, Any]]:
+    """旧报告（无 summary）按现配置重算结构化摘要并回填。失败回 None，不造假。"""
+    import asyncio
+    store = request.app.state.history
+    if store is None:
+        return None
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        return None
+    pstore = _pstore(request)
+    hosts = []
+    for mid, mon in list(request.app.state.registry.monitors.items()):
+        hosts.append({"mid": mid, "name": mon.cfg.name or mid,
+                      "cfg": _host_cfg_dict(pstore, mid)})
+    if not hosts:
+        return None
+    try:
+        content, stats = await asyncio.get_running_loop().run_in_executor(
+            None, build_report, store, pstore, hosts, date)
+    except Exception:
+        log.exception("[power] 报告 summary 重算失败: %s", date)
+        return None
+    pstore.save_report(date, content, stats)
+    return stats
 
 
 @router.post("/reports/{date}/regenerate")
@@ -537,7 +588,7 @@ async def regen_report(request: Request, date: str,
     except Exception as e:
         log.exception("[power] 报告重新生成失败")
         raise HTTPException(status_code=500, detail="报告生成失败: %s" % e)
-    pstore.save_report(date, content)
+    pstore.save_report(date, content, stats)
     ps = _power(request)
     ps._emit(hosts[0]["mid"], "info", "power_report",
              "夜间报告已重新生成: %s（总 %.1f Wh）" % (date, stats["total_wh"]))

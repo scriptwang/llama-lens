@@ -166,3 +166,30 @@ def test_delete_host_config_removes_host_policy(pstore):
     assert pstore.get_host_config("tvai") is None
     # 删主机后策略行一并清掉 → 回退全局，防止同名 mid 重建继承上一台的策略
     assert pstore.get_host_policy("tvai")["idle_minutes"] == 180
+
+
+def test_report_summary_roundtrip_and_legacy_column(tmp_path):
+    """旧库 power_reports 无 summary 列 → PowerStore 打开时 ALTER 补列；summary 回环。"""
+    import json as _json
+    import sqlite3 as _sqlite3
+    db = str(tmp_path / "legacy-power.db")
+    conn = _sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE power_reports (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " date TEXT NOT NULL UNIQUE, generated_at INTEGER NOT NULL, content TEXT NOT NULL);")
+    conn.execute("INSERT INTO power_reports (date, generated_at, content)"
+                 " VALUES ('2026-11-01', 1730000000, 'old markdown')")
+    conn.commit()
+    conn.close()
+    ps = PowerStore(db)
+    row = ps.get_report("2026-11-01")
+    assert "summary" in row and row["summary"] is None   # 旧行：列已补、值为空
+    ps.save_report("2026-11-02", "md", {"total_wh": 12.3, "hosts": [{"mid": "ai"}]})
+    got = ps.get_report("2026-11-02")
+    assert _json.loads(got["summary"])["total_wh"] == 12.3
+    # upsert 覆盖 summary（regenerate 语义）
+    ps.save_report("2026-11-02", "md2", {"total_wh": 99.0})
+    assert _json.loads(ps.get_report("2026-11-02")["summary"])["total_wh"] == 99.0
+    # 不带 summary 的 save（旧调用方兼容）：列清空而不是残留旧摘要
+    ps.save_report("2026-11-02", "md3")
+    assert ps.get_report("2026-11-02")["summary"] is None

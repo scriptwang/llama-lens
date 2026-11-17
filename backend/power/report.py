@@ -174,7 +174,10 @@ def build_report(history, pstore, hosts: List[Dict[str, Any]],
             d_lines.append("- 功耗事件：无")
         d_lines.append("")
         sections.append("\n".join(d_lines))
-        details.append({"mid": mid, "name": name, **st})
+        details.append({"mid": mid, "name": name,
+                        "events": [{"ts": e["ts"], "type": e["type"],
+                                    "msg": e.get("msg", "")} for e in events],
+                        **st})
 
     # 汇总表
     lines.append("## 汇总")

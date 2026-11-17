@@ -436,6 +436,37 @@ def test_reports_flow(client):
     assert all(d in ("2026-11-04", today) for d in dates), dates
 
 
+def test_report_host_view_only_own_host(client):
+    """?mid= 只回该主机结构化数据：hourly 13 桶、content=None、他机数据不外泄。"""
+    today = time.strftime("%Y-%m-%d")
+    r = client.post("/api/power/reports/%s/regenerate" % today)
+    assert r.status_code == 200
+    r = client.get("/api/power/reports/%s?mid=ai" % today)
+    assert r.status_code == 200
+    body = r.json()
+    h = body["host"]
+    assert h["mid"] == "ai" and h["name"] == "AI主机"
+    assert len(h["hourly"]) == 13 and h["energy_wh"] > 0
+    assert isinstance(h["events"], list)
+    assert body["window"] and body["window"][1] > body["window"][0]
+    assert body["content"] is None
+    # 报告里没这台主机 → 404，不是空对象
+    assert client.get("/api/power/reports/%s?mid=nope" % today).status_code == 404
+
+
+def test_report_legacy_row_backfilled(client):
+    """旧行（summary NULL）：读时按现配置重算并回填；再读走缓存的 summary。"""
+    mon, pstore = client._test_power
+    pstore.save_report("2026-11-03", "# 只有 markdown 的老行")
+    r = client.get("/api/power/reports/2026-11-03?mid=ai")
+    assert r.status_code == 200
+    assert r.json()["host"]["mid"] == "ai"
+    row = pstore.get_report("2026-11-03")
+    assert row["summary"], "summary 应已回填"
+    assert json.loads(row["summary"])["hosts"][0]["mid"] == "ai"
+    # 重算回填后 content 也在（供回落视图），date 没长幽灵行
+    assert row["content"].startswith("# 夜间功耗报告")
+
 def test_actions_endpoint(client):
     mon, pstore = client._test_power
     pstore.record_action("ai", "idle_start", "测试")

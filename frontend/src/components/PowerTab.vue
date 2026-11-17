@@ -297,11 +297,11 @@
       </details>
     </section>
 
-    <!-- ============ 夜间报告 ============ -->
+    <!-- ============ 夜间报告（仅本机 · 结构化图表） ============ -->
     <section class="glass card">
       <div class="card-head">
-        <h2>夜间报告</h2>
-        <span class="dim">前一日 21:00 → 当日 09:30 · 估算能耗（下限值）</span>
+        <h2>夜间报告（{{ hostLabel || hostId }}）</h2>
+        <span class="dim">前一日 21:00 → 当日 09:30 · 估算能耗（下限值）· 只显示本机</span>
       </div>
       <div class="rlist" v-if="reports.length">
         <div v-for="r in reports" :key="r.date" class="rrow" :class="{ on: reportDate === r.date }" @click="viewReport(r.date)">
@@ -311,7 +311,65 @@
         </div>
       </div>
       <p v-else class="dim">暂无报告（到「报告时刻」自动生成，也可对任意日期手动重新生成）。</p>
+
+      <!-- 旧报告无结构化摘要且历史库不可用时回落 Markdown 全文 -->
       <pre v-if="reportContent" class="rmd mono">{{ reportContent }}</pre>
+
+      <div v-if="reportHost" class="nr">
+        <div class="nr-kpis">
+          <div class="nr-kpi big">
+            <span class="nr-v mono">{{ reportHost.energy_wh.toFixed(1) }}</span>
+            <span class="nr-k">夜间能耗 Wh（{{ (reportHost.energy_wh / 1000).toFixed(2) }} kWh）</span>
+          </div>
+          <div class="nr-kpi">
+            <span class="nr-v mono">{{ nrDur(reportHost.online_sec) }}</span>
+            <span class="nr-k">在线</span>
+          </div>
+          <div class="nr-kpi idle">
+            <span class="nr-v mono">{{ nrDur(reportHost.idle_sec) }}</span>
+            <span class="nr-k">空闲</span>
+          </div>
+          <div class="nr-kpi busy">
+            <span class="nr-v mono">{{ nrDur(reportHost.busy_sec) }}</span>
+            <span class="nr-k">繁忙</span>
+          </div>
+          <div class="nr-kpi">
+            <span class="nr-v mono">{{ Math.round(reportHost.w_avg) }} W</span>
+            <span class="nr-k">平均功耗</span>
+          </div>
+          <div class="nr-kpi">
+            <span class="nr-v mono">{{ Math.round(reportHost.w_max) }} W</span>
+            <span class="nr-k">峰值功耗</span>
+          </div>
+        </div>
+
+        <div class="nr-split">
+          <div class="nr-bar">
+            <i class="seg idle" :style="{ flex: reportHost.idle_sec || 0.001 }" :title="'空闲 ' + nrDur(reportHost.idle_sec)"></i>
+            <i class="seg busy" :style="{ flex: reportHost.busy_sec || 0.001 }" :title="'繁忙 ' + nrDur(reportHost.busy_sec)"></i>
+            <i class="seg off" :style="{ flex: nrOffline || 0.001 }" :title="'无采样（离线/挂起，不计能耗） ' + nrDur(nrOffline)"></i>
+          </div>
+          <div class="nr-legend">
+            <span><i class="dot idle"></i>空闲</span>
+            <span><i class="dot busy"></i>繁忙</span>
+            <span><i class="dot off"></i>无采样（离线/挂起，不计能耗）</span>
+          </div>
+        </div>
+
+        <div class="nr-chart-title">每小时能耗（21:00 → 09:30 · Wh）</div>
+        <div ref="nrEl" class="nr-chart"></div>
+
+        <div class="nr-chart-title" v-if="reportHost.events && reportHost.events.length">功耗事件</div>
+        <div class="nr-events" v-if="reportHost.events && reportHost.events.length">
+          <div class="nr-ev" v-for="(e, i) in reportHost.events" :key="i">
+            <span class="mono dim">{{ nrHM(e.ts) }}</span>
+            <span class="nr-ev-t" :class="'k-' + (e.type || '').replace(/_/g, '-')">{{ e.type }}</span>
+            <span class="nr-ev-m">{{ e.msg }}</span>
+          </div>
+        </div>
+        <p v-else class="dim">整夜无功耗事件（未触发空闲判定/动作）。</p>
+        <p class="dim nr-note">口径：功耗 = base + CPU 模型 + Σ GPU 实测（1 分钟聚合）；挂起/离线底耗未计。</p>
+      </div>
     </section>
 
     <!-- ============ 功耗审计（本机 · 服务端分页） ============ -->
@@ -353,9 +411,10 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import TrendChart from './TrendChart.vue'
 import { api } from '../api.js'
+import { themeState, chartTheme } from '../theme'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 
 const props = defineProps({
@@ -476,6 +535,9 @@ watch([audLimit, () => props.hostId], () => {
 const reports = ref([])
 const reportDate = ref('')
 const reportContent = ref('')
+const reportHost = ref(null)      // 本机结构化视图（GET /reports/{date}?mid=）
+const reportWin = ref(null)       // 统计窗口 [w0, w1]（秒），离线段=窗口-在线
+const nrEl = ref(null)            // 每小时能耗柱状图容器
 const policySaving = ref(false)
 const cfgSaving = ref(false)
 const waking = ref(false)
@@ -963,9 +1025,19 @@ async function manualAction(action) {
 
 async function viewReport(date) {
   reportDate.value = date
+  reportHost.value = null
+  reportWin.value = null
+  reportContent.value = ''
   try {
-    const r = await api.powerReport(date)
-    reportContent.value = r.content
+    const r = await api.powerReport(date, props.hostId)
+    if (r.host) {
+      reportHost.value = r.host
+      reportWin.value = r.window
+      await nextTick()
+      renderNrChart()
+    } else {
+      reportContent.value = r.content || '该报告不含本机数据（可能主机晚于报告日期接入）。'
+    }
   } catch (e) { reportContent.value = '加载失败：' + e.message }
 }
 
@@ -976,6 +1048,74 @@ async function regen(date) {
     viewReport(date)
   } catch (e) { alert('重新生成失败：' + e.message) }
 }
+
+// ---- 夜间报告图表：每 13 个一小时桶的能耗柱（21:00 → 09:30） ----
+const NR_BUCKETS = 13
+const nrOffline = computed(() => {
+  const h = reportHost.value
+  if (!h) return 0
+  const win = reportWin.value && reportWin.value[1] > reportWin.value[0]
+    ? reportWin.value[1] - reportWin.value[0] : 45000   // 21:00→09:30 = 12.5h
+  return Math.max(0, win - (h.online_sec || 0))
+})
+function nrDur(sec) {
+  sec = Math.max(0, Math.round(sec || 0))
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60)
+  if (h) return h + 'h' + String(m).padStart(2, '0') + 'm'
+  if (m) return m + 'm' + String(sec % 60).padStart(2, '0') + 's'
+  return sec + 's'
+}
+function nrHM(ts) {
+  const d = new Date(ts * 1000)
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+}
+let nrChart = null
+let nrRo = null
+async function renderNrChart() {
+  const el = nrEl.value
+  if (!el || !reportHost.value) return
+  const ed = await import('../theme/echarts-dark')
+  if (nrEl.value !== el) return          // 期间切走/换了报告
+  if (!nrChart || nrChart.isDisposed()) {
+    if (el.clientWidth <= 0) return       // 非当前 Tab（v-show 隐藏）：等 active 再画
+    nrChart = ed.initChart(el)
+    if (el.clientWidth > 0 && !nrRo) {
+      nrRo = new ResizeObserver(() => { if (nrChart && !nrChart.isDisposed()) nrChart.resize() })
+      nrRo.observe(el)
+    }
+  }
+  const t = chartTheme()
+  const h = reportHost.value
+  const labels = [], vals = []
+  for (let i = 0; i < NR_BUCKETS; i++) {
+    labels.push(String((21 + i) % 24).padStart(2, '0') + ':00')
+    const v = (h.hourly || [])[i]
+    vals.push(v ? Math.round(v * 10) / 10 : null)   // 无采样桶保持洞，不画 0
+  }
+  nrChart.setOption({
+    grid: { left: 44, right: 12, top: 22, bottom: 22 },
+    tooltip: {
+      trigger: 'axis', backgroundColor: t.tooltipBg, borderColor: t.tooltipBorder,
+      textStyle: { color: t.tooltipText, fontSize: 11 },
+      valueFormatter: (v) => v == null ? '无采样' : v + ' Wh'
+    },
+    xAxis: {
+      type: 'category', data: labels,
+      axisLabel: { color: t.dim, fontSize: 10 },
+      axisLine: { lineStyle: { color: t.axisLine } }, axisTick: { show: false }
+    },
+    yAxis: {
+      type: 'value', name: 'Wh', nameTextStyle: { color: t.faint, fontSize: 10 },
+      axisLabel: { color: t.dim, fontSize: 10 },
+      splitLine: { lineStyle: { color: t.splitLine } }
+    },
+    series: [{
+      type: 'bar', data: vals, barMaxWidth: 28,
+      itemStyle: { color: t.cyan, borderRadius: [3, 3, 0, 0] }
+    }]
+  }, { notMerge: true })
+}
+watch(() => themeState.version, () => { if (reportHost.value) renderNrChart() })
 
 function startPolling() {
   if (timer) return
@@ -994,11 +1134,18 @@ async function load() {
 }
 
 watch(() => props.active, (v) => {
-  if (v) { load(); startPolling() } else { stopPolling(); reportContent.value = ''; reportDate.value = '' }
+  if (v) { load(); startPolling() } else {
+    stopPolling(); reportContent.value = ''; reportDate.value = ''
+    reportHost.value = null; reportWin.value = null
+    if (nrChart && !nrChart.isDisposed()) nrChart.clear()
+  }
 })
 onMounted(() => { if (props.active) load() })
 onBeforeUnmount(() => {
   stopPolling()
+  if (nrRo) { nrRo.disconnect(); nrRo = null }
+  if (nrChart && !nrChart.isDisposed()) nrChart.dispose()
+  nrChart = null
   // 拖动窗口时监听挂在 window 上，卸载必须摘掉，否则切走 Tab 还在改 policy
   window.removeEventListener('pointermove', onWinMove)
   window.removeEventListener('pointerup', onWinUp)
@@ -1206,6 +1353,43 @@ onBeforeUnmount(() => {
 .presets button:hover { color: var(--text); border-color: var(--card-border-hover); }
 .presets button.on { color: var(--cyan); border-color: rgba(0, 229, 255, 0.5); background: rgba(0, 229, 255, 0.1); }
 .presets .sep { margin-left: 10px; }
+
+/* 夜间报告（本机）：KPI + 13h 分解条 + 每小时能耗柱图 + 事件轨，不再贴 Markdown */
+.nr { margin-top: 14px; display: flex; flex-direction: column; gap: 14px; }
+.nr-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.nr-kpi {
+  display: flex; flex-direction: column; gap: 2px; padding: 10px 12px;
+  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
+}
+.nr-kpi .nr-v { font-size: 19px; color: var(--text); letter-spacing: 0.5px; }
+.nr-kpi .nr-k { font-size: 11px; color: var(--text-dim); }
+.nr-kpi.big .nr-v { font-size: 25px; color: var(--cyan); }
+.nr-kpi.idle .nr-v { color: var(--green); }
+.nr-kpi.busy .nr-v { color: var(--amber); }
+.nr-split { display: flex; flex-direction: column; gap: 6px; }
+.nr-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--inset-bg); }
+.nr-bar .seg { min-width: 2px; }
+.nr-bar .seg.idle { background: var(--green); opacity: 0.75; }
+.nr-bar .seg.busy { background: var(--amber); opacity: 0.8; }
+.nr-bar .seg.off { background: var(--text-faint); opacity: 0.35; }
+.nr-legend { display: flex; gap: 16px; font-size: 11px; color: var(--text-dim); }
+.nr-legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.nr-legend .dot.idle { background: var(--green); }
+.nr-legend .dot.busy { background: var(--amber); }
+.nr-legend .dot.off { background: var(--text-faint); }
+.nr-chart-title { font-size: 12px; color: var(--text-dim); letter-spacing: 1px; }
+.nr-chart { height: 210px; }
+.nr-events { display: flex; flex-direction: column; gap: 6px; }
+.nr-ev { display: flex; align-items: baseline; gap: 10px; font-size: 12px; color: var(--text-dim); }
+.nr-ev-t {
+  font-size: 11px; padding: 1px 8px; border-radius: 4px; white-space: nowrap;
+  border: 1px solid var(--card-border); color: var(--text);
+}
+.nr-ev-t.k-power-suspend, .nr-ev-t.k-power-poweroff { color: var(--amber); border-color: rgba(255, 197, 61, 0.4); }
+.nr-ev-t.k-power-wake { color: var(--green); border-color: rgba(0, 255, 157, 0.4); }
+.nr-ev-t.k-power-idle-start { color: var(--cyan); border-color: rgba(0, 229, 255, 0.4); }
+.nr-ev-m { line-height: 1.5; }
+.nr-note { font-size: 11px; line-height: 1.6; }
 
 /* 策略表单：三个问题 = 三个分组，不再是一排 auto-fill 的字段汤 */
 .pform { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
