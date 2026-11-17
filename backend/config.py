@@ -52,17 +52,29 @@ def resolve_env(value: Any) -> Any:
 
 # 默认阈值表（与需求文档 §8 一致）。
 # 注意：mtp 为“低于阈值告警”（inverted），其余为“高于阈值告警”。
+# danger 的准绳只有一条：服务已经坏了或即将坏，需要人现在动手。「忙」不是「坏」——
+# 利用率/功率/接受率这类负荷指标只留 warn，红只留给温度红线、显存 OOM 边缘、
+# 磁盘写满、引擎离线（2026-11-17 用户实报「危险项明显不合理」后重定口径）。
+# 缺 danger 键 = 该指标无危险级（evaluate_alerts 对 None 自然跳过）。
 DEFAULT_THRESHOLDS: Dict[str, Dict[str, float]] = {
-    "gpu_util": {"warn": 80, "danger": 90},
-    "gpu_mem": {"warn": 85, "danger": 95},
+    # 推理服务器满负荷是上班常态：90/95 的 danger 等于把开机报危险
+    "gpu_util": {"warn": 80},
+    # 真危险是 OOM 边缘；预分配池 9x% 是稳态（93% 曾天天 danger）
+    "gpu_mem": {"warn": 85, "danger": 98},
+    # 温度是物理红线，danger 保留
     "gpu_temp": {"warn": 75, "danger": 85},
-    "gpu_power": {"warn": 85, "danger": 95},
+    # 功率高但温度正常 = 没事；事故信号由温度承担
+    "gpu_power": {"warn": 85},
     "cpu": {"warn": 80, "danger": 90},
     "mem": {"warn": 85, "danger": 95},
-    "disk": {"warn": 80, "danger": 90},
-    "ctx": {"warn": 80, "danger": 90},
-    "mtp": {"warn": 80, "danger": 65},
-    "queue": {"warn": 8, "danger": 16},
+    # 大盘 90% 还能活很久；95+ 逼近写满（增速预测在体检，不在此键）
+    "disk": {"warn": 80, "danger": 95},
+    # 会话语义高水位=接近塞满不是事故；真事故（拒绝请求）走 kv.exhausted_delta
+    "ctx": {"warn": 80},
+    # 接受率是效率指标：低也照常出 token，与「坏没坏」无关
+    "mtp": {"warn": 80},
+    # 16 个排队可能只是批量任务在灌；堆到 32 才算堵
+    "queue": {"warn": 8, "danger": 32},
 }
 
 # 低于阈值才告警的指标（其余为高于阈值告警）
@@ -75,7 +87,15 @@ def merge_thresholds(global_t: Optional[dict], host_t: Optional[dict]) -> Dict[s
     for src in (global_t or {}, host_t or {}):
         for k, v in src.items():
             if k in merged and isinstance(v, dict):
-                merged[k].update({kk: float(vv) for kk, vv in v.items() if kk in merged[k]})
+                # 字段名合法（在 DEFAULT_THRESHOLDS 任一层出现过 warn/danger）即可写入。
+                # 不能只认「默认表当前有的键」：默认无 danger 的负荷指标（gpu_util 等，
+                # 2026-11-17 口径）用户显式覆盖 danger 必须生效——此前只认默认键，
+                # 用户写了等于没写（test_merge_thresholds_layered 实锤）。
+                legal = set()
+                for d in (DEFAULT_THRESHOLDS.get(k, {}), merged.get(k, {})):
+                    legal |= set(d.keys())
+                legal |= {"warn", "danger"}
+                merged[k].update({kk: float(vv) for kk, vv in v.items() if kk in legal})
     return merged
 
 

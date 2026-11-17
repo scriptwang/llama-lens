@@ -350,7 +350,7 @@ def test_queue_alerts_sglang_only():
     m = {x["metric"]: x["level"]
          for x in evaluate_alerts(DEFAULT_THRESHOLDS, sg, hm)}
     assert m["queue"] == "warn"
-    sg["queue"]["waiting"] = 16
+    sg["queue"]["waiting"] = 32   # 2026-11-17：16 可能只是批量灌入，32 才算堵
     m = {x["metric"]: x["level"]
          for x in evaluate_alerts(DEFAULT_THRESHOLDS, sg, hm)}
     assert m["queue"] == "danger"

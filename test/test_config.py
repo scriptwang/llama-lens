@@ -84,7 +84,11 @@ def test_merge_thresholds_layered():
     assert m["cpu"]["warn"] == 70      # 全局覆盖
     assert m["cpu"]["danger"] == 95    # 主机覆盖
     assert m["gpu_util"]["warn"] == 50
-    assert m["gpu_util"]["danger"] == 90  # 未覆盖字段保留默认
+    # gpu_util 默认无 danger（2026-11-17 口径）；用户显式覆盖仍会出现 danger——
+    # 「默认无危险级」与「被覆盖出危险级」是两回事，merge 只做字典合并
+    assert "danger" not in m["gpu_util"]
+    m2 = merge_thresholds(None, {"gpu_util": {"danger": 90}})
+    assert m2["gpu_util"]["danger"] == 90
     assert m == {k: dict(v) for k, v in m.items()}  # 不共享默认表引用
 
 

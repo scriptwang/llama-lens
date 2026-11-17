@@ -28,10 +28,16 @@ def test_gpu_thresholds():
              "temp_c": 88.0, "power_w": 320.0, "power_limit_w": 350.0}]
     a = evaluate_alerts(DEFAULT_THRESHOLDS, _llama(), _hm(gpus=gpus))
     m = {x["metric"]: x["level"] for x in a}
-    assert m["gpu0.util"] == "danger"    # 95 >= 90
-    assert m["gpu0.mem"] == "danger"     # 96% >= 95
-    assert m["gpu0.temp"] == "danger"    # 88 >= 85
-    assert m["gpu0.power"] == "warn"     # 91.4% >= 85, < 95
+    # 2026-11-17 口径：util/power/mem 负荷项无 danger（满负荷≠坏），温度保留物理红线
+    assert m["gpu0.util"] == "warn"      # 95 >= 80，无 danger 级
+    assert m["gpu0.mem"] == "warn"       # 96% >= 85；danger 要 >=98
+    assert m["gpu0.temp"] == "danger"    # 88 >= 85（红线仍在）
+    assert m["gpu0.power"] == "warn"     # 91.4% >= 85，无 danger 级
+    # 显存逼近 OOM 才 danger
+    g2 = [{"index": 1, "util_pct": 10.0, "mem_used_mb": 985, "mem_total_mb": 1000,
+           "temp_c": 60.0, "power_w": 100.0, "power_limit_w": 350.0}]
+    m2 = {x["metric"]: x["level"] for x in evaluate_alerts(DEFAULT_THRESHOLDS, _llama(), _hm(gpus=g2))}
+    assert m2["gpu1.mem"] == "danger"    # 98.5 >= 98
 
 
 def test_cpu_mem_disk():
@@ -49,8 +55,8 @@ def test_mtp_inverted_and_ctx():
     eng["speculative"] = {"kind": "mtp", "accept_rate": 0.60}
     a = evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm())
     m = {x["metric"]: x["level"] for x in a}
-    assert m["mtp"] == "danger"   # 60% < 65（低于阈值告警）
-    assert m["ctx"] == "warn"     # 85% >= 80
+    assert m["mtp"] == "warn"     # 60% < 80；接受率无 danger（效率≠故障，2026-11-17）
+    assert m["ctx"] == "warn"     # 85% >= 80；ctx 无 danger（真事故走 kv.exhausted_delta）
 
 
 # ---------------- KV 池语义（kind=kv）：高水位=缓存热，只有准入伤害才告警 ----------------
@@ -114,4 +120,33 @@ def test_ninfer_session_pct_uses_threshold():
     """无准入失败时，ctx 按会话占用百分比走阈值（90% → danger），与 llama.cpp 同口径。"""
     a = evaluate_alerts(DEFAULT_THRESHOLDS, _ninfer_engine(92.0), _hm())
     m = {x["metric"]: x["level"] for x in a}
-    assert m["ctx"] in ("warn", "danger")
+    assert m["ctx"] == "warn"   # 会话语义无 danger 级（2026-11-17 口径）
+
+
+def test_full_load_engine_has_no_danger():
+    """用户实报场景（2080ai 双卡满载）：util 95-100 / power ~95-100 / mem 93 / mtp 42.9
+    ——旧口径 5 个 danger，新口径应 0 个 danger（全是 warn）。红只留给真事故。"""
+    eng = _llama()
+    eng["speculative"] = {"kind": "mtp", "accept_rate": 0.429}
+    gpus = [
+        {"index": 0, "util_pct": 95.0, "mem_used_mb": 20958, "mem_total_mb": 22528,
+         "temp_c": 70.0, "power_w": 190.0, "power_limit_w": 200.0},
+        {"index": 1, "util_pct": 95.0, "mem_used_mb": 20958, "mem_total_mb": 22528,
+         "temp_c": 68.0, "power_w": 199.6, "power_limit_w": 200.0},
+    ]
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm(gpus=gpus))
+    assert not [x for x in a if x["level"] == "danger"], a
+    assert len([x for x in a if x["level"] == "warn"]) >= 5   # 黄可以提醒，红必须沉默
+
+
+def test_queue_32_and_disk_95_are_danger():
+    eng = _llama()
+    eng["queue"] = {"waiting": 32}
+    m = {x["metric"]: x["level"] for x in evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm())}
+    assert m["queue"] == "danger"
+    eng2 = _llama()
+    eng2["queue"] = {"waiting": 20}
+    m2 = {x["metric"]: x["level"] for x in evaluate_alerts(DEFAULT_THRESHOLDS, eng2, _hm())}
+    assert m2["queue"] == "warn"      # 20 < 32：批量灌入不算堵死
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, _llama(), _hm(disk=[{"mount": "/data", "use_pct": 92.0}]))
+    assert {x["metric"]: x["level"] for x in a}["disk:/data"] == "warn"   # 92 < 95
