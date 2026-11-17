@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, Request
+import json
+import logging
+import time
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 
 from .. import database as db
 from ..core import scanner
@@ -21,6 +25,7 @@ from .hosts import get_host_row, host_to_conn_dict
 from ..ssh_pool import exec_cmd, pool, sftp_copy, sftp_exists, sftp_read, sftp_remove, sftp_write_atomic
 
 router = APIRouter(prefix="/api/services", tags=["services"])
+log = logging.getLogger(__name__)
 
 ACTION_VERBS = {"start": "start", "stop": "stop", "restart": "restart"}
 
@@ -57,14 +62,55 @@ def _state(client, name: str) -> dict:
     }
 
 
-@router.get("")
-def list_services(host_id: int, user: str = Depends(get_current_user)):
-    client = _checkout(host_id)
+# 扫描结果落库缓存（2026-11-17 用户「还要去机器上面查？？这么慢」）：
+# 真相源头在主机（systemd/journal），DB 只存缓存副本。stale-while-revalidate：
+# TTL 内直接回缓存；过期先回旧数据（页面永远秒开）+ BackgroundTasks 刷；
+# 完全无缓存（首访/主机新增）才同步扫一次。写操作（启停/编辑/删除…）即时失效。
+SERVICES_CACHE_TTL = 45
+
+
+def _services_scan_store(host_id: int) -> list:
+    row = get_host_row(host_id)
+    client = pool.checkout(host_to_conn_dict(row))
     try:
         services = scanner.scan_services(client, _get_rules())
     finally:
         pool.checkin(client)
-    return ok(services)
+    try:
+        db.execute("INSERT OR REPLACE INTO services_cache (host_id, scanned_at, payload) VALUES (?,?,?)",
+                   (host_id, int(time.time()), json.dumps(services)))
+    except Exception:
+        log.warning("services 缓存写回失败 host_id=%s（当次结果照常返回）", host_id, exc_info=True)
+    return services
+
+
+def _services_scan_bg(host_id: int) -> None:
+    try:
+        _services_scan_store(host_id)
+    except Exception:
+        log.warning("服务扫描后台刷新失败 host_id=%s", host_id, exc_info=True)
+
+
+def invalidate_services(host_id: int) -> None:
+    """写操作后失效缓存。失败容忍：缓存是辅助设施，坏它不能砸启停/编辑主业（最坏旧数据多活一个 TTL）。"""
+    try:
+        db.execute("DELETE FROM services_cache WHERE host_id=?", (host_id,))
+    except Exception:
+        log.warning("services 缓存失效失败 host_id=%s", host_id, exc_info=True)
+
+
+@router.get("")
+def list_services(host_id: int, bg: BackgroundTasks, user: str = Depends(get_current_user)):
+    get_host_row(host_id)   # 主机不存在照常抛错
+    cached = db.query_one("SELECT scanned_at, payload FROM services_cache WHERE host_id=?", (host_id,))
+    if cached:
+        if time.time() - cached["scanned_at"] >= SERVICES_CACHE_TTL:
+            bg.add_task(_services_scan_bg, host_id)
+        try:
+            return ok(json.loads(cached["payload"]))
+        except ValueError:
+            pass   # 缓存损坏 → 同步重扫
+    return ok(_services_scan_store(host_id))
 
 
 @router.get("/state")
@@ -148,6 +194,7 @@ def create_service(req: ServiceCreateReq, host_id: int, request: Request, user: 
         db.log_action(host_id, user, "create", name, f"已创建 {path}", request.client.host if request.client else "")
     finally:
         pool.checkin(client)
+    invalidate_services(host_id)
     return ok({"created": path, "reloaded": True})
 
 
@@ -171,6 +218,7 @@ def restore_backup(name: str, host_id: int, request: Request, user: str = Depend
         db.log_action(host_id, user, "restore", name, f"已从 {bak} 恢复", request.client.host if request.client else "")
     finally:
         pool.checkin(client)
+    invalidate_services(host_id)
     return ok({"restored": fragment, "backup": bak})
 
 
@@ -212,6 +260,7 @@ def duplicate_service(req: ServiceDuplicateReq, name: str, host_id: int, request
         db.log_action(host_id, user, "duplicate", name, f"已复制 {fragment} 为 {path}", request.client.host if request.client else "")
     finally:
         pool.checkin(client)
+    invalidate_services(host_id)
     return ok({"created": path, "source": fragment, "reloaded": True})
 
 
@@ -275,6 +324,7 @@ def rename_service(req: ServiceRenameReq, name: str, host_id: int, request: Requ
                       request.client.host if request.client else "")
     finally:
         pool.checkin(client)
+    invalidate_services(host_id)
     return ok({"renamed": path, "from": fragment, "reloaded": True})
 
 
@@ -327,6 +377,7 @@ def delete_service(name: str, host_id: int, request: Request, user: str = Depend
                      request.client.host if request.client else "")
     finally:
         pool.checkin(client)
+    invalidate_services(host_id)
     return ok({"deleted": fragment, "stopped": was_active, "reloaded": True})
 
 
@@ -347,6 +398,7 @@ def service_action(name: str, action: str, host_id: int, request: Request, user:
         db.log_action(host_id, user, action, name, "", request.client.host if request.client else "")
     finally:
         pool.checkin(client)
+    invalidate_services(host_id)
     return ok(data)
 
 

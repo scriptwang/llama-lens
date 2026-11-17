@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
   updated_at  INTEGER NOT NULL,
   messages    TEXT NOT NULL DEFAULT '[]'
 );
+
+CREATE TABLE IF NOT EXISTS services_cache (
+  host_id    INTEGER PRIMARY KEY,
+  scanned_at INTEGER NOT NULL,
+  payload    TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_chat_host ON chat_sessions (host_id, user, updated_at);
 """
 

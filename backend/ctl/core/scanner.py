@@ -1,3 +1,4 @@
+import json
 import re
 import shlex
 from datetime import datetime, timezone
@@ -5,7 +6,7 @@ from typing import Optional
 
 from .unitfile import find_execstart_span, join_continuation
 from ..errors import ApiError, validate_unit_name
-from ..ssh_pool import exec_cmd, sftp_exists, sftp_read
+from ..ssh_pool import exec_cmd
 
 UNIT_DIRS = ["/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"]
 
@@ -79,80 +80,130 @@ def parse_unit_timestamp(value: str) -> Optional[int]:
     return None
 
 
-# journalctl -o short-iso 行首时间戳（带主机本地偏移，如 2026-11-16T09:21:59+08:00）
-_JOURNAL_TS_FMT = "%Y-%m-%dT%H:%M:%S%z"
+_FRAGMENT_READ_CAP = 131072   # 单元文件正常 <10KB，封顶防失控
+
+# systemd src/core/job.c job_emit_done_message 的 MESSAGE_ID：
+# "Started <unit> - <desc>" / "Stopped <unit> - <desc>" 共用，Started/Stopped
+# 由 JOB_TYPE 区分。journal 对该字段建有索引，等值过滤远快于 -g 正则全扫。
+_MSGID_JOB_DONE = "39f53479d3a045ac8e11786248231fbf"
 
 
-def parse_journal_started_line(line: str) -> Optional[int]:
-    """journal 的 systemd「Started <unit>」行 → epoch 秒；行首是 short-iso 时间。"""
-    v = (line or "").strip()
-    if not v:
-        return None
+def _detail_script(names: list) -> str:
+    """渲染批量详情脚本。注意：不用 Python % 格式化（stat -c %Y 会被当格式符）。"""
+    units = " ".join(shlex.quote(n) for n in names)
+    return "\n".join([
+        "for u in %s; do" % units,
+        'echo "==U $u"',
+        # TZ=UTC 钉死时间戳为 UTC（前端转本地时区），避免 %Z 的 CST 歧义（中美各有一个）
+        'TZ=UTC systemctl show "$u" -p ActiveState -p SubState -p UnitFileState '
+        '-p FragmentPath -p ExecMainStartTimestamp 2>/dev/null',
+        'fp=$(systemctl show "$u" -p FragmentPath --value 2>/dev/null)',
+        # f-string 拼接：这条串里有 shell 的 stat -c %Y，绝不能用 Python % 格式化
+        # （2026-08-30 与 2026-11-17 两次踩过，规则日记有案）
+        'if [ -n "$fp" ] && [ -f "$fp" ]; then '
+        'echo "==S"; stat -c %Y "$fp" 2>/dev/null; '
+        f'echo "==C"; head -c {_FRAGMENT_READ_CAP} "$fp" 2>/dev/null; fi',
+        "done",
+        # 最近启动跨重启真相：ExecMainStartTimestamp 是本次开机 runtime 属性、重启清零，
+        # 持久 journal 倒查 systemd「Started <unit>」事件。**一次** journalctl 查全部单元。
+        # 绝不用 -g 正则：15 个 -u 的全量条目（vllm/strata 数万行）逐条跑 PCRE，实测 13s；
+        # 改 MESSAGE_ID 字段等值过滤（journal 字段索引，实测 0.04s）：job-done 消息
+        # （src/core/job.c job_emit_done_message）Started/Stopped 共用此 MESSAGE_ID，
+        # 由 JOB_TYPE/MESSAGE 前缀在解析端区分。注意这类消息的 _SYSTEMD_UNIT 是
+        # init.scope（PID 1 自身），目标单元在 UNIT 字段。
+        # --reverse 下每单元第一条即最近一次 Started；cap 防 Started 历史过长撑爆 stdout。
+        'echo "==J"',
+        "journalctl %s MESSAGE_ID=%s -b all -o json --reverse -q "
+        "2>/dev/null | head -c 2097152" % (
+            " ".join("-u " + shlex.quote(n) for n in names),
+            _MSGID_JOB_DONE),
+    ])
+
+
+def parse_detail_batch(out: str, match_types: dict) -> dict:
+    """分段输出 → {unit: service dict}。缺段留默认值，不抛错（单元中途消失等）。"""
+    result: dict = {}
+
+    def flush(unit, props, created, content, journal_ts):
+        if not unit:
+            return
+        execstart = ""
+        if content:
+            try:
+                span = find_execstart_span(content)
+                if span:
+                    execstart = join_continuation(content, span[0], span[1])
+            except Exception:
+                pass
+        fragment = props.get("FragmentPath", "")
+        result[unit] = {
+            "name": unit,
+            "active_state": props.get("ActiveState", "unknown"),
+            "sub_state": props.get("SubState", ""),
+            "unit_file_state": props.get("UnitFileState", ""),
+            "fragment_path": fragment,
+            "execstart": execstart,
+            "match_type": match_types.get(unit, ""),
+            "created_at": created,
+            "last_started_at": (journal_ts.get(unit)
+                                or parse_unit_timestamp(props.get("ExecMainStartTimestamp", ""))),
+        }
+
+    unit, section, props, created, content = None, None, {}, None, []
+    journal_ts: dict = {}     # unit → epoch 秒（==J 段 json 行，reverse 下首见即最近）
+    # 两段式：先收集全部单元原始段，末尾再 flush。==J 在生产脚本里位于所有单元之后，
+    # 若遇 ==U 就 flush（旧写法），除最后一个单元外 journal_ts 全是空的——只有测试
+    # fixture 把 ==J 放中间时才会暴露顺序耦合，2026-11-17 现场翻过。
+    raw: list = []
+    for line in (out or "").splitlines():
+        if line.startswith("==U "):
+            if unit is not None:
+                raw.append((unit, props, created, content))
+            unit, section = line[4:].strip(), "U"
+            props, created, content = {}, None, []
+        elif line == "==S":
+            section = "S"
+        elif line == "==C":
+            section = "C"
+        elif line == "==J":
+            section = "J"
+        elif section == "U":
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k] = v
+        elif section == "S":
+            t = line.strip()
+            if t.isdigit():
+                created = int(t)
+        elif section == "C":
+            content.append(line)
+        elif section == "J" and line.strip():
+            _collect_journal_line(line, journal_ts)
+    if unit is not None:
+        raw.append((unit, props, created, content))
+    for unit, props, created, content in raw:
+        flush(unit, props, created, content, journal_ts)
+    return result
+
+
+def _collect_journal_line(line: str, journal_ts: dict) -> None:
+    """==J 段一行 journalctl -o json → 每单元记最近 Started（首见即得，勿覆盖）。"""
     try:
-        return int(datetime.strptime(v.split(maxsplit=1)[0], _JOURNAL_TS_FMT).timestamp())
+        obj = json.loads(line)
     except ValueError:
-        return None
-
-
-def _unit_detail(client, name: str, match_type: str) -> dict:
-    validate_unit_name(name)
-    code, out, _ = exec_cmd(
-        client,
-        # TZ=UTC：时间戳按 UTC 输出，前端转本地时区；也避免 %Z 的 CST 歧义（中美各有一个）
-        f"TZ=UTC systemctl show {name} -p ActiveState -p SubState -p UnitFileState "
-        f"-p FragmentPath -p ExecMainStartTimestamp 2>/dev/null",
-    )
-    props = {}
-    for line in out.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            props[k] = v
-    fragment = props.get("FragmentPath", "")
-    # 创建时间 = 单元文件 mtime（systemctl 不暴露文件 mtime，直接 stat）
-    created_at: Optional[int] = None
-    if fragment:
-        # 注意 %%Y：Python % 格式化里 shell 的 %Y 必须转义成 %%Y，
-        # 否则 %Y 被当成格式符抛 ValueError: unsupported format character 'Y'
-        code2, out2, _ = exec_cmd(client, "stat -c %%Y %s 2>/dev/null" % shlex.quote(fragment))
-        head = (out2 or "").strip().split()
-        if head and head[0].isdigit():
-            created_at = int(head[0])
-    execstart = ""
-    if fragment and sftp_exists(client, fragment):
-        try:
-            content = sftp_read(client, fragment)
-            lines = content.splitlines()
-            span = find_execstart_span(lines)
-            if span:
-                execstart = join_continuation(lines, span[0], span[1])
-        except Exception:
-            pass
-    return {
-        "name": name,
-        "active_state": props.get("ActiveState", "unknown"),
-        "sub_state": props.get("SubState", ""),
-        "unit_file_state": props.get("UnitFileState", ""),
-        "fragment_path": fragment,
-        "execstart": execstart,
-        "match_type": match_type,
-        "created_at": created_at,
-        # 最近启动：跨重启真实值。ExecMainStartTimestamp 是**本次开机**的运行时属性——
-        # 机器重启就清零（非自启单元显示「–」，上次开机真实启动记录被抹掉；
-        # 自启单元则变成开机点，历史同样断掉）。持久 journal 里有完整历史，
-        # 倒查最近一条 systemd「Started <unit>」事件；journal 缺失再退回本次开机值。
-        "last_started_at": _last_started(client, name, props),
-    }
-
-
-def _last_started(client, name: str, props: dict) -> Optional[int]:
-    """最近一次成功启动（跨 boot）。-u 有索引，-g 只在该单元条目里过滤；
-    --reverse + head -1：找到第一条即短路退出，从未启动的单元日志本就短，成本可控。"""
-    _, jout, _ = exec_cmd(
-        client,
-        f"journalctl -u {shlex.quote(name)} -b all -o short-iso --reverse -q "
-        f"-g {shlex.quote('^Started ' + re.escape(name))} 2>/dev/null | head -1")
-    return (parse_journal_started_line(jout)
-            or parse_unit_timestamp(props.get("ExecMainStartTimestamp", "")))
+        return
+    # job-done 消息由 PID 1 发出，_SYSTEMD_UNIT 是 init.scope；目标单元在 UNIT 字段
+    unit = obj.get("UNIT") or obj.get("_SYSTEMD_UNIT") or ""
+    if not unit or unit in journal_ts:
+        return
+    if obj.get("JOB_TYPE") not in (None, "start"):   # 同一 MESSAGE_ID 也覆盖 Stopped
+        return
+    if not (obj.get("MESSAGE") or "").startswith("Started " + unit):
+        return
+    try:
+        journal_ts[unit] = int(obj["__REALTIME_TIMESTAMP"]) // 1_000_000
+    except (KeyError, TypeError, ValueError):
+        return
 
 
 def scan_services(client, rules: dict) -> list:
@@ -165,10 +216,11 @@ def scan_services(client, rules: dict) -> list:
     for name in _content_match_units(client, rules):
         if name not in matched:
             matched[name] = "content"
-    services = []
-    for name in sorted(matched):
-        try:
-            services.append(_unit_detail(client, name, matched[name]))
-        except ApiError:
-            continue
-    return services
+    if not matched:
+        return []
+    ordered = sorted(matched)
+    for n in ordered:
+        validate_unit_name(n)
+    _, out, _ = exec_cmd(client, _detail_script(ordered))
+    details = parse_detail_batch(out, matched)
+    return [details[n] for n in ordered if n in details]
