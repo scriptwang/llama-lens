@@ -18,7 +18,7 @@
         <span class="mono big" :class="speedLevel">{{ speedText }}</span>
         <span class="unit">gen tok/s</span>
         <span v-if="(host.prompt_speed_tps || 0) > 0" class="mono big prefill"
-              title="prefill 速度（prompt tokens/s；vLLM 口径含 prefix-cache 命中）">{{ prefillText }}</span>
+              title="prefill 速度（有效 prompt tokens/s：已扣除 prefix-cache 命中；~10s 滑窗均）">{{ prefillText }}</span>
         <span v-if="(host.prompt_speed_tps || 0) > 0" class="unit pf-unit">prefill tok/s</span>
       </div>
       <svg v-if="sparkD" class="spark" :viewBox="`0 0 ${sparkW} ${sparkH}`" preserveAspectRatio="none">
@@ -31,7 +31,10 @@
         <span class="gpu-label mono">GPU{{ g.index }}</span>
         <div class="bar"><i :class="barClass(g.util_pct)" :style="{ width: (g.util_pct || 0) + '%' }"></i></div>
         <span class="gpu-val mono" :class="valClass(g.util_pct)">{{ g.util_pct === null ? '—' : Math.round(g.util_pct) + '%' }}</span>
-        <span class="gpu-mem mono faint">{{ g.mem_pct === null ? '' : '显存 ' + Math.round(g.mem_pct) + '%' }}</span>
+        <span class="gpu-temp mono" :class="tempClass(g.temp_c)"
+              :title="'GPU 温度（warn 75° / danger 85°）'">{{ g.temp_c == null ? '—' : Math.round(g.temp_c) + '°C' }}</span>
+        <span class="gpu-pw mono" :class="powerClass(g)" :title="powerTip(g)">{{ g.power_w == null ? '—' : Math.round(g.power_w) + 'W' }}</span>
+        <span class="gpu-mem mono faint" :title="'显存占用率'">{{ g.mem_pct === null ? '' : '显存 ' + Math.round(g.mem_pct) + '%' }}</span>
       </div>
       <div v-if="!host.gpus.length" class="faint small">无 GPU 数据</div>
     </div>
@@ -101,6 +104,26 @@ function valClass(v) {
   if (v >= 80) return 'lv-warn'
   return ''
 }
+// 阈值与后端 DEFAULT_THRESHOLDS 对齐：gpu_temp warn 75 / danger 85；gpu_power warn=85%×limit
+function tempClass(v) {
+  if (v === null || v === undefined) return ''
+  if (v >= 85) return 'lv-danger'
+  if (v >= 75) return 'lv-warn'
+  return ''
+}
+function powerTip(g) {
+  if (g.power_w === null || g.power_w === undefined) return 'GPU 功耗'
+  if (g.power_limit_w) {
+    const pct = Math.round(g.power_w / g.power_limit_w * 100)
+    return `GPU 功耗 ${Math.round(g.power_w)}W / 上限 ${Math.round(g.power_limit_w)}W（${pct}%）`
+  }
+  return `GPU 功耗 ${Math.round(g.power_w)}W`
+}
+function powerClass(g) {
+  if (g.power_w === null || g.power_w === undefined) return 'faint'
+  if (g.power_limit_w && g.power_w / g.power_limit_w >= 0.85) return 'lv-warn'
+  return 'faint'
+}
 </script>
 
 <style scoped>
@@ -149,11 +172,13 @@ function valClass(v) {
 .muted { opacity: 0.45; }
 .spark { width: 130px; height: 30px; flex: none; }
 .gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
-.gpu-row { display: flex; align-items: center; gap: 8px; }
+.gpu-row { display: flex; align-items: center; gap: 6px; }
 .gpu-label { width: 38px; font-size: 11px; color: var(--text-dim); flex: none; }
-.gpu-row .bar { flex: 1; }
-.gpu-val { width: 38px; text-align: right; font-size: 12px; flex: none; }
-.gpu-mem { width: 64px; text-align: right; font-size: 10px; flex: none; }
+.gpu-row .bar { flex: 1; min-width: 30px; }
+.gpu-val { width: 36px; text-align: right; font-size: 12px; flex: none; }
+.gpu-temp { width: 40px; text-align: right; font-size: 11px; flex: none; color: var(--text); }
+.gpu-pw { width: 42px; text-align: right; font-size: 11px; flex: none; }
+.gpu-mem { width: 58px; text-align: right; font-size: 10px; flex: none; }
 .bottom { display: flex; gap: 16px; font-size: 12px; color: var(--text-dim); flex-wrap: wrap; }
 .bottom b { color: var(--text); font-weight: 600; }
 .bottom .eff { color: var(--cyan); }

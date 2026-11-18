@@ -416,6 +416,10 @@ class HostMonitor:
                 "util_pct": g.get("util_pct"),
                 "mem_pct": round(g["mem_used_mb"] / g["mem_total_mb"] * 100.0, 1)
                 if g.get("mem_total_mb") else None,
+                # 主页卡直读功耗/温度（二十一批）：limit 供 tooltip 与 85% 功耗着色
+                "temp_c": g.get("temp_c"),
+                "power_w": g.get("power_w"),
+                "power_limit_w": g.get("power_limit_w"),
             })
         spark = downsample(self.ring_engine.window("gen_speed", 60, time.time()), 30)
         alerts = snap.get("alerts", [])
