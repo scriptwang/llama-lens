@@ -4,8 +4,13 @@
     <main class="grid">
       <template v-if="orderedHosts.length">
         <div v-for="h in orderedHosts" :key="String(h.id)" class="slot" draggable="true"
-             @dragstart="onDragStart($event, h)" @dragend="onDragEnd($event)"
-             @dragover.prevent @drop="onDrop($event, h)">
+             :ref="el => slotEls[String(h.id)] = el"
+             :class="{ dragging: dragId === String(h.id),
+                       'drop-before': dropId === String(h.id) && !dropAfter,
+                       'drop-after': dropId === String(h.id) && dropAfter }"
+             @dragstart="onDragStart($event, h)" @dragend="onDragEnd()"
+             @dragover.prevent="onDragOver($event, h)" @dragleave="onDragLeave($event, h)"
+             @drop="onDrop($event, h)">
           <HostCard :host="h" />
         </div>
       </template>
@@ -19,7 +24,7 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import BrandBar from '../components/BrandBar.vue'
 import HostCard from '../components/HostCard.vue'
 import { usePortalStream } from '../stream'
@@ -53,29 +58,79 @@ const orderedHosts = computed(() => {
   })
 })
 
-let dragId = null
+// ---- 拖拽排序：幽灵卡 + 插入线 + FLIP 动画 ----
+const dragId = ref(null)
+const dropId = ref(null)
+const dropAfter = ref(false)
+const slotEls = {}          // id → DOM（FLIP 记位用）
+
 function onDragStart(e, h) {
-  dragId = String(h.id)
-  try { e.dataTransfer.setData('text/plain', dragId) } catch (err) { /* Safari 兜底依赖 dragId */ }
+  dragId.value = String(h.id)
+  try { e.dataTransfer.setData('text/plain', dragId.value) } catch (err) { /* Safari 兜底依赖 dragId */ }
   e.dataTransfer.effectAllowed = 'move'
-  e.currentTarget.classList.add('dragging')
+  // 拖影=整张卡微倾斜克隆（原生快照发虚且带不上样式，手感差）
+  const card = e.currentTarget
+  const r = card.getBoundingClientRect()
+  const ghost = card.cloneNode(true)
+  ghost.style.cssText = `position:fixed;top:-9999px;left:-9999px;width:${r.width}px;` +
+    'transform:rotate(2deg) scale(0.97);opacity:0.92;z-index:-1;pointer-events:none'
+  document.body.appendChild(ghost)
+  try { e.dataTransfer.setDragImage(ghost, e.clientX - r.left, e.clientY - r.top) } catch (err) { /* noop */ }
+  requestAnimationFrame(() => ghost.remove())
 }
-function onDragEnd(e) {
-  e.currentTarget.classList.remove('dragging')
-  dragId = null
+function onDragOver(e, h) {
+  e.preventDefault()
+  e.dataTransfer.dropEffect = 'move'
+  const tgt = String(h.id)
+  if (!dragId.value || tgt === dragId.value) { dropId.value = null; return }
+  const r = e.currentTarget.getBoundingClientRect()
+  dropId.value = tgt
+  dropAfter.value = (e.clientX - r.left) > r.width / 2   // 指针在目标左/右半区决定插入侧
+}
+function onDragLeave(e, h) {
+  const to = e.relatedTarget
+  if (to && e.currentTarget.contains(to)) return          // 进入子元素不算离开
+  if (dropId.value === String(h.id)) dropId.value = null
+}
+function onDragEnd() {
+  dragId.value = null
+  dropId.value = null
 }
 function onDrop(e, h) {
   e.preventDefault()
-  let src = dragId
+  let src = dragId.value
   if (!src) { try { src = e.dataTransfer.getData('text/plain') } catch (err) { /* noop */ } }
   const tgt = String(h.id)
+  dropId.value = null
   if (!src || src === tgt) return
   const ids = orderedHosts.value.map(x => String(x.id))
   if (!ids.includes(src) || !ids.includes(tgt)) return
+  // FLIP：重排前记旧位，DOM 更新后反演位移再放开 → 卡片滑到新位而不是瞬移
+  const before = {}
+  for (const [id, el] of Object.entries(slotEls)) if (el) before[id] = el.getBoundingClientRect()
   ids.splice(ids.indexOf(src), 1)
-  ids.splice(ids.indexOf(tgt), 0, src)
+  let at = ids.indexOf(tgt)
+  if (dropAfter.value) at += 1
+  ids.splice(at, 0, src)
   savedOrder.value = ids
   try { localStorage.setItem(ORDER_KEY, JSON.stringify(ids)) } catch (err) { /* 隐私模式：本次会话内仍生效 */ }
+  nextTick(() => {
+    for (const id of Object.keys(before)) {
+      const el = slotEls[id]
+      if (!el) continue
+      const a = el.getBoundingClientRect()
+      const dx = before[id].left - a.left
+      const dy = before[id].top - a.top
+      if (!dx && !dy) continue
+      el.style.transition = 'none'
+      el.style.transform = `translate(${dx}px, ${dy}px)`
+      requestAnimationFrame(() => {
+        el.style.transition = 'transform 260ms cubic-bezier(.2,.7,.3,1)'
+        el.style.transform = ''
+      })
+      setTimeout(() => { el.style.transition = ''; el.style.transform = '' }, 320)
+    }
+  })
 }
 </script>
 
@@ -86,7 +141,14 @@ function onDrop(e, h) {
   gap: 16px;
   padding: 20px 24px;
 }
-.slot { min-width: 0; cursor: grab; }
-.slot.dragging { opacity: 0.35; }
+.slot { min-width: 0; cursor: grab; position: relative; }
 .slot:active { cursor: grabbing; }
+.slot.dragging { opacity: 0.35; outline: 2px dashed rgba(120, 140, 170, 0.35); outline-offset: 3px; border-radius: 10px; }
+.slot.drop-before, .slot.drop-after { outline: 2px dashed rgba(0, 229, 255, 0.75); outline-offset: 3px; border-radius: 10px; }
+.slot.drop-before::before, .slot.drop-after::before {
+  content: ''; position: absolute; top: 4px; bottom: 4px; width: 3px; border-radius: 2px;
+  background: #00e5ff; box-shadow: 0 0 10px rgba(0, 229, 255, 0.9);
+}
+.slot.drop-before::before { left: -11px; }
+.slot.drop-after::before { right: -11px; }
 </style>
