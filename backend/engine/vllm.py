@@ -38,6 +38,10 @@ CANDIDATES: Dict[str, Tuple[str, ...]] = {
     # prefix/Radix 上下文缓存计数（十三批 cache_hit 序列；2026-11-16 2080ai 实抓 39.1M/43.5M）
     "pc_hits": ("vllm:prefix_cache_hits_total",),
     "pc_queries": ("vllm:prefix_cache_queries_total",),
+    # prefill 有效口径的减项：缓存命中的 prompt token 不算计算（2026-11-18 实锤：
+    # 2080ai prompt 9.34M 里 8.44M 是缓存命中，不减则虚报 13k tok/s）。
+    # 首选 prompt_tokens_cached_total（本版本直给）；旧版退回 prefix_cache_hits_total（同义近似）。
+    "prompt_cached": ("vllm:prompt_tokens_cached_total", "vllm:prefix_cache_hits_total"),
 }
 
 
@@ -73,6 +77,8 @@ class VllmEngine(EngineAdapter):
         self._model_name: str = ""
         # prompt_speed 滑窗样本 (ts, prompt_tokens 累计)——见 _apply_metrics 注释
         self._prompt_hist: deque = deque(maxlen=16)
+        # gen_speed 滑窗样本 (ts, gen_tokens 累计)——4s 下限窗，见 _apply_metrics 注释
+        self._gen_hist: deque = deque(maxlen=10)
         # cache_hit 滑窗样本 (ts, pc_hits 累计, pc_queries 累计)——同一 10s 窗法
         self._pc_hist: deque = deque(maxlen=16)
         # 模型元数据探针按 path 缓存；失败最多重试 5 次（防 ssh 断时慢周期刷屏）
@@ -129,6 +135,7 @@ class VllmEngine(EngineAdapter):
             self._counters = {}
             self._counter_ts = None
             self._prompt_hist.clear()
+            self._gen_hist.clear()
             self._pc_hist.clear()
         return online
 
@@ -154,7 +161,7 @@ class VllmEngine(EngineAdapter):
         spec = st["speculative"]
         # 计数器字段先解析名字（首轮就确定，否则速度永远算不出来）
         cur: Dict[str, float] = {}
-        for field in ("prompt_tokens", "gen_tokens", "spec_draft", "spec_accept",
+        for field in ("prompt_tokens", "prompt_cached", "gen_tokens", "spec_draft", "spec_accept",
                       "pc_hits", "pc_queries"):
             v = self._pick(metrics, field)
             if v is not None:
@@ -167,23 +174,42 @@ class VllmEngine(EngineAdapter):
         if accept is not None:
             spec["accepted_tokens"] = int(accept)
 
-        dt = 0.0 if self._counter_ts is None else now - self._counter_ts
-        if dt > 0:
-            name = self._resolved.get("gen_tokens")
-            if name and "gen_tokens" in cur:
-                d = counter_delta(self._counters.get(name), cur["gen_tokens"])
-                if d is not None:
-                    st["gen_speed_tps"] = round(d / dt, 2)
+        # gen_speed 也走滑窗（4s 下限，12s 滚窗）：vLLM generation_tokens_total 按
+        # ~1Hz 批量更新，1s 采样逐拍差分产生 0↔200 方波混叠——2026-11-18 2080ai
+        # ts_engine 序列实锤（204.7→0→101.8→0，真值恒定 ~100）。停流归零交给
+        # num_requests_running gauge（瞬时真值）：running=0 直接 0，不让窗把 bursts
+        # 稀释成一路爬下去的尾巴；慢周期 30s 拍也立即归零。
+        if self._resolved.get("gen_tokens") and "gen_tokens" in cur:
+            self._gen_hist.append((now, cur["gen_tokens"]))
+            while self._gen_hist and now - self._gen_hist[0][0] > 12.0:
+                self._gen_hist.popleft()
+            running = self._pick(metrics, "running")
+            if running == 0.0:
+                st["gen_speed_tps"] = 0.0
+            else:
+                for ts0, v0 in self._gen_hist:
+                    span = now - ts0
+                    if span < 4.0:
+                        continue
+                    d = cur["gen_tokens"] - v0
+                    if d >= 0:                   # 计数器回退（引擎重启）→ 留旧值重建基线
+                        st["gen_speed_tps"] = round(d / span, 2)
+                    break
 
         # prompt_speed 用 ~10s 滑窗差分：vLLM V1 chunked prefill 常在一个 1s 拍内
         # 完成整段 prompt，逐秒差分漏采 → 恒 0（SGLang 同病同治，2026-10-02 已实锤）。
         if self._resolved.get("prompt_tokens") and "prompt_tokens" in cur:
-            self._prompt_hist.append((now, cur["prompt_tokens"]))
+            # 口径=有效 prefill：Δ(prompt_total − cached)。不减 cached 时缓存命中按
+            # 计算计费，2080ai 实锤虚报一个数量级（9.34M prompt 里 8.44M 是命中，
+            # 曾显示 13k tok/s 假峰）。cached 缺失的旧版退回 pc_hits；两者都没有
+            # 才用原值（口径如实偏大，注释在案）。
+            eff = cur["prompt_tokens"] - cur.get("prompt_cached", 0.0)
+            self._prompt_hist.append((now, eff))
             for ts0, v0 in self._prompt_hist:
                 span = now - ts0
                 if span < 8.0:
                     continue
-                d = cur["prompt_tokens"] - v0
+                d = eff - v0
                 if d >= 0:                       # 计数器回退（引擎重启）→ 留旧值重建基线
                     st["prompt_speed_tps"] = round(d / span, 2)
                 break

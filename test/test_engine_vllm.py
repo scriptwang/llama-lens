@@ -163,12 +163,28 @@ def test_speeds_from_counter_deltas():
     e._apply_metrics(parse(METRICS_V1_1), 100.0)
     assert e.state["gen_speed_tps"] == 0.0
     e._apply_metrics(parse(METRICS_V1_2), 102.0)
-    assert e.state["gen_speed_tps"] == 1000.0      # (2800-800)/2 逐秒差分保留
+    assert e.state["gen_speed_tps"] == 0.0         # gen 窗下限 4s，2s 不更新（二十一批去锯齿）
     # prompt 不再吃逐秒差分：chunked prefill 1s 拍内完成会漏采恒 0（十一批改 10s 滑窗）
     assert e.state["prompt_speed_tps"] == 0.0      # 窗口仅 2s (<8s) 不更新
     e._apply_metrics(parse(METRICS_V1_3), 113.0)
     assert e.state["prompt_speed_tps"] == 923.08   # (14000-2000)/(113-100) 滑窗
-    assert e.state["gen_speed_tps"] == 272.73      # (5800-2800)/(113-102)
+    assert e.state["gen_speed_tps"] == 272.73      # (5800-2800)/(113-102)：100 锚点被 12s 滚窗剪掉
+
+
+def test_gen_window_kills_counter_sawtooth():
+    """vLLM 计数 ~1Hz 批量更新：逐拍差分是 0↔200 方波（2080ai ts_engine 实锤）。
+    滑窗后真值 ~100 恒定可见。"""
+    e = _engine()
+    seq = [100.0, 101.0, 102.0, 103.0, 104.0]
+    gens = [0, 200, 200, 400, 400]
+    for t, g in zip(seq, gens):
+        m = parse("vllm:num_requests_running 1\nvllm:generation_tokens_total %d\n" % g)
+        e._apply_metrics(m, t)
+    assert e.state["gen_speed_tps"] == 100.0       # (400-0)/(104-100)
+    # 停流：running=0 gauge 立即归零，窗不拖稀释尾巴
+    m = parse("vllm:num_requests_running 0\nvllm:generation_tokens_total 400\n")
+    e._apply_metrics(m, 108.0)
+    assert e.state["gen_speed_tps"] == 0.0
 
 
 
@@ -318,3 +334,65 @@ def test_slow_cycle_attaches_meta_once_per_path():
     n = len(ssh.cmd or "")
     asyncio.run(e._slow_cycle())
     assert ssh.cmd and len(ssh.cmd) == n               # 第二次不再重新探针（按 path 缓存）
+
+
+# ---------------------------------------------------------------- prefill 有效口径
+METRICS_C1 = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 2000
+vllm:prompt_tokens_cached_total 1500
+vllm:generation_tokens_total 300
+vllm:prefix_cache_queries_total 2000
+vllm:prefix_cache_hits_total 1500
+"""
+METRICS_C2 = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 14000
+vllm:prompt_tokens_cached_total 12000
+vllm:generation_tokens_total 900
+vllm:prefix_cache_queries_total 14000
+vllm:prefix_cache_hits_total 12000
+"""
+METRICS_OLDPC1 = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 2000
+vllm:generation_tokens_total 300
+vllm:prefix_cache_queries_total 2000
+vllm:prefix_cache_hits_total 1500
+"""
+METRICS_OLDPC2 = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 14000
+vllm:generation_tokens_total 900
+vllm:prefix_cache_queries_total 14000
+vllm:prefix_cache_hits_total 12000
+"""
+
+
+def test_prompt_speed_excludes_cached_tokens():
+    """cached 直给版本：prefill=Δ(prompt−cached)。2080ai 实况 9.34M 里 8.44M 是命中，
+    不减则 13k 假峰；减后 1500/13=115.4。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_C1), 100.0)
+    assert e._resolved["prompt_cached"] == "vllm:prompt_tokens_cached_total"
+    e._apply_metrics(parse(METRICS_C2), 113.0)
+    assert e.state["prompt_speed_tps"] == 115.38   # (14000-12000)-(2000-1500) = 1500 / 13s
+
+
+def test_prompt_speed_fallback_pc_hits():
+    """旧版无 prompt_tokens_cached_total：退 prefix_cache_hits_total 作减项（同义近似）。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_OLDPC1), 100.0)
+    assert e._resolved["prompt_cached"] == "vllm:prefix_cache_hits_total"
+    e._apply_metrics(parse(METRICS_OLDPC2), 113.0)
+    assert e.state["prompt_speed_tps"] == 115.38
+
+
+def test_prompt_speed_all_cached_is_zero():
+    """整段 prompt 全缓存命中：有效 prefill=0，不吹峰值。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_C1), 100.0)
+    m2 = METRICS_C2.replace("vllm:prompt_tokens_cached_total 12000",
+                            "vllm:prompt_tokens_cached_total 13500")  # eff 保持 500
+    e._apply_metrics(parse(m2), 113.0)
+    assert e.state["prompt_speed_tps"] == 0.0
