@@ -19,6 +19,7 @@ suspend 后连接断开属预期（与 idlehub 行为一致）。
 """
 import asyncio
 import logging
+import shlex
 import socket
 import time
 from datetime import datetime
@@ -38,6 +39,12 @@ TICK_S = 20.0
 # 噪音没有别的作用（实测 2026-11-06 00:02–00:32 tvai 刷出 30+ 对，累计 108/107 行）。
 # 注意：空闲累计的清零与此无关——碎段不写日志，但立即中断累计（见 _break_idle）。
 SPELL_LOG_DELAY_S = 300.0
+
+# 挂起前内存保护阈值：已用内存 ≥ 此百分比时，先停掉主机配置的 systemd 服务
+# （推理引擎是这些机器上最大的 RAM 占用者）再挂起——53GB 用量直接 suspend，
+# 混合休眠/镜像写盘会把机器拖死（2026-11-18 用户实报）。停掉的服务挂号在
+# power_pending_restore，主机醒来（SSH 恢复）后自动拉起。
+SUSPEND_MEM_PCT = 80.0
 
 # who 会话排除列表的 ctl settings 键（逗号分隔 IP/hostname 追加）
 SETTINGS_MONITOR_PEERS_KEY = "power_monitor_peers"
@@ -75,6 +82,9 @@ class PowerScheduler:
         self._task: Optional[asyncio.Task] = None
         self._stopped = False
         self._last_report_date: Optional[str] = None
+        # 每主机上一次观测到的 SSH 在线态（None=还没看过）。False→True 跳变 = 醒来/上线，
+        # 触发「挂起前停掉的服务」自动恢复。
+        self._ssh_up: Dict[str, Optional[bool]] = {}
 
     # ------------------------------------------------------------------
     def _build_monitor_peers(self) -> set:
@@ -187,6 +197,13 @@ class PowerScheduler:
             mid, PowerDetector(mid, self.monitor_peers, self.settle_idle_ticks))
         metrics = mon.ssh_poller.metrics
         hcfg = self._host_cfg(mid)
+        # 上线跳变：断线后恢复（醒来/开机）→ 恢复挂起前被内存保护停掉的服务。
+        # 放在策略 enabled 判断之前：挂号是之前某次挂起留下的，现在策略关了也得认账。
+        up = bool(metrics.get("reachable"))
+        was_up = self._ssh_up.get(mid)
+        self._ssh_up[mid] = up
+        if up and was_up is not True:
+            await self._restore_pending(mid, mon)
         ev = d.evaluate(metrics, hcfg, bool(policy["check_sessions"]))
 
         if not policy["enabled"]:
@@ -304,6 +321,10 @@ class PowerScheduler:
         if d is not None:
             d.last_action = action
             d.last_action_ts = time.time()
+        guard_note = ""
+        if action == "suspend":
+            # 内存保护：RAM 占用高时先停引擎（最大 RAM 占用者）再挂——挂号待醒来恢复
+            guard_note = await self._pre_suspend_guard(mid, mon)
         cmd = "systemctl suspend" if action == "suspend" else "systemctl poweroff"
         try:
             out = await mon.ssh.exec_command(cmd, timeout=30)
@@ -314,6 +335,7 @@ class PowerScheduler:
             else:
                 base = "已发送 %s（连接断开=预期，连续空闲 %.1fh）" % (action, dur_h)
             detail = "%s%s" % (base, note) if manual else base
+            detail += guard_note
             self._emit(mid, "warn", "power_action", detail)
             self.pstore.record_action(mid, "action_%s" % action, detail)
         except Exception as e:
@@ -323,6 +345,64 @@ class PowerScheduler:
             log.exception("[power] %s 动作执行失败", mid)
             return False
         return True
+
+    # ------------------------------------------------------------------
+    # 挂起前内存保护：高 RAM 占用先停引擎，醒来后自动拉起
+    # ------------------------------------------------------------------
+    async def _pre_suspend_guard(self, mid: str, mon) -> str:
+        """返回审计后缀（无动作时空串）。绝不因保护失败而阻断挂起本身——
+        保护是尽力而为，挂起是既定动作；失败只如实落审计。"""
+        unit = (getattr(mon.cfg, "systemd_unit", "") or "").strip()
+        mem = (mon.ssh_poller.metrics or {}).get("mem") or {}
+        total = mem.get("total_mb") or 0
+        used = mem.get("used_mb")
+        if used is None or total <= 0:
+            return "（内存未采集，挂起前未做内存保护）"
+        pct = 100.0 * used / total
+        if pct < SUSPEND_MEM_PCT:
+            return ""
+        if not unit:
+            return ("（内存 %.0f%% 偏高但未配置 systemd 服务，无从停起，直接挂起）" % pct)
+        # 停服务 + 2 秒后读回释放量：一条命令拿到因果证据
+        probe = ("systemctl stop %s; sleep 2; free -m | awk '/^Mem:/{print $3}'"
+                 % shlex.quote(unit))
+        out = await mon.ssh.exec_command(probe, timeout=30)
+        if out is None:
+            return "（内存 %.0f%%：尝试停 %s 失败——连接已断）" % (pct, unit)
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        after = None
+        if lines:
+            try:
+                after = int(lines[-1])
+            except ValueError:
+                pass
+        self.pstore.set_pending_restore(
+            mid, unit, "挂起前内存 %.0f%% ≥ %.0f%%，停服务待醒来恢复" % (pct, SUSPEND_MEM_PCT))
+        freed = ("%dMB→%dMB" % (used, after)) if after is not None else "释放量未读到"
+        return "（内存 %.0f%%：已先停 %s，%s）" % (pct, unit, freed)
+
+    async def _restore_pending(self, mid: str, mon) -> None:
+        """主机上线跳变：把挂起前挂号停掉的服务拉起。start 幂等，可放心重试。"""
+        pend = self.pstore.get_pending_restore(mid)
+        if not pend:
+            return
+        unit = pend["unit"]
+        probe = "systemctl start %s 2>&1; systemctl is-active %s" % (
+            shlex.quote(unit), shlex.quote(unit))
+        out = await mon.ssh.exec_command(probe, timeout=30)
+        if out is None:
+            # 刚上线通道未稳：保留挂号，下次上线跳变再试（不清号）
+            self._emit(mid, "warn", "power_restore",
+                       "恢复 %s 未确认（连接断开），挂号保留待重试" % unit)
+            self.pstore.record_action(mid, "restore_retry",
+                                      "恢复 %s：连接断开，保留挂号" % unit)
+            return
+        state = out.strip().splitlines()[-1] if out.strip() else "?"
+        ok = state == "active"
+        self.pstore.clear_pending_restore(mid)
+        detail = "唤醒恢复 %s：%s（挂起前原因：%s）" % (unit, state, pend.get("reason") or "-")
+        self._emit(mid, "info" if ok else "warn", "power_restore", detail)
+        self.pstore.record_action(mid, "restore_%s" % ("ok" if ok else "fail"), detail)
 
     # ------------------------------------------------------------------
     async def _generate_report(self, date_str: str) -> None:

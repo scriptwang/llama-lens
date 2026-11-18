@@ -517,3 +517,113 @@ def test_tick_uses_per_host_policy(pstore, in_window):
     assert [a for a in acts if a["mid"] == "ai" and a["action"] == "action_suspend"]
     assert mon_tvai.ssh.commands == []                    # tvai 仍按全局 999 分钟：只累计
     assert not [a for a in acts if a["mid"] == "tvai"]
+
+
+# ---------------------------------------------------------------------------
+# 挂起前内存保护（2026-11-18 用户实报：RAM 高占用直接 suspend 会拖死系统）
+# ---------------------------------------------------------------------------
+
+def _mem_metrics(used=53368, total=64108):
+    m = _busy_metrics()
+    m["mem"] = {"total_mb": total, "used_mb": used}
+    return m
+
+
+class _GuardSsh(FakeSsh):
+    async def exec_command(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        if "suspend" in cmd or "poweroff" in cmd:
+            return None
+        if "systemctl start" in cmd:
+            return "active"
+        if "systemctl stop" in cmd:
+            return "ok\n6100"   # free 读回：停后占用 6100MB
+        return "ok"
+
+
+def _guard_mon(mid="tvai", unit="llama-tvai", metrics=None):
+    mon = FakeMon(mid, mid.upper(), metrics or _mem_metrics())
+    mon.cfg.systemd_unit = unit
+    mon.ssh = _GuardSsh()
+    return mon
+
+
+def test_suspend_guard_stops_engine_when_mem_high(pstore, in_window):
+    """83% 内存 + 已配置 unit：先 stop（带 free 读回）再 suspend，挂号落库，审计可见。"""
+    _set_policy(pstore, action="suspend")
+    pstore.upsert_host_config("tvai", actions_allowed=1)
+    mon = _guard_mon()
+    ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())   # 建立在线基线
+    asyncio.run(ps.manual_action("tvai", "suspend"))
+    stop_idx = [i for i, c in enumerate(mon.ssh.commands) if "systemctl stop llama-tvai" in c]
+    susp_idx = [i for i, c in enumerate(mon.ssh.commands) if c == "systemctl suspend"]
+    assert stop_idx and susp_idx and stop_idx[0] < susp_idx[0], mon.ssh.commands
+    pend = pstore.get_pending_restore("tvai")
+    assert pend and pend["unit"] == "llama-tvai"
+    acts = pstore.list_actions()
+    assert "已先停 llama-tvai" in acts[0]["detail"] and "53368MB→6100MB" in acts[0]["detail"]
+
+
+def test_suspend_guard_skips_when_mem_low(pstore, in_window):
+    """内存充裕（12%）：不 stop、不挂号——保护只在需要时出手。"""
+    _set_policy(pstore, action="suspend")
+    pstore.upsert_host_config("tvai", actions_allowed=1)
+    mon = _guard_mon(metrics=_mem_metrics(used=8000))
+    ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    asyncio.run(ps.manual_action("tvai", "suspend"))
+    assert not any("systemctl stop" in c for c in mon.ssh.commands)
+    assert pstore.get_pending_restore("tvai") is None
+
+
+def test_suspend_guard_no_unit_configured(pstore, in_window):
+    """内存高但主机没配 systemd_unit：无从停起——只审计提示，不阻断挂起。"""
+    _set_policy(pstore, action="suspend")
+    pstore.upsert_host_config("tvai", actions_allowed=1)
+    mon = _guard_mon(unit="")
+    ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    asyncio.run(ps.manual_action("tvai", "suspend"))
+    assert mon.ssh.commands == ["systemctl suspend"]
+    assert pstore.get_pending_restore("tvai") is None
+    assert "未配置 systemd 服务" in pstore.list_actions()[0]["detail"]
+
+
+def test_pending_restore_on_wake(pstore, in_window):
+    """断线→上线跳变：挂号服务自动 start（is-active=active），挂号清号，审计落一条。"""
+    _set_policy(pstore, action="log", enabled=0)  # 策略关了也要认旧账
+    metrics = _mem_metrics()
+    metrics["reachable"] = False
+    mon = _guard_mon(metrics=metrics)
+    pstore.set_pending_restore("tvai", "llama-tvai", "挂起前内存 83%")
+    ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())   # 离线基线
+    mon.ssh_poller.metrics["reachable"] = True
+    asyncio.run(ps.tick_once())   # 上线跳变 → 恢复
+    assert any("systemctl start llama-tvai" in c for c in mon.ssh.commands)
+    assert pstore.get_pending_restore("tvai") is None
+    assert pstore.list_actions()[0]["action"] == "restore_ok"
+
+
+def test_pending_restore_kept_when_ssh_flaps(pstore, in_window):
+    """刚上线连接又断：start 未确认——挂号保留，下次上线跳变再试。"""
+    _set_policy(pstore, action="log", enabled=0)
+    metrics = _mem_metrics()
+    metrics["reachable"] = False
+    mon = _guard_mon(metrics=metrics)
+
+    class _FlapSsh(FakeSsh):
+        async def exec_command(self, cmd, timeout=None):
+            self.commands.append(cmd)
+            return None   # 一切命令都不确认
+    mon.ssh = _FlapSsh()
+    pstore.set_pending_restore("tvai", "llama-tvai", "x")
+    ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
+    asyncio.run(ps.tick_once())
+    mon.ssh_poller.metrics["reachable"] = True
+    asyncio.run(ps.tick_once())
+    assert any("systemctl start" in c for c in mon.ssh.commands)
+    assert pstore.get_pending_restore("tvai") is not None   # 未确认不清号
+    asyncio.run(ps.tick_once())   # 仍在线：不重复恢复
+    assert sum("systemctl start" in c for c in mon.ssh.commands) == 1

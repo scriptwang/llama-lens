@@ -74,6 +74,14 @@ CREATE TABLE IF NOT EXISTS power_reports (
   -- 结构化摘要 JSON（build_report 第二返回值：每主机 online/idle/energy/hourly/events）。
   -- 前端【夜间报告】按主机渲染图表读它，不解析 Markdown 全文；旧库缺列自动 ALTER 补
 );
+CREATE TABLE IF NOT EXISTS power_pending_restore (
+  mid TEXT PRIMARY KEY,
+  unit TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  ts REAL NOT NULL
+  -- 挂起前因内存保护停掉的服务（systemd unit）在此挂号：主机醒来（SSH 恢复上线）
+  -- 后由策略自动拉起并清号。必须落库——挂起后面板也可能重启，内存挂号会丢。
+);
 """
 
 # 动作白名单（log 为安全默认）
@@ -291,6 +299,31 @@ class PowerStore:
         with self._lock:
             cur = self._conn.execute("DELETE FROM power_host_config WHERE mid=?", (mid,))
             self._conn.execute("DELETE FROM power_host_policy WHERE mid=?", (mid,))
+            self._conn.execute("DELETE FROM power_pending_restore WHERE mid=?", (mid,))
+            self._conn.commit()
+        return bool(cur.rowcount)
+
+    # ------------------------------------------------------------------
+    # 挂起前内存保护的服务挂号（醒来后自动拉起）
+    # ------------------------------------------------------------------
+    def set_pending_restore(self, mid: str, unit: str, reason: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO power_pending_restore(mid, unit, reason, ts) VALUES (?,?,?,?) "
+                "ON CONFLICT(mid) DO UPDATE SET unit=excluded.unit, reason=excluded.reason, "
+                "ts=excluded.ts",
+                (mid, unit, reason, time.time()))
+            self._conn.commit()
+
+    def get_pending_restore(self, mid: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM power_pending_restore WHERE mid=?", (mid,)).fetchone()
+        return dict(r) if r else None
+
+    def clear_pending_restore(self, mid: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM power_pending_restore WHERE mid=?", (mid,))
             self._conn.commit()
         return bool(cur.rowcount)
 
