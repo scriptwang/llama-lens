@@ -82,6 +82,21 @@ CREATE TABLE IF NOT EXISTS power_pending_restore (
   -- 挂起前因内存保护停掉的服务（systemd unit）在此挂号：主机醒来（SSH 恢复上线）
   -- 后由策略自动拉起并清号。必须落库——挂起后面板也可能重启，内存挂号会丢。
 );
+
+CREATE TABLE IF NOT EXISTS power_flow (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mid TEXT NOT NULL,
+  flow TEXT NOT NULL,
+  step TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok',
+  detail TEXT NOT NULL DEFAULT '',
+  ts REAL NOT NULL
+  -- 挂起/唤醒的分步流水（2026-11-18 用户点单「点按钮要看得到过程」）：
+  -- flow: suspend / poweroff / wake；step: begin / check_mem / stop_unit / send_cmd
+  --       / wol_sent / ssh_up / start_unit / verify；status: ok / skip / fail。
+  -- 与 power_actions（人读的文本审计）并存：audit 说发生了什么，flow 供 UI 按步渲染。
+);
+CREATE INDEX IF NOT EXISTS idx_power_flow_mid ON power_flow(mid, id);
 """
 
 # 动作白名单（log 为安全默认）
@@ -326,6 +341,27 @@ class PowerStore:
             cur = self._conn.execute("DELETE FROM power_pending_restore WHERE mid=?", (mid,))
             self._conn.commit()
         return bool(cur.rowcount)
+
+    # ------------------------------------------------------------------
+    # 挂起/唤醒分步流水（UI 按步渲染；audit 仍是人读审计）
+    # ------------------------------------------------------------------
+    def add_flow(self, mid: str, flow: str, step: str,
+                 status: str = "ok", detail: str = "") -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO power_flow(mid, flow, step, status, detail, ts) "
+                "VALUES (?,?,?,?,?,?)",
+                (mid, flow, step, status, detail, time.time()))
+            self._conn.commit()
+            return cur.lastrowid
+
+    def list_flow(self, mid: str, after_id: int = 0, limit: int = 80) -> List[Dict[str, Any]]:
+        """id 升序返回（前端按游标增量拉；limit 取尾部最近一段）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM power_flow WHERE mid=? AND id>? ORDER BY id DESC LIMIT ?",
+                (mid, after_id, limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     # ------------------------------------------------------------------
     # 动作审计

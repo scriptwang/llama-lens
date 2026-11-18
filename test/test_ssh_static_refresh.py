@@ -10,9 +10,9 @@ import types
 from backend.pollers.ssh_host import SshPoller, STATIC_CMD
 
 
-def _static_out(speed: str) -> str:
+def _static_out(speed: str, boot: str = "boot-1") -> str:
     return (
-        "==HOSTNAME==\ntvai\n==MEMDMID==\n"
+        f"==HOSTNAME==\ntvai\n==BOOTID==\n{boot}\n==MEMDMID==\n"
         "S1|Size: 32 GB\nS1|Type: DDR4\n"
         f"S1|Speed: {speed} MT/s\nS1|Configured Memory Speed: {speed} MT/s\n"
         "S1|Part Number: HMAA4GU6AFR8N\nS1|Serial Number: 60DCE9BE\n"
@@ -125,3 +125,35 @@ async def _drive_down(p):
     if not p._static_done:
         await p._collect_static()
     await p._cycle()
+
+
+def test_boot_id_change_invalidates_services_cache(monkeypatch):
+    """重启事件（boot_id 变）→ 清该主机 services_cache 行；首采只记不清。
+    链路：重启断线 → _cycle 触发静态重采 → boot_id 变 → DELETE（2026-11-18 用户实报
+    「机器重启了服务页还显旧数据」；TTL 45s 只是定时兜底，事件触发才是秒级）。"""
+    from backend.ctl import database as ctl_db
+    sqls = []
+    monkeypatch.setattr(ctl_db, "query_one",
+                        lambda sql, params=(): {"id": 7} if "FROM hosts" in sql else None)
+    monkeypatch.setattr(ctl_db, "execute",
+                        lambda sql, params=(): sqls.append((sql, params)))
+    fake = FakeSSH([
+        ("STATIC", _static_out("2533", "boot-A")),
+        ("BATCH", "==HOSTNAME==\ntvai\n"),
+        ("BATCH", None),                      # 重启：断线
+        ("BATCH", "==HOSTNAME==\ntvai\n"),  # 重连 → 静态重采
+        ("STATIC", _static_out("2533", "boot-B")),
+        ("BATCH", "==HOSTNAME==\ntvai\n"),
+    ])
+    p = _make_poller(fake)
+    asyncio.run(_drive_boot(p))
+    assert p.metrics["sys"]["boot_id"] == "boot-B"
+    dels = [(q, pr) for q, pr in sqls if "DELETE FROM services_cache" in q]
+    assert dels and dels[0][1] == (7,), sqls   # mid 已换算成 ctl 整数 id
+
+
+async def _drive_boot(p):
+    await p._collect_static()   # 首采：只记录 boot_id，不触发失效
+    await p._cycle()
+    await p._cycle()            # 断线
+    await p._cycle()            # 重连：重采静态 → boot_id 变 → 清缓存

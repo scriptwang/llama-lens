@@ -407,11 +407,14 @@ async def host_wake(request: Request, mid: str, user: str = Depends(get_current_
         pstore.upsert_host_config(mid, mac=probed)
         pstore.record_action(mid, "mac_corrected",
                              "唤醒前实测网卡与存储值不符，纠正为 %s" % probed)
+        pstore.add_flow(mid, "wake", "mac_probe", "ok",
+                        "实测网卡与存储值不符，MAC 纠正为 %s" % probed)
         ps._emit(mid, "info", "power_mac_corrected",
                  "唤醒前实测网卡与存储值不符，纠正为 %s" % probed)
     if not valid_mac(mac):
         pstore.record_action(mid, "wake_error",
                              "唤醒失败：MAC 无效且主机不可达（无法探测）")
+        pstore.add_flow(mid, "wake", "wol_sent", "fail", "MAC 无效且不可达，唤醒未发出")
         raise HTTPException(
             status_code=400,
             detail="MAC 无效且主机当前不可达（无法自动探测）。请先在配置中填写正确 MAC。")
@@ -423,9 +426,20 @@ async def host_wake(request: Request, mid: str, user: str = Depends(get_current_
     if nw:
         nw()
     pstore.record_action(mid, "wake", "WOL 唤醒发送（%d 广播目标）" % n)
+    pstore.add_flow(mid, "wake", "wol_sent", "ok", "MAC %s，%d 个广播目标" % (mac, n))
     ps._emit(mid, "info", "power_wake_sent",
              "WOL 唤醒已发送（MAC %s，%d 广播目标）" % (mac, n))
     return {"ok": True, "mac": mac, "broadcast_targets": n}
+
+
+@router.get("/hosts/{mid}/flow")
+async def host_flow(request: Request, mid: str, after_id: int = 0, limit: int = 80,
+                    user: str = Depends(get_current_user)):
+    """挂起/唤醒分步流水（id 升序，前端 after_id 增量轮询）：
+    suspend/poweroff/wake 三条流程的每一步落 power_flow 表，UI 时间线渲染。"""
+    _monitor(request, mid)
+    rows = _pstore(request).list_flow(mid, after_id=after_id, limit=limit)
+    return {"rows": rows}
 
 
 # ----------------------------------------------------------------------

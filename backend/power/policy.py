@@ -203,6 +203,8 @@ class PowerScheduler:
         was_up = self._ssh_up.get(mid)
         self._ssh_up[mid] = up
         if up and was_up is not True:
+            # 上线跳变（WOL 唤醒/开机/断线恢复）：wake flow 的落地标记，前端时间线靠它闭合
+            self.pstore.add_flow(mid, "wake", "ssh_up", "ok", "SSH 连接恢复")
             await self._restore_pending(mid, mon)
         ev = d.evaluate(metrics, hcfg, bool(policy["check_sessions"]))
 
@@ -321,6 +323,8 @@ class PowerScheduler:
         if d is not None:
             d.last_action = action
             d.last_action_ts = time.time()
+        self.pstore.add_flow(mid, action, "begin", "ok",
+                             ("手动触发" if manual else "空闲达标 %.1fh" % dur_h))
         guard_note = ""
         if action == "suspend":
             # 内存保护：RAM 占用高时先停引擎（最大 RAM 占用者）再挂——挂号待醒来恢复
@@ -338,10 +342,14 @@ class PowerScheduler:
             detail += guard_note
             self._emit(mid, "warn", "power_action", detail)
             self.pstore.record_action(mid, "action_%s" % action, detail)
+            # flow 终点=指令送达；主机真正下线由前端 watch/在线态确认
+            self.pstore.add_flow(mid, action, "send_cmd", "ok", cmd)
         except Exception as e:
             detail = "动作 %s 失败: %s: %s" % (action, e.__class__.__name__, e)
             self._emit(mid, "error", "power_action", detail)
             self.pstore.record_action(mid, "action_error", detail)
+            self.pstore.add_flow(mid, action, "send_cmd", "fail",
+                                 "%s: %s" % (e.__class__.__name__, e))
             log.exception("[power] %s 动作执行失败", mid)
             return False
         return True
@@ -351,23 +359,37 @@ class PowerScheduler:
     # ------------------------------------------------------------------
     async def _pre_suspend_guard(self, mid: str, mon) -> str:
         """返回审计后缀（无动作时空串）。绝不因保护失败而阻断挂起本身——
-        保护是尽力而为，挂起是既定动作；失败只如实落审计。"""
+        保护是尽力而为，挂起是既定动作；失败只如实落审计。每步同时写 flow 供 UI。"""
         unit = (getattr(mon.cfg, "systemd_unit", "") or "").strip()
         mem = (mon.ssh_poller.metrics or {}).get("mem") or {}
         total = mem.get("total_mb") or 0
         used = mem.get("used_mb")
         if used is None or total <= 0:
+            self.pstore.add_flow(mid, "suspend", "check_mem", "skip",
+                                 "内存未采集，无法判断是否需停服务")
             return "（内存未采集，挂起前未做内存保护）"
         pct = 100.0 * used / total
         if pct < SUSPEND_MEM_PCT:
+            self.pstore.add_flow(mid, "suspend", "check_mem", "ok",
+                                 "内存已用 %.0f%%（%d/%d MB），低于保护线 %.0f%%，无需停服务"
+                                 % (pct, used, total, SUSPEND_MEM_PCT))
             return ""
         if not unit:
+            self.pstore.add_flow(mid, "suspend", "check_mem", "ok",
+                                 "内存已用 %.0f%% ≥ %.0f%% 保护线" % (pct, SUSPEND_MEM_PCT))
+            self.pstore.add_flow(mid, "suspend", "stop_unit", "skip",
+                                 "该机未配置 systemd 服务，无从停起，直接挂起")
             return ("（内存 %.0f%% 偏高但未配置 systemd 服务，无从停起，直接挂起）" % pct)
         # 停服务 + 2 秒后读回释放量：一条命令拿到因果证据
+        self.pstore.add_flow(mid, "suspend", "check_mem", "ok",
+                             "内存已用 %.0f%%（%d/%d MB）≥ 保护线 %.0f%%，先停 %s"
+                             % (pct, used, total, SUSPEND_MEM_PCT, unit))
         probe = ("systemctl stop %s; sleep 2; free -m | awk '/^Mem:/{print $3}'"
                  % shlex.quote(unit))
         out = await mon.ssh.exec_command(probe, timeout=30)
         if out is None:
+            self.pstore.add_flow(mid, "suspend", "stop_unit", "fail",
+                                 "停 %s 失败：连接已断" % unit)
             return "（内存 %.0f%%：尝试停 %s 失败——连接已断）" % (pct, unit)
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
         after = None
@@ -379,6 +401,8 @@ class PowerScheduler:
         self.pstore.set_pending_restore(
             mid, unit, "挂起前内存 %.0f%% ≥ %.0f%%，停服务待醒来恢复" % (pct, SUSPEND_MEM_PCT))
         freed = ("%dMB→%dMB" % (used, after)) if after is not None else "释放量未读到"
+        self.pstore.add_flow(mid, "suspend", "stop_unit", "ok",
+                             "已停 %s，内存 %s（已挂号，醒来自动拉起）" % (unit, freed))
         return "（内存 %.0f%%：已先停 %s，%s）" % (pct, unit, freed)
 
     async def _restore_pending(self, mid: str, mon) -> None:
@@ -392,6 +416,8 @@ class PowerScheduler:
         out = await mon.ssh.exec_command(probe, timeout=30)
         if out is None:
             # 刚上线通道未稳：保留挂号，下次上线跳变再试（不清号）
+            self.pstore.add_flow(mid, "wake", "start_unit", "fail",
+                                 "启动 %s 未成：连接断开，挂号保留待重试" % unit)
             self._emit(mid, "warn", "power_restore",
                        "恢复 %s 未确认（连接断开），挂号保留待重试" % unit)
             self.pstore.record_action(mid, "restore_retry",
@@ -399,6 +425,10 @@ class PowerScheduler:
             return
         state = out.strip().splitlines()[-1] if out.strip() else "?"
         ok = state == "active"
+        self.pstore.add_flow(mid, "wake", "start_unit", "ok",
+                             "systemctl start %s（挂起前原因：%s）" % (unit, pend.get("reason") or "-"))
+        self.pstore.add_flow(mid, "wake", "verify", "ok" if ok else "fail",
+                             "is-active 读回：%s" % state)
         self.pstore.clear_pending_restore(mid)
         detail = "唤醒恢复 %s：%s（挂起前原因：%s）" % (unit, state, pend.get("reason") or "-")
         self._emit(mid, "info" if ok else "warn", "power_restore", detail)

@@ -253,6 +253,10 @@ dmidecode -t memory 2>/dev/null | awk '
   f = $0; sub(/[ \t]+$/, "", f); sub(/^[ \t]+/, "", f);
   print "S" s "|" f
 }'
+echo '==BOOTID=='
+# 内核启动标识（每次开机必变）：变化 = 对端重启过（含 WOL 唤醒、挂起后的下次开机）。
+# 事件触发缓存失效的依据（services_cache 等），2026-11-18 用户实报「重启了还是旧数据」。
+cat /proc/sys/kernel/random/boot_id 2>/dev/null
 echo '==LSCPU=='
 # CPU 静态明细（lscpu，util-linux 自带零安装）：家族/型号/步进/微码/缓存/
 # 拓扑/指令集/虚拟化——CPU-Z「规格」页的关键项。LC_ALL=C 锁英文键名；
@@ -1255,9 +1259,31 @@ class SshPoller:
         # 内存条明细（静态：换内存条/重装系统才会变）。
         # 存实例属性而不是直接写 metrics：_cycle 每周期用 parse_meminfo 整体重建 mem dict
         self._mem_dmi = parse_memdmi(sec.get("MEMDMID", ""))
+        # 开机事件检测：boot_id 每次开机必变。变了 = 对端重启过（含 WOL 唤醒、
+        # 挂起/关机后的下次开机）→ 清 ctl 侧 services_cache 行：重启后服务页首屏
+        # 就是新扫描，不再吃 45s SWR 旧数据（2026-11-18 用户实报「重启了还显旧的」）。
+        bid = (sec.get("BOOTID", "") or "").strip()
+        if bid:
+            old = self.metrics["sys"].get("boot_id")
+            if old and old != bid:
+                log.info("[%s] 开机变化 %s… → %s…，失效服务缓存",
+                         self.host_id, old[:8], bid[:8])
+                self._invalidate_host_caches()
+            self.metrics["sys"]["boot_id"] = bid
         self._static_done = True
         self._static_fresh = True
         log.info("[%s] 静态信息: %s", self.host_id, sysinfo)
+
+    def _invalidate_host_caches(self) -> None:
+        """开机事件后清掉 ctl 侧与该主机相关的辅助缓存（现仅 services_cache）。
+        mid → ctl 库整数 id；失败容忍：缓存是辅助设施，砸不了采集主业（最坏旧数据多活一个 TTL）。"""
+        try:
+            from ..ctl import database as ctl_db
+            row = ctl_db.query_one("SELECT id FROM hosts WHERE mid=?", (self.host_id,))
+            if row:
+                ctl_db.execute("DELETE FROM services_cache WHERE host_id=?", (row["id"],))
+        except Exception:
+            log.warning("[%s] 开机事件失效服务缓存失败", self.host_id, exc_info=True)
 
     async def start(self) -> None:
         log.info("[%s] SshPoller 启动（间隔 %.1fs）", self.host_id, self.cfg.ssh.interval)

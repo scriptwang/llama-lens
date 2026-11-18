@@ -96,6 +96,9 @@ export const api = {
     return request('GET', `/api/power/hosts/${encodeURIComponent(id)}/history${qs ? '?' + qs : ''}`)
   },
   powerWake: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/wake`),
+  // 挂起/唤醒分步流水（after_id 增量）：后端 power_flow 表，UI 时间线渲染
+  powerFlow: (id, afterId = 0, limit = 80) => request(
+    'GET', `/api/power/hosts/${encodeURIComponent(id)}/flow?after_id=${afterId}&limit=${limit}`),
   // MAC 刷新：SSH 读现网卡真实 MAC 落库（换网卡后旧 MAC 合法但发不出去，只有在线实测能纠正）
   powerMacRefresh: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/mac-refresh`),
   // 手动挂起/关机：后端限 action ∈ {suspend, poweroff}，并要求该主机已开【允许自动动作】

@@ -264,6 +264,18 @@
             <span v-if="actBusy === 'poweroff'" class="spin"></span>{{ actBusy === 'poweroff' ? '关机中…' : '⏻ 立即关机' }}
           </button>
         </div>
+        <div class="flow" v-if="flowRun.length">
+          <div class="flow-head"><b>操作流水</b><em class="dim">{{ flowTitle }}</em></div>
+          <div class="fstep" v-for="r in flowRun" :key="r.id" :class="r.status">
+            <span class="fdot">{{ r.status === 'ok' ? '✓' : r.status === 'fail' ? '✗' : '–' }}</span>
+            <span class="fname">{{ flowStepName(r.step) }}</span>
+            <span class="fdetail" v-if="r.detail">{{ r.detail }}</span>
+            <span class="ftime dim">{{ nrHM(r.ts) }}</span>
+          </div>
+          <div class="fstep pending" v-if="flowPending">
+            <span class="fdot spin"></span><span class="fname dim">等待下一步…</span>
+          </div>
+        </div>
       </div>
 
       <details class="cfg adv">
@@ -859,6 +871,7 @@ async function loadAll() {
     reports.value = rp
   } catch (e) { console.error('[power] 加载失败', e) }
   loadActions()
+  loadFlow(false)   // 挂起/唤醒时间线增量跟刷（15s 常态轮询与 3s 动作观察都经此）
 }
 
 async function loadHistory(w) {
@@ -984,6 +997,7 @@ async function wake() {
     ElMessage.info(`WOL 已发送（MAC ${r.mac}，${r.broadcast_targets} 个广播目标），正在等待开机…`)
     // MAC 可能已被服务端探测纠正：回读而不是本地赋值（本地赋值会凭空出现「有改动未保存」）
     await loadCfg()
+    loadFlow(true)
     armPowerWatch('wake')   // 不清 waking：菊花转着盯上线，翻回来才算成功
   } catch (e) {
     ElMessage.error('WOL 失败：' + e.message)
@@ -1007,6 +1021,52 @@ async function refreshMac() {
   } catch (e) { alert('MAC 刷新失败：' + e.message) } finally { macRefreshing.value = false }
 }
 
+// ---- 挂起/唤醒分步流水（power_flow 表落库，前端时间线；2026-11-18 用户点单）----
+const flowRows = ref([])
+let flowCursor = 0
+const FLOW_STEP = {
+  begin: '开始动作', check_mem: '检测内存', stop_unit: '停止服务', send_cmd: '发送指令',
+  wol_sent: '发送唤醒包', mac_probe: '网卡实测', ssh_up: '主机上线',
+  start_unit: '启动服务', verify: '状态读回',
+}
+const flowStepName = st => FLOW_STEP[st] || st
+function _flowTerminal(r) {
+  if (!r) return true
+  if (r.status === 'fail') return true
+  if (r.flow === 'wake') return r.step === 'verify' || r.step === 'ssh_up'
+  return r.step === 'send_cmd'          // suspend/poweroff：指令送达即终点（下线由状态监视确认）
+}
+const flowRun = computed(() => {
+  const rows = flowRows.value
+  if (!rows.length) return []
+  const last = rows[rows.length - 1]
+  let start = rows.length - 1
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].flow === last.flow && (rows[i].step === 'begin' || rows[i].step === 'wol_sent')) {
+      start = i
+      break
+    }
+  }
+  return rows.slice(start).filter(r => r.flow === last.flow)
+})
+const flowTitle = computed(() => {
+  const f = flowRun.value.length && flowRun.value[0].flow
+  return f === 'wake' ? '唤醒流程' : f === 'poweroff' ? '关机流程' : '挂起流程'
+})
+const flowPending = computed(() => {
+  const rows = flowRun.value
+  return rows.length > 0 && !_flowTerminal(rows[rows.length - 1])
+})
+async function loadFlow(reset = false) {
+  try {
+    const r = await api.powerFlow(props.hostId, reset ? 0 : flowCursor)
+    const rows = (r && r.rows) || []
+    if (reset) flowRows.value = rows
+    else if (rows.length) flowRows.value = flowRows.value.concat(rows)
+    if (flowRows.value.length) flowCursor = flowRows.value[flowRows.value.length - 1].id
+  } catch (e) { /* 流水是辅助视图，拉不到不打扰用户 */ }
+}
+
 // 手动挂起/关机：不等窗口、不等空闲累计，但走后端同一条授权 + 审计路径
 async function manualAction(action) {
   const name = props.hostLabel || props.hostId
@@ -1022,6 +1082,7 @@ async function manualAction(action) {
   try {
     await api.powerHostAction(props.hostId, action)
     ElMessage.info(`已发送${label}指令，正在等待 ${name} 下线…`)
+    loadFlow(true)          // 立刻拉时间线：检测内存/停服务/发指令逐步可见
     armPowerWatch(action)   // 保持菊花，盯 h.state 进 offline/suspended 才判成功
   } catch (e) {
     alert(`${label} 失败：${e.message}`)
@@ -1102,7 +1163,7 @@ function stopPolling() {
 }
 
 async function load() {
-  await Promise.all([loadAll(), loadCfg(), loadHistory(3600)])
+  await Promise.all([loadAll(), loadCfg(), loadHistory(3600), loadFlow(true)])
 }
 
 watch(() => props.active, (v) => {
@@ -1480,4 +1541,18 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 }
 .tbl td { padding: 6px 10px; border-bottom: 1px solid rgba(143, 163, 200, 0.08); color: var(--text-dim); }
 .tbl tr:hover td { background: var(--card-inset); }
+
+/* 挂起/唤醒分步流水时间线 */
+.flow { margin-top: 10px; border-top: 1px dashed rgba(120, 140, 170, 0.25); padding-top: 8px; }
+.flow-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; }
+.flow-head b { font-size: 12px; }
+.fstep { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; font-size: 12px; }
+.fstep .fdot { width: 14px; text-align: center; flex: none; }
+.fstep.ok .fdot { color: #35c76b; }
+.fstep.skip .fdot { color: #8a93a6; }
+.fstep.fail { color: #ff6a6a; }
+.fstep .fname { flex: none; min-width: 76px; }
+.fstep .fdetail { color: rgba(154, 167, 189, 0.85); word-break: break-all; }
+.fstep .ftime { margin-left: auto; flex: none; font-size: 11px; }
+.fstep.pending .fname { color: rgba(154, 167, 189, 0.7); }
 </style>
