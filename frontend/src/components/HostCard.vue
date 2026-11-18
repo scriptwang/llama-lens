@@ -16,9 +16,10 @@
     <div class="speed" :class="{ muted: !host.online }">
       <div class="speed-num">
         <span class="mono big" :class="speedLevel">{{ speedText }}</span>
-        <span class="unit">tok/s</span>
-        <span v-if="(host.prompt_speed_tps || 0) > 0" class="prefill mono"
-              title="prefill 速度（prompt tokens/s）">prefill {{ Math.round(host.prompt_speed_tps) }}</span>
+        <span class="unit">gen tok/s</span>
+        <span v-if="(host.prompt_speed_tps || 0) > 0" class="mono big prefill"
+              title="prefill 速度（prompt tokens/s；vLLM 口径含 prefix-cache 命中）">{{ prefillText }}</span>
+        <span v-if="(host.prompt_speed_tps || 0) > 0" class="unit pf-unit">prefill tok/s</span>
       </div>
       <svg v-if="sparkD" class="spark" :viewBox="`0 0 ${sparkW} ${sparkH}`" preserveAspectRatio="none">
         <path :d="sparkD" fill="none" :stroke="sparkColor" stroke-width="1.5" vector-effect="non-scaling-stroke" />
@@ -72,6 +73,7 @@ onMounted(async () => {
 
 const speed = useCountUp(computed(() => (props.host.online ? props.host.gen_speed_tps || 0 : 0)))
 const speedText = computed(() => (speed.value === null || speed.value === undefined ? '—' : Number(speed.value).toFixed(1)))
+const prefillText = computed(() => Math.round(props.host.prompt_speed_tps || 0))
 
 const sparkW = 130
 const sparkH = 30
@@ -142,7 +144,8 @@ function valClass(v) {
 .speed-num { display: flex; align-items: baseline; gap: 6px; }
 .big { font-size: 32px; font-weight: 700; color: var(--cyan); text-shadow: 0 0 14px rgba(0, 229, 255, 0.45); line-height: 1; }
 .unit { color: var(--text-dim); font-size: 11px; }
-.prefill { margin-left: 8px; font-size: 11px; opacity: 0.55; }
+.prefill { margin-left: 16px; color: #ffb454; }
+.pf-unit { opacity: 0.6; }
 .muted { opacity: 0.45; }
 .spark { width: 130px; height: 30px; flex: none; }
 .gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
