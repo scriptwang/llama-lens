@@ -17,6 +17,8 @@
       <div class="speed-num">
         <span class="mono big" :class="speedLevel">{{ speedText }}</span>
         <span class="unit">tok/s</span>
+        <span v-if="(host.prompt_speed_tps || 0) > 0" class="prefill mono"
+              title="prefill 速度（prompt tokens/s）">prefill {{ Math.round(host.prompt_speed_tps) }}</span>
       </div>
       <svg v-if="sparkD" class="spark" :viewBox="`0 0 ${sparkW} ${sparkH}`" preserveAspectRatio="none">
         <path :d="sparkD" fill="none" :stroke="sparkColor" stroke-width="1.5" vector-effect="non-scaling-stroke" />
@@ -140,6 +142,7 @@ function valClass(v) {
 .speed-num { display: flex; align-items: baseline; gap: 6px; }
 .big { font-size: 32px; font-weight: 700; color: var(--cyan); text-shadow: 0 0 14px rgba(0, 229, 255, 0.45); line-height: 1; }
 .unit { color: var(--text-dim); font-size: 11px; }
+.prefill { margin-left: 8px; font-size: 11px; opacity: 0.55; }
 .muted { opacity: 0.45; }
 .spark { width: 130px; height: 30px; flex: none; }
 .gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }

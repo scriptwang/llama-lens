@@ -282,7 +282,7 @@ def list_hosts(request: Request, user: str = Depends(get_current_user)):
         else:
             d.update({
                 "online": None, "ssh_ok": None, "model_name": "", "n_params": None,
-                "gen_speed_tps": 0.0, "speed_source": None, "gpus": [],
+                "gen_speed_tps": 0.0, "prompt_speed_tps": 0.0, "speed_source": None, "gpus": [],
                 "cpu_pct": None, "mem_pct": None, "speed_spark": [],
                 "alerts": [], "alerts_count": 0,
             })

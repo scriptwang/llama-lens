@@ -429,6 +429,8 @@ class HostMonitor:
             "model_name": model.get("name", ""),
             "n_params": model.get("n_params"),
             "gen_speed_tps": ll.get("gen_speed_tps", 0.0),
+            # prefill 速率（prompt tokens/s，ninfer/basalt/vllm metrics 有则带）：集群卡与 tok/s 同排展示
+            "prompt_speed_tps": ll.get("prompt_speed_tps", 0.0),
             "speed_source": ll.get("speed_source", "api"),
             "gpus": gpus,
             "cpu_pct": (hm.get("cpu") or {}).get("usage_pct"),
