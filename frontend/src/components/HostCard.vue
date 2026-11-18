@@ -171,7 +171,7 @@ function powerClass(g) {
 .pf-unit { opacity: 0.6; }
 .muted { opacity: 0.45; }
 .spark { width: 130px; height: 30px; flex: none; }
-.gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; min-height: 42px; } /* 恒留两行高：0/1/2 卡数不牵动卡高 */
 .gpu-row { display: flex; align-items: center; gap: 6px; }
 .gpu-label { width: 38px; font-size: 11px; color: var(--text-dim); flex: none; }
 .gpu-row .bar { flex: 1; min-width: 30px; }

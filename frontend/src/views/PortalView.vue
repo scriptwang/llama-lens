@@ -142,6 +142,8 @@ function onDrop(e, h) {
   padding: 20px 24px;
 }
 .slot { min-width: 0; cursor: grab; position: relative; }
+/* 行高由最高卡定，其余卡填满 slot——卡高一致，不随 GPU 行数参差（二十一批续3） */
+.slot :deep(.host-card) { height: 100%; }
 .slot:active { cursor: grabbing; }
 .slot.dragging { opacity: 0.35; outline: 2px dashed rgba(120, 140, 170, 0.35); outline-offset: 3px; border-radius: 10px; }
 .slot.drop-before, .slot.drop-after { outline: 2px dashed rgba(0, 229, 255, 0.75); outline-offset: 3px; border-radius: 10px; }
