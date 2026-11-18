@@ -53,6 +53,9 @@ export const api = {
     const j = await getJson('/api/ui')
     return j && typeof j === 'object' && 'data' in j ? j.data : j
   },
+  // 集群卡顺序：ctl settings 表存储，跨浏览器一致（request 已解 data 信封）
+  cardOrder: () => request('GET', '/api/ui/card-order'),
+  saveCardOrder: (order) => request('PUT', '/api/ui/card-order', { order }),
   // 网关（集群视角，详见 docs/07）
   gatewayStatus: () => request('GET', '/api/gateway/status'),
   gatewayKeys: () => request('GET', '/api/gateway/keys'),

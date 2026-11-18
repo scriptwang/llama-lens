@@ -24,14 +24,16 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import BrandBar from '../components/BrandBar.vue'
 import HostCard from '../components/HostCard.vue'
+import { api } from '../api'
 import { usePortalStream } from '../stream'
 
 const { hosts, connected } = usePortalStream()
 
-// 卡片顺序：拖拽自定义（localStorage，与「自动浏览」开关同一先例——按浏览器本地为准）。
+// 卡片顺序：权威在 ctl settings 表（二十一批续4，跨浏览器一致）；localStorage 只作
+// 首帧即时值与离线兜底。服务器为空且本地有值=旧版单机序，首次上迁一次。
 // 去重按 id：WS/REST 推送若瞬时出现同 id 双条目（2026-11-18 用户实报 TVAI 卡×2），
 // 保留第一条并告警——后端 registry 以 id 为键本就应唯一，重复即上游异常，UI 不放大它。
 const ORDER_KEY = 'llmlens.card.order'
@@ -39,6 +41,18 @@ function loadOrder() {
   try { return JSON.parse(localStorage.getItem(ORDER_KEY)) || [] } catch (e) { return [] }
 }
 const savedOrder = ref(loadOrder())
+onMounted(async () => {
+  try {
+    const r = await api.cardOrder()
+    const server = (r && r.order) || []
+    if (server.length) {
+      savedOrder.value = server
+      try { localStorage.setItem(ORDER_KEY, JSON.stringify(server)) } catch (e) { /* 隐私模式忽略 */ }
+    } else if (savedOrder.value.length) {
+      api.saveCardOrder(savedOrder.value).catch(() => {})   // 旧单机序上迁
+    }
+  } catch (e) { /* 拉不到：维持本地值 */ }
+})
 
 const orderedHosts = computed(() => {
   const seen = new Set()
@@ -114,6 +128,7 @@ function onDrop(e, h) {
   ids.splice(at, 0, src)
   savedOrder.value = ids
   try { localStorage.setItem(ORDER_KEY, JSON.stringify(ids)) } catch (err) { /* 隐私模式：本次会话内仍生效 */ }
+  api.saveCardOrder(ids).catch(() => { /* 保存失败：下次挂载以本地值再迁 */ })
   nextTick(() => {
     for (const id of Object.keys(before)) {
       const el = slotEls[id]
