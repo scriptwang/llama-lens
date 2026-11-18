@@ -396,3 +396,42 @@ def test_prompt_speed_all_cached_is_zero():
                             "vllm:prompt_tokens_cached_total 13500")  # eff 保持 500
     e._apply_metrics(parse(m2), 113.0)
     assert e.state["prompt_speed_tps"] == 0.0
+
+
+# ------------------------------------------------- by_source local_compute 直读（二十一批续）
+METRICS_SRC1 = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 2000
+vllm:prompt_tokens_cached_total 1500
+vllm:prompt_tokens_by_source_total{source="local_compute"} 500
+vllm:prompt_tokens_by_source_total{source="local_cache_hit"} 1500
+vllm:generation_tokens_total 300
+"""
+METRICS_SRC_INFLIGHT = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 64000
+vllm:prompt_tokens_cached_total 1500
+vllm:prompt_tokens_by_source_total{source="local_compute"} 500
+vllm:prompt_tokens_by_source_total{source="local_cache_hit"} 1500
+vllm:generation_tokens_total 300
+"""
+METRICS_SRC_DONE = """\
+vllm:num_requests_running 1
+vllm:prompt_tokens_total 64000
+vllm:prompt_tokens_cached_total 59000
+vllm:prompt_tokens_by_source_total{source="local_compute"} 3000
+vllm:prompt_tokens_by_source_total{source="local_cache_hit"} 59000
+vllm:generation_tokens_total 300
+"""
+
+
+def test_prompt_speed_by_source_survives_inflight_burst():
+    """实锤场景（2080ai 11:51:17）：62k prompt 在飞，total 入账而 cached/compute
+    未入账——旧口径 total−cached 出 7.5k 假峰；local_compute 直读不动=0，
+    请求完成后按真计算量 2500/13s=192.31 入账。"""
+    e = _engine()
+    e._apply_metrics(parse(METRICS_SRC1), 100.0)
+    e._apply_metrics(parse(METRICS_SRC_INFLIGHT), 105.0)
+    assert e.state["prompt_speed_tps"] == 0.0     # 窗仅 5s(<8s)不更新；compute 本来也没动
+    e._apply_metrics(parse(METRICS_SRC_DONE), 113.0)
+    assert e.state["prompt_speed_tps"] == 192.31  # (3000-500)/(113-100)

@@ -198,18 +198,22 @@ class VllmEngine(EngineAdapter):
 
         # prompt_speed 用 ~10s 滑窗差分：vLLM V1 chunked prefill 常在一个 1s 拍内
         # 完成整段 prompt，逐秒差分漏采 → 恒 0（SGLang 同病同治，2026-10-02 已实锤）。
+        # 口径=真计算 token，首选 by_source{source="local_compute"} 直读（二十一批续：
+        # 2080ai 实锤 total 在 prefill 时入账、cached 在请求完成时才入账——total−cached
+        # 在请求在飞时把缓存命中当计算，7.5k 假峰即此；引擎自报 Avg prompt throughput
+        # 同病，不是判据）。by_source 缺失的旧版退 total−cached（完成后自动纠偏，
+        # 在飞窗口仍偏高，如实注释）；两者都没有才用原值。
         if self._resolved.get("prompt_tokens") and "prompt_tokens" in cur:
-            # 口径=有效 prefill：Δ(prompt_total − cached)。不减 cached 时缓存命中按
-            # 计算计费，2080ai 实锤虚报一个数量级（9.34M prompt 里 8.44M 是命中，
-            # 曾显示 13k tok/s 假峰）。cached 缺失的旧版退回 pc_hits；两者都没有
-            # 才用原值（口径如实偏大，注释在案）。
-            eff = cur["prompt_tokens"] - cur.get("prompt_cached", 0.0)
-            self._prompt_hist.append((now, eff))
+            compute = gauge(metrics, "vllm:prompt_tokens_by_source_total",
+                            source="local_compute")
+            if compute is None:
+                compute = cur["prompt_tokens"] - cur.get("prompt_cached", 0.0)
+            self._prompt_hist.append((now, compute))
             for ts0, v0 in self._prompt_hist:
                 span = now - ts0
                 if span < 8.0:
                     continue
-                d = eff - v0
+                d = compute - v0
                 if d >= 0:                       # 计数器回退（引擎重启）→ 留旧值重建基线
                     st["prompt_speed_tps"] = round(d / span, 2)
                 break
