@@ -114,12 +114,23 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
             log.warning("config/config.yaml 不存在，使用默认全局配置（主机列表以数据库为准）")
             app_cfg = AppConfig(global_cfg=GlobalConfig(), hosts=[])
 
-        # 主机统一存数据库：初始化 → 首次从配置文件导入（可选）→ 从 DB 加载
+        # 主机统一存数据库：初始化 → 首次从配置文件导入（可选）→ 从 DB 加载。
+        # 测试闸内禁装活主机（conftest 置位）：真实 config.yaml 的 5 台会被 import
+        # 进临时库并逐台起 poller——不可达主机每台白等 SSH 超时，15 个 TestClient
+        # 文件 × 一轮 = 全量套件 400s+ 纯等待（2026-11-18 --durations 实锤）。
+        _no_pollers = os.environ.get("LLAMA_TEST_DISABLE_POLLERS") == "1"
         init_ctl()
-        imported = import_from_yaml_if_empty(app_cfg)
+        imported = 0 if _no_pollers else import_from_yaml_if_empty(app_cfg)
         if imported:
             log.info("已从配置文件一次性导入 %d 台主机（主机管理在界面维护）", imported)
+        # 仍走 load_hosts_from_db：临时库里表本来就是空（禁的是 yaml 灌入），
+        # 而网关等测试要自行 INSERT 主机行再由 lifespan 装载进 registry。
         app_cfg.hosts = load_hosts_from_db(app_cfg.global_cfg)
+        if _no_pollers:
+            # 测试闸：关 history（真 4.2M 行库的 open+回填+retention 是白等大项）
+            # 与 PowerScheduler（见下方 start 处）。gateway/power 库仍按 base_dir 走
+            # （gateway 测试自带 per-用例临时 base_dir，隔离本就对，勿改成共享文件）。
+            app_cfg.global_cfg.history_enabled = False
 
         # 历史持久化（SQLite 两级存储；enabled=false 时退回纯内存）
         history_store = None
@@ -234,7 +245,9 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
         log.info("LLMLens 启动：端口 %d，主机 %s", app_cfg.port,
                  [h.id for h in app_cfg.hosts] or "(无)")
         await registry.start()
-        if power_scheduler is not None:
+        if power_scheduler is not None and not _no_pollers:
+            # 测试闸不起调度循环：shutdown 等当前 tick（≤20s）× 每个 TestClient 实例
+            # = 旧全量闸的最大一笔白等；路由功能不受影响（调度对象仍在，只是不转）。
             await power_scheduler.start()
         if terminal_reaper is not None:
             await terminal_reaper.start()

@@ -337,12 +337,17 @@ class GatewayWriter:
             except queue.Empty:
                 self._maybe_cleanup()
                 continue
+            if first is None:                    # close() 唤醒哨兵：置位后立即出队
+                break
             batch = [first]
             while len(batch) < 1000:
                 try:
-                    batch.append(self._queue.get_nowait())
+                    item = self._queue.get_nowait()
                 except queue.Empty:
                     break
+                if item is None:
+                    break
+                batch.append(item)
             self._flush(batch)
 
     def _flush(self, batch: list) -> None:
@@ -360,4 +365,10 @@ class GatewayWriter:
 
     def close(self) -> None:
         self._stop.set()
+        try:
+            # 哨兵唤醒阻塞中的 get(timeout=flush_interval)；队列满则必然有数据
+            # 可出队，线程回到循环顶自会看到 _stop，无需哨兵。
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
         self._thread.join(timeout=5)
