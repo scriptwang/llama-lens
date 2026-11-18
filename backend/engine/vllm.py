@@ -76,7 +76,7 @@ class VllmEngine(EngineAdapter):
         self._counter_ts: Optional[float] = None
         self._model_name: str = ""
         # prompt_speed 滑窗样本 (ts, prompt_tokens 累计)——见 _apply_metrics 注释
-        self._prompt_hist: deque = deque(maxlen=16)
+        self._prompt_hist: deque = deque(maxlen=64)   # ≥30s 窗：1s 快拍需 31+ 样本
         # gen_speed 滑窗样本 (ts, gen_tokens 累计)——4s 下限窗，见 _apply_metrics 注释
         self._gen_hist: deque = deque(maxlen=10)
         # cache_hit 滑窗样本 (ts, pc_hits 累计, pc_queries 累计)——同一 10s 窗法
@@ -196,13 +196,14 @@ class VllmEngine(EngineAdapter):
                         st["gen_speed_tps"] = round(d / span, 2)
                     break
 
-        # prompt_speed 用 ~10s 滑窗差分：vLLM V1 chunked prefill 常在一个 1s 拍内
-        # 完成整段 prompt，逐秒差分漏采 → 恒 0（SGLang 同病同治，2026-10-02 已实锤）。
-        # 口径=真计算 token，首选 by_source{source="local_compute"} 直读（二十一批续：
-        # 2080ai 实锤 total 在 prefill 时入账、cached 在请求完成时才入账——total−cached
-        # 在请求在飞时把缓存命中当计算，7.5k 假峰即此；引擎自报 Avg prompt throughput
-        # 同病，不是判据）。by_source 缺失的旧版退 total−cached（完成后自动纠偏，
-        # 在飞窗口仍偏高，如实注释）；两者都没有才用原值。
+        # prompt_speed 用 ~30s 滑窗差分（二十一批续2：用户判 8s 窗下 84k 冷 prefill
+        # 的 1W+ 爆发读数"不像话"——数字与引擎自报对质属实，改长窗摊平：
+        # 84k/(≥30s)=~2.8k 长线，仍诚实，只是把爆发摊回体感）。历史原因保留：
+        # vLLM V1 chunked prefill 常在一个 1s 拍内完成整段 prompt，逐秒差分漏采恒 0。
+        # 口径=真计算 token，首选 by_source{source="local_compute"} 直读（实锤 total 在
+        # prefill 时入账、cached 在请求完成时才入账——total−cached 在请求在飞时把缓存
+        # 命中当计算，7.5k 在飞假峰即此）。by_source 缺失的旧版退 total−cached；
+        # 两者都没有才用原值。
         if self._resolved.get("prompt_tokens") and "prompt_tokens" in cur:
             compute = gauge(metrics, "vllm:prompt_tokens_by_source_total",
                             source="local_compute")
@@ -211,7 +212,7 @@ class VllmEngine(EngineAdapter):
             self._prompt_hist.append((now, compute))
             for ts0, v0 in self._prompt_hist:
                 span = now - ts0
-                if span < 8.0:
+                if span < 30.0:
                     continue
                 d = compute - v0
                 if d >= 0:                       # 计数器回退（引擎重启）→ 留旧值重建基线

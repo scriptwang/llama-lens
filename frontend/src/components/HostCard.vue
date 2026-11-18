@@ -18,7 +18,7 @@
         <span class="mono big" :class="speedLevel">{{ speedText }}</span>
         <span class="unit">gen tok/s</span>
         <span v-if="(host.prompt_speed_tps || 0) > 0" class="mono big prefill"
-              title="prefill 速度（真计算 tokens/s：剔除 prefix-cache 命中；在飞请求完成后入账，~10s 窗均）">{{ prefillText }}</span>
+              title="prefill 速度（真计算 tokens/s：剔除 prefix-cache 命中；请求完成后入账，~30s 窗均）">{{ prefillText }}</span>
         <span v-if="(host.prompt_speed_tps || 0) > 0" class="unit pf-unit">prefill tok/s</span>
       </div>
       <svg v-if="sparkD" class="spark" :viewBox="`0 0 ${sparkW} ${sparkH}`" preserveAspectRatio="none">

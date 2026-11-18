@@ -165,10 +165,12 @@ def test_speeds_from_counter_deltas():
     e._apply_metrics(parse(METRICS_V1_2), 102.0)
     assert e.state["gen_speed_tps"] == 0.0         # gen 窗下限 4s，2s 不更新（二十一批去锯齿）
     # prompt 不再吃逐秒差分：chunked prefill 1s 拍内完成会漏采恒 0（十一批改 10s 滑窗）
-    assert e.state["prompt_speed_tps"] == 0.0      # 窗口仅 2s (<8s) 不更新
+    assert e.state["prompt_speed_tps"] == 0.0      # 窗口仅 2s (<30s) 不更新
     e._apply_metrics(parse(METRICS_V1_3), 113.0)
-    assert e.state["prompt_speed_tps"] == 923.08   # (14000-2000)/(113-100) 滑窗
     assert e.state["gen_speed_tps"] == 272.73      # (5800-2800)/(113-102)：100 锚点被 12s 滚窗剪掉
+    assert e.state["prompt_speed_tps"] == 0.0      # 13s (<30s) 不更新
+    e._apply_metrics(parse(METRICS_V1_3), 135.0)   # 同值再拍拉长窗
+    assert e.state["prompt_speed_tps"] == 342.86   # (14000-2000)/(135-100) 30s 长窗
 
 
 def test_gen_window_kills_counter_sawtooth():
@@ -375,8 +377,8 @@ def test_prompt_speed_excludes_cached_tokens():
     e = _engine()
     e._apply_metrics(parse(METRICS_C1), 100.0)
     assert e._resolved["prompt_cached"] == "vllm:prompt_tokens_cached_total"
-    e._apply_metrics(parse(METRICS_C2), 113.0)
-    assert e.state["prompt_speed_tps"] == 115.38   # (14000-12000)-(2000-1500) = 1500 / 13s
+    e._apply_metrics(parse(METRICS_C2), 135.0)
+    assert e.state["prompt_speed_tps"] == 42.86    # (14000-12000)-(2000-1500) = 1500 / 35s
 
 
 def test_prompt_speed_fallback_pc_hits():
@@ -384,8 +386,8 @@ def test_prompt_speed_fallback_pc_hits():
     e = _engine()
     e._apply_metrics(parse(METRICS_OLDPC1), 100.0)
     assert e._resolved["prompt_cached"] == "vllm:prefix_cache_hits_total"
-    e._apply_metrics(parse(METRICS_OLDPC2), 113.0)
-    assert e.state["prompt_speed_tps"] == 115.38
+    e._apply_metrics(parse(METRICS_OLDPC2), 135.0)
+    assert e.state["prompt_speed_tps"] == 42.86
 
 
 def test_prompt_speed_all_cached_is_zero():
@@ -394,7 +396,7 @@ def test_prompt_speed_all_cached_is_zero():
     e._apply_metrics(parse(METRICS_C1), 100.0)
     m2 = METRICS_C2.replace("vllm:prompt_tokens_cached_total 12000",
                             "vllm:prompt_tokens_cached_total 13500")  # eff 保持 500
-    e._apply_metrics(parse(m2), 113.0)
+    e._apply_metrics(parse(m2), 135.0)
     assert e.state["prompt_speed_tps"] == 0.0
 
 
@@ -433,5 +435,5 @@ def test_prompt_speed_by_source_survives_inflight_burst():
     e._apply_metrics(parse(METRICS_SRC1), 100.0)
     e._apply_metrics(parse(METRICS_SRC_INFLIGHT), 105.0)
     assert e.state["prompt_speed_tps"] == 0.0     # 窗仅 5s(<8s)不更新；compute 本来也没动
-    e._apply_metrics(parse(METRICS_SRC_DONE), 113.0)
-    assert e.state["prompt_speed_tps"] == 192.31  # (3000-500)/(113-100)
+    e._apply_metrics(parse(METRICS_SRC_DONE), 135.0)
+    assert e.state["prompt_speed_tps"] == 71.43   # (3000-500)/(135-100) 30s 长窗
