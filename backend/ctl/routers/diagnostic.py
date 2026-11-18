@@ -278,6 +278,8 @@ def _build_data(row, snap, services, events, err_logs) -> dict:
         ],
         "engine_api": {
             "online": bool(ll.get("online")),
+            # auto 且从未识别出引擎的主机：端口没引擎不是「失败」，前端改中性文案
+            "detected": not (ll.get("type_auto") and not ll.get("detected_type")),
             "model": model.get("name") or "—",
             "gen_speed_tps": ll.get("gen_speed_tps") or 0,
         },

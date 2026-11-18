@@ -1,5 +1,5 @@
 """P2-1 一键体检：markdown 报告生成（纯函数）。"""
-from backend.ctl.routers.diagnostic import _build_markdown
+from backend.ctl.routers.diagnostic import _build_markdown, _build_data
 
 
 def _row():
@@ -28,6 +28,17 @@ def _snap():
         },
         "alerts": [{"level": "warn", "metric": "gpu_temp", "value": 72, "threshold": 70}],
     }
+
+
+def test_engine_api_detected_flag():
+    """auto 未识别主机：体检引擎卡不该报「失败（离线）」——detected=False 给前端转中性。"""
+    d = _build_data(_row(), _snap(), [], [], [])
+    assert d["engine_api"]["detected"] is True
+    snap2 = _snap()
+    snap2["engine"] = {"online": False, "type": "llama_cpp", "type_auto": True,
+                       "detected_type": None, "display": "未识别"}
+    d2 = _build_data(_row(), snap2, [], [], [])
+    assert d2["engine_api"]["detected"] is False
 
 
 def test_markdown_full():

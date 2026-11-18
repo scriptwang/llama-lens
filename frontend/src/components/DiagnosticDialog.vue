@@ -49,9 +49,15 @@
           <div class="dg-card">
             <div class="dg-card-title"><el-icon><Lightning /></el-icon>引擎 API</div>
             <div class="dg-kv">
-              <span class="k">/health</span><b :class="data.engine_api.online ? 'v-ok' : 'v-bad'">{{ data.engine_api.online ? 'OK（在线）' : '失败（离线）' }}</b>
-              <span class="k">模型</span><b class="dg-model">{{ data.engine_api.model }}</b>
-              <span class="k">生成速度</span><b>{{ data.engine_api.gen_speed_tps.toFixed(1) }} tok/s</b>
+              <template v-if="data.engine_api.detected !== false">
+                <span class="k">/health</span><b :class="data.engine_api.online ? 'v-ok' : 'v-bad'">{{ data.engine_api.online ? 'OK（在线）' : '失败（离线）' }}</b>
+                <span class="k">模型</span><b class="dg-model">{{ data.engine_api.model }}</b>
+                <span class="k">生成速度</span><b>{{ data.engine_api.gen_speed_tps.toFixed(1) }} tok/s</b>
+              </template>
+              <template v-else>
+                <span class="k">/health</span><b class="dg-none">端口无引擎（未识别）</b>
+                <span class="k">模型</span><b class="dg-none">—（非推理主机）</b>
+              </template>
             </div>
           </div>
 

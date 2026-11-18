@@ -36,7 +36,11 @@ def evaluate_alerts(thresholds: Dict[str, Dict[str, float]],
 
     # 服务级（统一 metric 名：engine，不再按引擎区分 llama/engine）
     if not engine.get("online"):
-        add("engine", "danger", 0, 1)
+        # 「引擎坏了」的前提是这台真跑引擎：auto 表单、端口无自证、从未识别过
+        # （dev 面板机这类）——没引擎不是故障，不发 danger。识别过的（detected_type
+        # 有值）或表单写死类型的，离线照旧 danger。engine_unidentified 事件另报 warn。
+        if not (engine.get("type_auto") and not engine.get("detected_type")):
+            add("engine", "danger", 0, 1)
     if not host_metrics.get("reachable"):
         add("ssh", "warn", 0, 1)
 

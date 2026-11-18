@@ -23,6 +23,21 @@ def test_offline_alerts():
     assert m["ssh"] == "warn"
 
 
+def test_unidentified_auto_host_no_engine_danger():
+    """auto 表单、端口从未自证出引擎（dev 面板机这类）：没引擎≠引擎坏了。"""
+    eng = {"type": "llama_cpp", "online": False, "type_auto": True,
+           "detected_type": None, "display": "未识别"}
+    a = evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm())
+    assert "engine" not in {x["metric"] for x in a}
+
+
+def test_detected_auto_host_offline_still_danger():
+    """auto 但识别过（detected_type 有值）→ 离线是故障，danger 照发。"""
+    eng = {"type": "vllm", "online": False, "type_auto": True, "detected_type": "vllm"}
+    m = {x["metric"]: x["level"] for x in evaluate_alerts(DEFAULT_THRESHOLDS, eng, _hm())}
+    assert m["engine"] == "danger"
+
+
 def test_gpu_thresholds():
     gpus = [{"index": 0, "util_pct": 95.0, "mem_used_mb": 960, "mem_total_mb": 1000,
              "temp_c": 88.0, "power_w": 320.0, "power_limit_w": 350.0}]
