@@ -77,7 +77,8 @@ def _tmux_boot_cmds(name: str) -> tuple:
     刻意**不开 tmux mouse**（2026-11-12 晚开过一版，当晚撤回）：mouse on 会把
     左键拖拽整个喂给 tmux，xterm.js 就拿不到选区——高亮松手即消失、复制失效，
     用户点名「选中后要能消失不了…选中就要能复制」。滚轮改由前端合成 tmux 按键
-    （C-b [ 进 copy-mode + PgUp/PgDn，闲置 800ms 自动 Esc 退出），这里只需把
+    （C-b [ 进 copy-mode + PgUp/PgDn；2026-11-19 撤「闲置 800ms 自动 Esc」——
+    用户实报「刷到中间后自己跳到尾巴上」，上翻视图现常驻），这里只需把
     会话 prefix 钉死成 C-b（会话级 set -t，tmux 3.0a+；**绝不 set -g**——用户
     自己 tmux 的全局偏好面板无权改），前端才不用猜用户 ~/.tmux.conf 把 prefix
     改成了什么。

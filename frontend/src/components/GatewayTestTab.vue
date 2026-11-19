@@ -322,9 +322,12 @@ function runCase(c) {
   send()
 }
 
-function scrollBottom() {
+// 贴底才跟尾：流式来 chunk 不劫持上翻阅读；发送等主动动作 force=true。
+function scrollBottom(force = false) {
+  const el = chatRef.value
+  const pinned = force || !el || el.scrollHeight - el.scrollTop - el.clientHeight < 48
   nextTick(() => {
-    if (chatRef.value) chatRef.value.scrollTop = chatRef.value.scrollHeight
+    if (pinned && chatRef.value) chatRef.value.scrollTop = chatRef.value.scrollHeight
   })
 }
 
@@ -380,7 +383,7 @@ async function send() {
   const asst = msgs.value[msgs.value.length - 1]
   running.value = true
   abortCtrl = new AbortController()
-  scrollBottom()
+  scrollBottom(true)
   const t0 = performance.now()
   let ttft = null
   let usage = { prompt: 0, completion: 0 }

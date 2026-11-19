@@ -288,7 +288,7 @@ const pgTall = ref(localStorage.getItem(TKEY) === '1')
 function toggleTall() {
   pgTall.value = !pgTall.value
   try { localStorage.setItem(TKEY, pgTall.value ? '1' : '0') } catch { /* 忽略 */ }
-  scrollBottom()
+  scrollBottom(true)
   nextTick(measureChat)
 }
 
@@ -379,7 +379,7 @@ async function loadStore() {
     }
   } finally {
     loadingSessions.value = false
-    scrollBottom()
+    scrollBottom(true)
   }
 }
 async function getSessionMessages(id) {
@@ -415,7 +415,7 @@ function newSession() {
   store.current = newSessionId()
   store.sessions[store.current] = blankSession()
   chat.value = []
-  scrollBottom()
+  scrollBottom(true)
 }
 async function loadSession(id) {
   if (streaming.value) { ElMessage.warning('等待当前回复完成'); return }
@@ -427,7 +427,7 @@ async function loadSession(id) {
   } catch (e) {
     ElMessage.error('加载会话失败')
   }
-  scrollBottom()
+  scrollBottom(true)
 }
 async function deleteSession(id) {
   if (streaming.value) { ElMessage.warning('等待当前回复完成'); return }
@@ -444,7 +444,7 @@ async function deleteSession(id) {
       chat.value = []
     }
   }
-  scrollBottom()
+  scrollBottom(true)
 }
 function clearCurrent() {
   if (streaming.value) { ElMessage.warning('等待当前回复完成'); return }
@@ -532,9 +532,13 @@ async function loadInfo() {
   } catch (e) { /* 忽略 */ }
 }
 
-function scrollBottom() {
+// 贴底才跟尾（2026-11-19 与终端乱跳同批修）：流式来 chunk 时用户上翻读上文，
+// 不强制弹底；发送/切会话/布局切换等用户主动动作传 force=true 照常跟底。
+function scrollBottom(force = false) {
+  const el = chatBox.value
+  const pinned = force || !el || el.scrollHeight - el.scrollTop - el.clientHeight < 48
   nextTick(() => {
-    if (chatBox.value) chatBox.value.scrollTop = chatBox.value.scrollHeight
+    if (pinned && chatBox.value) chatBox.value.scrollTop = chatBox.value.scrollHeight
   })
 }
 
@@ -648,7 +652,7 @@ async function send() {
   }
   streaming.value = true
   abortCtrl = new AbortController()
-  scrollBottom()
+  scrollBottom(true)
   try {
     const token = localStorage.getItem('llama_token')
     const resp = await fetch(`/api/hosts/${encodeURIComponent(props.hostId)}/chat`, {

@@ -48,9 +48,12 @@ async function load() {
     const data = await http.get(`/metrics/services/${props.service.name}/logs`, {
       params: { host_id: props.hostId, lines: lineCount.value },
     })
+    // 贴底才跟尾：上翻看日志时 5s 轮询不动视图（2026-11-19 与终端乱跳同批修）
+    const el = bodyRef.value
+    const pinned = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 24
     lines.value = data.lines || []
     updatedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-    scrollToBottom()
+    if (pinned) scrollToBottom()
   } finally {
     loading.value = false
   }
