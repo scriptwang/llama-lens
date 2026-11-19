@@ -15,11 +15,9 @@
 
     <div class="speed" :class="{ muted: !host.online }">
       <div class="speed-num">
-        <span class="mono big" :class="speedLevel">{{ speedText }}</span>
-        <span class="unit">gen tok/s</span>
-        <span v-if="(host.prompt_speed_tps || 0) > 0" class="mono big prefill"
-              title="prefill 速度（真计算 tokens/s：剔除 prefix-cache 命中；请求完成后入账，~30s 窗均）">{{ prefillText }}</span>
-        <span v-if="(host.prompt_speed_tps || 0) > 0" class="unit pf-unit">prefill tok/s</span>
+        <span class="spd"><span class="mono big" :class="speedLevel">{{ speedText }}</span><span class="unit">gen tok/s</span></span>
+        <span v-if="(host.prompt_speed_tps || 0) > 0" class="spd"
+              title="prefill 速度（真计算 tokens/s：剔除 prefix-cache 命中；请求完成后入账，~30s 窗均）"><span class="mono big prefill">{{ prefillText }}</span><span class="unit pf-unit">prefill tok/s</span></span>
       </div>
       <svg v-if="sparkD" class="spark" :viewBox="`0 0 ${sparkW} ${sparkH}`" preserveAspectRatio="none">
         <path :d="sparkD" fill="none" :stroke="sparkColor" stroke-width="1.5" vector-effect="non-scaling-stroke" />
@@ -164,13 +162,15 @@ function powerClass(g) {
   gap: 10px;
   margin-bottom: 12px;
 }
-.speed-num { display: flex; align-items: baseline; gap: 6px; }
+.speed-num { display: flex; align-items: baseline; gap: 14px; flex: 1 1 auto; min-width: 0; }
+/* 「数值+单位」绑成一组且不换行：曾把四件套平铺一行，窄卡里 prefill 数压到标签上（2026-11-19 用户实报） */
+.spd { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; }
 .big { font-size: 32px; font-weight: 700; color: var(--cyan); text-shadow: 0 0 14px rgba(0, 229, 255, 0.45); line-height: 1; }
 .unit { color: var(--text-dim); font-size: 11px; }
-.prefill { margin-left: 16px; color: #ffb454; }
+.prefill { color: #ffb454; }
 .pf-unit { opacity: 0.6; }
 .muted { opacity: 0.45; }
-.spark { width: 130px; height: 30px; flex: none; }
+.spark { width: 130px; height: 30px; flex: 0 1 130px; min-width: 56px; } /* 空间不足先缩图，数字不重叠 */
 .gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; min-height: 42px; } /* 恒留两行高：0/1/2 卡数不牵动卡高 */
 .gpu-row { display: flex; align-items: center; gap: 6px; }
 .gpu-label { width: 38px; font-size: 11px; color: var(--text-dim); flex: none; }
