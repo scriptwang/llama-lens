@@ -359,6 +359,7 @@ onBeforeUnmount(() => {
 .fb-keyword { width: 180px; }
 .fb-status { width: 104px; }
 .fb-enabled { width: 104px; }
+.fb-fav { width: 112px; }
 .fb-count { font-size: 12px; color: var(--lc-text-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .fb-clear { font-size: 12px; padding: 0 6px; }
 </style>

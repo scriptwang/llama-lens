@@ -365,10 +365,11 @@
 }
 .ctl-scope .cmd-tool:hover { color: var(--lc-text); border-color: var(--lc-text-muted); }
 .ctl-scope .svc-fav {
-  cursor: pointer; color: var(--lc-text-muted); font-size: 16px;
-  transition: color 0.15s;
+  cursor: pointer; color: var(--lc-text-secondary); font-size: 19px;
+  transition: color 0.15s; opacity: 0.75;
 }
-.ctl-scope .svc-fav:hover, .ctl-scope .svc-fav.on { color: #e6b450; }
+.ctl-scope .svc-fav:hover, .ctl-scope .svc-fav.on { color: #e6b450; opacity: 1; }
+.ctl-scope .svc-card:hover .svc-fav { opacity: 1; }
 .ctl-scope .svc-head-right { display: flex; align-items: center; gap: 10px; }
 .ctl-scope .svc-metrics {
   display: flex; flex-wrap: wrap; gap: 6px 14px;
