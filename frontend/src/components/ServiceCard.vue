@@ -44,6 +44,8 @@
       <span class="sm-item" title="进程内存占用"><el-icon><Odometer /></el-icon>{{ fmtMem(svcMetrics.mem_mb) }}</span>
       <span class="sm-item" title="已运行时长"><el-icon><Timer /></el-icon>{{ fmtUptime(svcMetrics.uptime_sec) }}</span>
     </div>
+    <!-- 等高占位：停止卡也让出资源条的行高，同行卡片按钮排对齐（2026-11-19 用户点名错位） -->
+    <div v-else class="svc-metrics svc-metrics-ghost" aria-hidden="true" />
 
     <div class="svc-actions">
       <el-button size="small" type="success" :disabled="isActive" :loading="actionLoading === 'start'" @click="$emit('action', service, 'start')">

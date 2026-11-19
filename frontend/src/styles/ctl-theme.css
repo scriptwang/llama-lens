@@ -382,6 +382,23 @@
 }
 .ctl-scope .sm-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .ctl-scope .sm-item .el-icon { font-size: 12px; color: var(--lc-success); }
+.ctl-scope .svc-metrics-ghost { visibility: hidden; }
+/* 状态强度分级（2026-11-19 用户点名「启动的视觉不够强烈」）：
+   运行=绿染渐变+左条加宽带辉光+状态字绿粗；异常=同构红；停止=压暗让位 */
+.ctl-scope .svc-card.is-active {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--lc-success) 9%, transparent), transparent 46%), var(--lc-surface-solid);
+  border-color: color-mix(in srgb, var(--lc-success) 32%, var(--lc-border));
+}
+.ctl-scope .svc-card.is-active::before { width: 4px; box-shadow: 0 0 10px color-mix(in srgb, var(--lc-success) 55%, transparent); }
+.ctl-scope .svc-card.is-active .svc-status { color: var(--lc-success); font-weight: 600; }
+.ctl-scope .svc-card.is-failed {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--lc-danger) 10%, transparent), transparent 46%), var(--lc-surface-solid);
+  border-color: color-mix(in srgb, var(--lc-danger) 36%, var(--lc-border));
+}
+.ctl-scope .svc-card.is-failed::before { width: 4px; box-shadow: 0 0 10px color-mix(in srgb, var(--lc-danger) 55%, transparent); }
+.ctl-scope .svc-card.is-failed .svc-status { color: var(--lc-danger); font-weight: 600; }
+.ctl-scope .svc-card:not(.is-active):not(.is-failed) { opacity: 0.84; }
+.ctl-scope .svc-card:not(.is-active):not(.is-failed):hover { opacity: 1; }
 .ctl-scope .svc-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 8px; }
 .ctl-scope .svc-actions:last-child { margin-bottom: 0; }
 .ctl-scope .editor-shell {
