@@ -11,7 +11,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
-import { Search, Star, Folder, Document, ArrowUp, ArrowDown, Close, Link, Download, Delete } from '@element-plus/icons-vue'
+import { Search, Star, Folder, Document, Close, Link } from '@element-plus/icons-vue'
 import http from '../api/client'
 
 const props = defineProps({
@@ -22,24 +22,26 @@ const props = defineProps({
 })
 
 const fpPath = ref('/')
-const fpEntries = ref([])
-const fpLoading = ref(false)
+const fpCols = ref([])          // 列视图（Finder Columns）：每层一列 { path, entries, loading, err, sel }
+let colsSeq = 0                 // 列加载代号：旧响应不许污染重建后的列
+const fpActiveCol = ref(0)
+const FP_COL_MAX = 500          // 单列渲染上限，超出提示用过滤，不堆几千行 DOM
+const fpSideEntry = ref(null)   // 预览窗选中项 { entry, base }
+const fpSideText = ref(null)    // 文本预览状态 { busy, url, text, truncated, error }
 const fpUploading = ref(0)
 const fpUploadName = ref('')
 const fpUploadProgress = ref(0)
 const fpUploadPos = ref('')
 const fileInput = ref(null)
 const uploadTarget = ref('')     // 【上传到此目录】可指向非当前目录
-const FP_PAGE_SIZE = 100
-const fpPage = ref(1)
 const fpQuery = ref('')
 const fpShowHidden = ref(false)
-const fpDetail = ref(props.wide)
 
 // 排序 / 显示偏好：按浏览器记忆（个人视图设置，不入库）
 const PREF_KEY = 'llamalens.fpPrefs'
 const fpSort = ref({ key: 'name', dir: 1 })
 const fpDirFirst = ref(true)
+const fpSideOn = ref(props.wide)   // 预览窗：整页 Tab 默认开，窄侧栏默认关
 const duCache = reactive({})     // path -> size(bytes)，本次会话内缓存
 
 const FAVS_KEY = 'llama_favs'
@@ -52,22 +54,23 @@ function loadPrefs() {
     if (p.sort && p.sort.key) fpSort.value = p.sort
     if (typeof p.dirFirst === 'boolean') fpDirFirst.value = p.dirFirst
     if (typeof p.showHidden === 'boolean') fpShowHidden.value = p.showHidden
-    if (typeof p.detail === 'boolean') fpDetail.value = p.detail
+    if (typeof p.sideOn === 'boolean') fpSideOn.value = p.sideOn
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
-      showHidden: fpShowHidden.value, detail: fpDetail.value,
+      showHidden: fpShowHidden.value, sideOn: fpSideOn.value,
     }))
   } catch { /* 忽略 */ }
 }
 
 // ---------------- 列表 ----------------
-const fpFilteredEntries = computed(() => {
-  const q = fpQuery.value.trim().toLowerCase()
-  let list = fpEntries.value
+function colShown(col, applyQuery) {
+  if (!col) return []
+  const q = applyQuery ? fpQuery.value.trim().toLowerCase() : ''
+  let list = col.entries
   if (!fpShowHidden.value) list = list.filter((e) => !e.name.startsWith('.'))
   if (q) list = list.filter((e) => e.name.toLowerCase().includes(q))
   const { key, dir } = fpSort.value
@@ -78,19 +81,18 @@ const fpFilteredEntries = computed(() => {
     return a.name.localeCompare(b.name, 'zh-CN', { numeric: true }) * dir
   }
   return [...list].sort(cmp)
-})
-const fpPageCount = computed(() => Math.max(1, Math.ceil(fpFilteredEntries.value.length / FP_PAGE_SIZE)))
-const fpPageEntries = computed(() =>
-  fpFilteredEntries.value.slice((fpPage.value - 1) * FP_PAGE_SIZE, fpPage.value * FP_PAGE_SIZE))
-watch(fpQuery, () => { fpPage.value = 1 })
+}
+const lastCol = computed(() => fpCols.value[fpCols.value.length - 1] || null)
+const fpShownLast = computed(() => colShown(lastCol.value, true))
 
 // 状态栏汇总：文件合计（目录要 du，不自动扫，所以单列提示）
 const fpSummary = computed(() => {
-  const all = fpFilteredEntries.value
+  const all = fpShownLast.value
+  const base = lastCol.value ? lastCol.value.path : '/'
   const dirs = all.filter((e) => e.is_dir).length
   const files = all.filter((e) => !e.is_dir)
-  const cached = all.filter((e) => e.is_dir && duCache[fpJoin(fpPath.value, e.name)] != null)
-  const duBytes = cached.reduce((s, e) => s + duCache[fpJoin(fpPath.value, e.name)], 0)
+  const cached = all.filter((e) => e.is_dir && duCache[fpJoin(base, e.name)] != null)
+  const duBytes = cached.reduce((s, e) => s + duCache[fpJoin(base, e.name)], 0)
   return {
     total: all.length, dirs, fileCount: files.length,
     fileBytes: files.reduce((s, e) => s + (e.size || 0), 0),
@@ -102,52 +104,106 @@ function fpJoin(base, name) {
   return base === '/' ? `/${name}` : `${base}/${name}`
 }
 
-async function fpLoad(showLoading = true) {
-  if (!props.dbId) return
-  if (showLoading) fpLoading.value = true
+async function loadColInto(col) {
+  if (!col || !props.dbId) return
+  const seq = ++colsSeq
+  col._seq = seq
+  col.loading = true
+  col.err = ''
   try {
-    const data = await http.get(`/hosts/${props.dbId}/files`, { params: { path: fpPath.value || '/' } })
-    fpEntries.value = data.entries || []
-    fpPage.value = 1
-  } catch { /* client 已提示 */ }
-  finally { fpLoading.value = false }
+    const data = await http.get(`/hosts/${props.dbId}/files`, { params: { path: col.path } })
+    if (col._seq !== seq) return                    // 列已被重建，旧响应作废
+    col.entries = data.entries || []
+    if (col.sel) col.sel = col.entries.find((e) => e.name === col.sel.name) || null
+  } catch {
+    if (col._seq === seq) col.err = '读取失败（不存在或无权限）'
+  } finally {
+    if (col._seq === seq) col.loading = false
+  }
 }
+// 列视图重建：路径链每层一列并行拉取；链上条目预高亮（Finder 进入路径的样子）
+function fpGoCols(path) {
+  if (!props.dbId) return
+  const p = path || '/'
+  const segs = p.split('/').filter(Boolean)
+  const cols = []
+  for (let i = 0; i <= segs.length; i++) {
+    cols.push({ path: i === 0 ? '/' : '/' + segs.slice(0, i).join('/'), entries: [], loading: true, err: '', sel: null })
+  }
+  for (let i = 0; i < segs.length; i++) cols[i].sel = { name: segs[i], is_dir: true }
+  fpCols.value = cols
+  fpPath.value = p
+  fpActiveCol.value = cols.length - 1
+  fpSideEntry.value = null
+  // 必须走 fpCols.value 里的 proxy 元素：给局部裸对象写属性不触发重渲染（与文本预览同款坑）
+  fpCols.value.forEach((c) => { loadColInto(c) })
+}
+function fpReloadLast() { loadColInto(lastCol.value) }
 watch([() => props.dbId, () => props.active], ([id, act]) => {
-  if (id && act) fpLoad()
+  if (id && act) fpGoCols(fpPath.value)
 }, { immediate: true })
 // 收藏是按主机存的：换主机必须重读，否则 A 主机的收藏会显示在 B 主机上
 watch(() => props.dbId, () => { fpLoadFavs() }, { immediate: true })
 
-function fpOpen(e) {
-  if (e.is_dir) { fpPath.value = fpJoin(fpPath.value, e.name); fpLoad() }
-  // 符号链接直接 cat 多半拿到空文件或一坨垃圾，先给属性（含目标路径）
-  else if (isLinkOf(e)) fpOpenLink(e)
-  else if (mediaKind(e)) fpPreviewOf(e)
-  else fpDownload(e)
+function expandCol(ci, e) {
+  const col = fpCols.value[ci]
+  if (!col) return
+  const path = fpJoin(col.path, e.name)
+  fpCols.value = fpCols.value.slice(0, ci + 1)
+  const next = { path, entries: [], loading: true, err: '', sel: null }
+  fpCols.value.push(next)
+  fpPath.value = path
+  fpActiveCol.value = ci + 1
+  loadColInto(fpCols.value[fpCols.value.length - 1])   // 同上：取 push 后的 proxy
+}
+// 单击 = 选中（Finder 语义）：目录向右开一列；文件进右栏就地预览（不再弹窗）
+function fpPick(ci, e) {
+  const col = fpCols.value[ci]
+  if (!col) return
+  col.sel = e
+  fpActiveCol.value = ci
+  if (e.is_dir) expandCol(ci, e)
+  else if (isLinkOf(e)) fpPickLink(ci, e)
+  else { fpPath.value = col.path; fpShowSide(e, col.path) }
+}
+function fpActivate(ci, e) {   // 双击 / Enter：目录进、媒体全屏预览、其余下载
+  const base = fpCols.value[ci] ? fpCols.value[ci].path : fpPath.value
+  if (e.is_dir) return expandCol(ci, e)
+  if (isLinkOf(e)) return fpPickLink(ci, e)
+  if (mediaKind(e)) fpPreviewOf(e, base)
+  else fpDownload(e, base)
+}
+async function fpPickLink(ci, e) {
+  // 符号链接跟随：stat -L 查目标——目录链接开列；媒体链接预览；其余进预览窗（不自动下载）；断链退属性
+  const col = fpCols.value[ci]
+  const base = col ? col.path : fpPath.value
+  const path = fpJoin(base, e.name)
+  let info = null
+  try { info = await http.get(`/hosts/${props.dbId}/files/stat`, { params: { path, follow: 1 } }) } catch { /* 断链等 */ }
+  if (info && info.is_dir) return expandCol(ci, e)
+  if (info && info.type && info.type !== 'symbolic link' && info.type !== 'directory') return fpShowSide(e, base)
+  fpProps(e, base)
 }
 function fpUp() {
   if (fpPath.value === '/') return
   const i = fpPath.value.lastIndexOf('/')
-  fpPath.value = i <= 0 ? '/' : fpPath.value.slice(0, i)
-  fpLoad()
+  fpGoCols(i <= 0 ? '/' : fpPath.value.slice(0, i))
 }
-function fpCdRoot() { fpPath.value = '/'; fpLoad() }
+function fpCdRoot() { fpGoCols('/') }
 function fpCrumb() {
   const segs = fpPath.value.split('/').filter(Boolean)
   return segs.map((s, i) => ({ name: s, path: '/' + segs.slice(0, i + 1).join('/') }))
 }
-function fpGo(path) { fpPath.value = path; fpLoad() }
+function fpGo(path) { fpGoCols(path) }
 
 // ---------------- 排序 ----------------
 function fpSetSort(key) {
   if (fpSort.value.key === key) fpSort.value = { key, dir: -fpSort.value.dir }
   else fpSort.value = { key, dir: 1 }
-  fpPage.value = 1
   savePrefs()
 }
 function fpToggleDirFirst() { fpDirFirst.value = !fpDirFirst.value; savePrefs() }
 function fpToggleHidden() { fpShowHidden.value = !fpShowHidden.value; savePrefs() }
-function fpToggleDetail() { fpDetail.value = !fpDetail.value; savePrefs() }
 
 // ---------------- 收藏 ----------------
 function fpLoadFavs() {
@@ -170,7 +226,7 @@ function fpToggleFav() {
   else { fpFavs.value.unshift(p); ElMessage.success(`已收藏 ${p}`) }
   fpSaveFavs()
 }
-function fpGoFav(p) { fpPath.value = p; fpLoad() }
+function fpGoFav(p) { fpGoCols(p) }
 function fpRemoveFav(p) {
   const i = fpFavs.value.indexOf(p)
   if (i >= 0) fpFavs.value.splice(i, 1)
@@ -212,7 +268,7 @@ async function onFilesPicked(ev) {
   }
   if (okCount === files.length) ElMessage.success(`已上传 ${okCount} 个文件到 ${target}`)
   else if (okCount > 0) ElMessage.warning(`成功 ${okCount}/${files.length} 个文件，其余失败`)
-  if (okCount > 0 && target === (fpPath.value || '/')) fpLoad()
+  if (okCount > 0 && lastCol.value && target === lastCol.value.path) loadColInto(lastCol.value)
 }
 
 // ---------------- 新建目录 ----------------
@@ -227,14 +283,14 @@ async function fpMkdir() {
   } catch { return }
   try {
     await http.post(`/hosts/${props.dbId}/files/mkdir`, { path: fpJoin(fpPath.value, name) })
-    fpLoad()
+    fpReloadLast()
   } catch { /* client 已提示 */ }
 }
 
 // ---------------- 下载 / 打包 ----------------
-function fpDownload(e) {
+function fpDownload(e, base) {
   // 直链 + token：浏览器原生下载管理器流式写盘（大文件不占内存、不阻塞页面）
-  const p = fpJoin(fpPath.value, e.name)
+  const p = fpJoin(base || fpPath.value, e.name)
   const a = document.createElement('a')
   a.href = `/api/hosts/${props.dbId}/files/download?path=${encodeURIComponent(p)}&token=${tokenQS()}`
   a.download = e.name
@@ -262,20 +318,28 @@ function mediaKind(e) {
   const i = e.name.lastIndexOf('.')
   return i < 0 ? null : (MEDIA_KIND[e.name.slice(i + 1).toLowerCase()] || null)
 }
-const fpPreview = ref(null) // { kind, entry, url, tooBig }
+const fpPreview = ref(null) // { kind, entry, url, tooBig, colPath }
 const fpLbText = ref(null)  // { busy, text, truncated, error } —— 仅文本类
-const fpMediaList = computed(() => fpFilteredEntries.value.filter((x) => mediaKind(x)))
+const fpMediaList = computed(() => {
+  // ←/→ 的媒体序列 = 预览所在那一列的媒体（不是「最后一列」：从旧列放大也能切）
+  const p = fpPreview.value && fpPreview.value.colPath
+  const col = p ? fpCols.value.find((c) => c.path === p) : null
+  return col ? col.entries.filter((x) => mediaKind(x)) : []
+})
 const fpLbPos = computed(() => {
   if (!fpPreview.value) return ''
   const i = fpMediaList.value.findIndex((x) => x.name === fpPreview.value.entry.name)
   return i >= 0 ? (i + 1) + ' / ' + fpMediaList.value.length : ''
 })
-function fpPreviewOf(e) {
+function mediaUrl(e, base) {
+  return '/api/hosts/' + props.dbId + '/files/download?path=' + encodeURIComponent(fpJoin(base, e.name)) + '&token=' + tokenQS()
+}
+function fpPreviewOf(e, base) {
   const kind = mediaKind(e)
   if (!kind) return
-  const path = fpJoin(fpPath.value, e.name)
-  const url = '/api/hosts/' + props.dbId + '/files/download?path=' + encodeURIComponent(path) + '&token=' + tokenQS()
-  fpPreview.value = { kind, entry: e, url, tooBig: (e.size || 0) > MEDIA_MAX[kind] }
+  base = base || fpPath.value
+  const url = mediaUrl(e, base)
+  fpPreview.value = { kind, entry: e, url, tooBig: (e.size || 0) > MEDIA_MAX[kind], colPath: base }
   fpLbText.value = null
   if (kind !== 'text' || fpPreview.value.tooBig) return
   // 注意：必须整体替换 ref.value——直接改局部裸对象属性会绕过 Vue proxy，不触发重渲染
@@ -292,6 +356,35 @@ function fpPreviewOf(e) {
       fpLbText.value = { busy: false, url, text: '', truncated: false, error: String(err && err.message ? err.message : err) }
     })
 }
+// ---------------- 预览窗（Finder Preview 侧栏）：点文件就地预览，点图放大进灯箱 ----------------
+const sideKind = computed(() => (fpSideEntry.value && !fpSideEntry.value.entry.is_dir) ? mediaKind(fpSideEntry.value.entry) : null)
+const sideUrl = computed(() => (fpSideEntry.value && sideKind.value) ? mediaUrl(fpSideEntry.value.entry, fpSideEntry.value.base) : '')
+const fpSideBig = computed(() => {
+  const s = fpSideEntry.value
+  if (!s || !sideKind.value) return false
+  return (s.entry.size || 0) > MEDIA_MAX[sideKind.value]
+})
+function fpShowSide(e, base) {
+  fpSideEntry.value = { entry: e, base }
+  fpSideText.value = null
+  fpSideOn.value = true
+  if (mediaKind(e) !== 'text' || (e.size || 0) > MEDIA_MAX.text) return
+  // 整体替换 ref.value + url 对号：与灯箱同款教训（写裸对象不触发重渲染）
+  const url = mediaUrl(e, base)
+  fpSideText.value = { busy: true, url, text: '', truncated: false, error: '' }
+  fetch(url).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text() })
+    .then((t) => {
+      if (!fpSideText.value || fpSideText.value.url !== url) return
+      fpSideText.value = { busy: false, url, text: t.length > TEXT_INLINE ? t.slice(0, TEXT_INLINE) : t,
+        truncated: t.length > TEXT_INLINE, error: '' }
+    })
+    .catch((err) => {
+      if (!fpSideText.value || fpSideText.value.url !== url) return
+      fpSideText.value = { busy: false, url, text: '', truncated: false, error: String(err && err.message ? err.message : err) }
+    })
+}
+function fmtMB(mb) { return fmtSize((mb || 0) * 1048576) }
+
 function fpPreviewStep(d) {
   const cur = fpPreview.value
   if (!cur) return
@@ -302,8 +395,9 @@ function fpPreviewStep(d) {
   fpPreviewOf(list[j])
 }
 
-async function fpArchive(e) {
-  const p = e && e.name ? fpJoin(fpPath.value, e.name) : fpPath.value
+async function fpArchive(e, base) {
+  const root = base || fpPath.value
+  const p = e && e.name ? fpJoin(root, e.name) : root
   const name = e && e.name ? e.name : (p.split('/').filter(Boolean).pop() || 'root')
   // 打包是流式且无 Content-Length：先给估算大小，避免用户对着无进度条的下载发呆
   let est = duCache[p]
@@ -331,8 +425,8 @@ async function duOf(p) {
   duCache[p] = data.size
   return data
 }
-async function fpDu(e) {
-  const p = fpJoin(fpPath.value, e.name)
+async function fpDu(e, base) {
+  const p = fpJoin(base || fpPath.value, e.name)
   try {
     const data = await duOf(p)
     ElMessage.success(`${e.name} = ${fmtSize(data.size)}（${data.size_kb} KB）`)
@@ -340,8 +434,8 @@ async function fpDu(e) {
 }
 
 // ---------------- 重命名 / 移动 ----------------
-async function fpRename(e) {
-  const src = fpJoin(fpPath.value, e.name)
+async function fpRename(e, base) {
+  const src = fpJoin(base || fpPath.value, e.name)
   let dst
   try {
     const { value } = await ElMessageBox.prompt(
@@ -360,13 +454,13 @@ async function fpRename(e) {
   try {
     await http.post(`/hosts/${props.dbId}/files/rename`, { src, dst })
     ElMessage.success(`已改名/移动：${src} → ${dst}`)
-    fpLoad(false)
+    fpReloadLast()
   } catch { /* client 已提示 */ }
 }
 
 // ---------------- 删除 ----------------
-async function fpDelete(e) {
-  const p = fpJoin(fpPath.value, e.name)
+async function fpDelete(e, base) {
+  const p = fpJoin(base || fpPath.value, e.name)
   try {
     await ElMessageBox.confirm(`将永久删除 ${p}${e.is_dir ? '（含其中所有内容）' : ''}，此操作不可撤销。`, '删除', {
       type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消',
@@ -376,14 +470,14 @@ async function fpDelete(e) {
     await http.delete(`/hosts/${props.dbId}/files`, { params: { path: p } })
     ElMessage.success(`已删除 ${e.name}`)
     delete duCache[p]
-    fpLoad(false)
+    fpReloadLast()
   } catch { /* client 已提示 */ }
 }
 
 // ---------------- 属性 ----------------
 const detail = reactive({ open: false, busy: false, info: null, du: null, duBusy: false, mode: '', modeBusy: false })
-async function fpProps(e) {
-  const p = fpJoin(fpPath.value, e.name)
+async function fpProps(e, base) {
+  const p = fpJoin(base || fpPath.value, e.name)
   detail.open = true
   detail.busy = true
   detail.info = null
@@ -416,13 +510,13 @@ async function fpApplyChmod() {
     ElMessage.success(`已改权限 ${detail.info.path} → ${m}`)
     const info = await http.get(`/hosts/${props.dbId}/files/stat`, { params: { path: detail.info.path } })
     detail.info = info
-    fpLoad(false)
+    fpReloadLast()
   } catch { /* client 已提示 */ }
   finally { detail.modeBusy = false }
 }
 
 // ---------------- 右键菜单 ----------------
-const menu = reactive({ open: false, x: 0, y: 0, entry: null })
+const menu = reactive({ open: false, x: 0, y: 0, entry: null, colPath: '/' })
 const MENU_H = 320
 const menuItems = computed(() => {
   const e = menu.entry
@@ -435,7 +529,7 @@ const menuItems = computed(() => {
       { k: 'copyPath', label: '复制当前路径' },
       { sep: true },
       { k: 'hidden', label: fpShowHidden.value ? '隐藏隐藏文件' : '显示隐藏文件' },
-      { k: 'detail', label: fpDetail.value ? '简洁列表' : '详细表格' },
+      { k: 'side', label: fpSideOn.value ? '隐藏预览窗' : '显示预览窗' },
     ]
   }
   const items = e.is_dir
@@ -446,17 +540,18 @@ const menuItems = computed(() => {
     : isLinkOf(e)
       ? [{ k: 'props', label: '查看链接目标' }]
       : (mediaKind(e)
-        ? [{ k: 'preview', label: '预览' }, { k: 'open', label: '下载' }]
-        : [{ k: 'open', label: '下载' }])
+        ? [{ k: 'preview', label: '全屏预览' }, { k: 'download', label: '下载' }]
+        : [{ k: 'download', label: '下载' }])
   items.push({ k: 'rename', label: '重命名 / 移动' })
   items.push({ k: 'props', label: '属性' })
   items.push({ k: 'copyPath', label: '复制路径' })
   items.push({ sep: true }, { k: 'delete', label: '删除', danger: true })
   return items
 })
-function openMenu(ev, entry) {
+function openMenu(ev, entry, colPath) {
   ev.preventDefault()
   menu.entry = entry || null
+  menu.colPath = colPath || fpPath.value || '/'
   const w = 250
   menu.x = Math.min(ev.clientX + 2, window.innerWidth - w - 8)
   menu.y = Math.min(ev.clientY + 2, window.innerHeight - MENU_H - 8)
@@ -465,22 +560,24 @@ function openMenu(ev, entry) {
 function closeMenu() { menu.open = false }
 async function runMenu(it) {
   const e = menu.entry
+  const base = menu.colPath || fpPath.value
+  const ci = Math.max(0, fpCols.value.findIndex((c) => c.path === base))
   closeMenu()
   switch (it.k) {
-    case 'refresh': fpLoad(); break
+    case 'refresh': fpReloadLast(); break
     case 'mkdir': fpMkdir(); break
-    case 'upload': pickFiles(e ? fpJoin(fpPath.value, e.name) : fpPath.value); break
-    case 'archive': fpArchive(e); break
-    case 'open': if (e) fpOpen(e); break
-    case 'preview': if (e) fpPreviewOf(e); break
-    case 'download': if (e) fpDownload(e); break
-    case 'du': if (e && e.is_dir) fpDu(e); else if (e) fpProps(e); break
-    case 'rename': if (e) fpRename(e); break
-    case 'props': if (e) fpProps(e); break
-    case 'delete': if (e) fpDelete(e); break
+    case 'upload': pickFiles(e ? fpJoin(base, e.name) : fpPath.value); break
+    case 'archive': fpArchive(e, e ? base : fpPath.value); break
+    case 'open': if (e) fpActivate(ci, e); break
+    case 'preview': if (e) fpPreviewOf(e, base); break
+    case 'download': if (e) fpDownload(e, base); break
+    case 'du': if (e && e.is_dir) fpDu(e, base); else if (e) fpProps(e, base); break
+    case 'rename': if (e) fpRename(e, base); break
+    case 'props': if (e) fpProps(e, base); break
+    case 'delete': if (e) fpDelete(e, base); break
     case 'hidden': fpToggleHidden(); break
-    case 'detail': fpToggleDetail(); break
-    case 'copyPath': await copyText(e ? fpJoin(fpPath.value, e.name) : fpPath.value); break
+    case 'side': fpSideOn.value = !fpSideOn.value; savePrefs(); break
+    case 'copyPath': await copyText(e ? fpJoin(base, e.name) : base); break
   }
 }
 async function copyText(t) {
@@ -494,7 +591,42 @@ function onGlobalKey(ev) {
     else if (ev.key === 'ArrowRight') fpPreviewStep(1)
     return
   }
-  if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false }
+  if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false; return }
+  if (menu.open || detail.open || !props.active || !props.dbId) return
+  const t = ev.target
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+  const ci = fpActiveCol.value
+  const col = fpCols.value[ci]
+  if (!col) return
+  const shown = colShown(col, ci === fpCols.value.length - 1)
+  if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+    if (!shown.length) return
+    ev.preventDefault()
+    const i = shown.findIndex((x) => col.sel && x.name === col.sel.name)
+    const j = ev.key === 'ArrowDown' ? Math.min(shown.length - 1, i + 1) : Math.max(0, i < 0 ? 0 : i - 1)
+    col.sel = shown[j]
+    if (!col.sel.is_dir && !isLinkOf(col.sel)) fpShowSide(col.sel, col.path)
+    nextTick(() => {
+      const el = document.querySelector('.fp-col.cur .fp-row.sel')
+      if (el) el.scrollIntoView({ block: 'nearest' })
+    })
+  } else if (ev.key === 'ArrowRight') {
+    if (col.sel && (col.sel.is_dir || isLinkOf(col.sel))) { ev.preventDefault(); fpActivate(ci, col.sel) }
+  } else if (ev.key === 'ArrowLeft') {
+    if (fpCols.value.length <= 1) return
+    ev.preventDefault()
+    const popped = fpCols.value.pop()
+    const prev = fpCols.value[fpCols.value.length - 1]
+    const nm = popped.path.split('/').filter(Boolean).pop()
+    prev.sel = prev.entries.find((x) => x.name === nm) || { name: nm, is_dir: true }
+    fpPath.value = prev.path
+    fpActiveCol.value = fpCols.value.length - 1
+  } else if (ev.key === 'Enter') {
+    if (col.sel) { ev.preventDefault(); fpActivate(ci, col.sel) }
+  } else if (ev.key === ' ') {
+    // 空格 = Finder Quick Look（全屏预览）；输入框焦点已在前面挡掉
+    if (col.sel && !col.sel.is_dir) { ev.preventDefault(); fpPreviewOf(col.sel, col.path) }
+  }
 }
 
 // ---------------- 列表自检：行距 / 每屏行数 ----------------
@@ -629,19 +761,21 @@ const FP_SAMPLE = 'mmm iiiii 口口口'
 
 function measureList() {
   const el = listEl.value
-  const rows = el ? [...el.querySelectorAll('.fp-row')] : []
+  // 行距只在同一列内量：跨列的两行是横向关系，量出来是列距不是行距
+  const scroller = el ? el.querySelector('.fp-col-scroll') : null
+  const rows = scroller ? [...scroller.querySelectorAll('.fp-row')] : []
   if (!rows.length) { listBox.rowH = 0; listBox.rows = 0; listBox.cells = ''; listBox.bad = []; listBox.warn = ''; return }
   const box = rows[0].getBoundingClientRect()
   if (!box.height) return              // 面板被 v-show 藏起来时没有尺寸，等显示后再量
   const next = rows[1] && rows[1].getBoundingClientRect()
   const pitch = next ? next.top - box.top : box.height   // 用户感知的是行距，不只是行盒高度
   listBox.rowH = Math.round(pitch * 10) / 10
-  listBox.rows = Math.floor(el.getBoundingClientRect().height / pitch)
+  listBox.rows = Math.floor(scroller.getBoundingClientRect().height / pitch)
 
   // 内容自检：行盒在、里面却没东西也会「黑屏」（现场：28 个空行盒、只剩分隔线）。
   // 只看行距发现不了这类问题，所以把「每行几个单元格 / 有几个被隐藏」也量出来。
   const kids = [...rows[0].children]
-  const want = fpDetail.value ? 7 : 5
+  const want = rows[0].classList.contains('dir') ? 3 : 2
   listBox.cells = `${kids.length}/${want}`
   const hidden = kids.filter((c) => {
     const cs = getComputedStyle(c)
@@ -836,7 +970,7 @@ function measureList() {
   // 单元格都在、文本却是空的 → 不是样式问题，是数据字段缺失，把首条数据原样带出来。
   if (kids.length >= want && !rows[0].textContent.trim()) {
     warn.push('行内无文本（疑似数据字段缺失）')
-    try { bad.push(`首条数据：${JSON.stringify(fpPageEntries.value[0]).slice(0, 200)}`) } catch { bad.push('首条数据无法序列化') }
+    try { bad.push(`首条数据：${JSON.stringify(fpShownLast.value[0]).slice(0, 200)}`) } catch { bad.push('首条数据无法序列化') }
   }
   if (warn.length) {
     bad.push(`列表计算样式 { display: ${getComputedStyle(el).display}; visibility: ${getComputedStyle(el).visibility} }`, `行计算样式 { display: ${getComputedStyle(rows[0]).display}; visibility: ${getComputedStyle(rows[0]).visibility}; color: ${getComputedStyle(rows[0]).color}; font-size: ${getComputedStyle(rows[0]).fontSize} }`)
@@ -847,7 +981,7 @@ function measureList() {
   listBox.report = JSON.stringify({
     t: new Date().toISOString(), mid: props.mid, path: fpPath.value,
     ua: navigator.userAgent.slice(0, 140), dpr: window.devicePixelRatio,
-    items: (fpPageEntries.value || []).length, detail: fpDetail.value,
+    items: fpShownLast.value.length,
     geo: { pitch: listBox.rowH, rows: listBox.rows, cells: listBox.cells },
     paint, ancestors, cover, pseudoCover, hidden, foreign: foreignStyles(),
     warn: listBox.warn || '（自检无异常：DOM/几何/颜色/绘制都正常）',
@@ -867,7 +1001,7 @@ const remeasure = () => {
   if (measureRAF) return
   measureRAF = requestAnimationFrame(() => { measureRAF = 0; measureList() })
 }
-watch([() => fpPageEntries.value.length, () => props.active, fpDetail], () => nextTick(measureList))
+watch([() => fpShownLast.value.length, () => props.active, fpShowHidden], () => nextTick(measureList))
 onMounted(() => {
   loadPrefs()
   fpLoadFavs()
@@ -907,54 +1041,32 @@ function cnType(t) { return TYPE_CN[t] || t || '' }
 // 后端 listdir_attr 走的是 lstat：符号链接的 size 是「链接串长度」（bin→usr/bin = 7 B），
 // 直接显示会让人以为「这个文件只有 7 字节」。所以标记成链接，真实目标去属性里看。
 function isLinkOf(e) { return ((e.mode || 0) & 0o170000) === 0o120000 }
-async function fpOpenLink(e) {
-  // 符号链接跟随（2026-11-19 用户点名「链接也打不开」）：stat -L 查目标——
-  // 目录链接进入；媒体链接预览；其余下载。断链/无权限退回属性对话框。
-  const path = fpJoin(fpPath.value, e.name)
-  let info = null
-  try { info = await http.get(`/hosts/${props.dbId}/files/stat`, { params: { path, follow: 1 } }) } catch { /* 断链等 */ }
-  if (info && info.is_dir) { fpPath.value = path; fpLoad(); return }
-  if (info && info.type && info.type !== 'symbolic link' && info.type !== 'directory') {
-    const kind = mediaKind(e)
-    if (kind) fpPreviewOf(e); else fpDownload(e)
-    return
-  }
-  fpProps(e)
-}
+
 function rowTitle(e) {
   if (isLinkOf(e)) return `${e.name}：符号链接（点开跟随目标）；大小列的字节数是链接串本身，不是内容`
   return `${e.name}（${e.is_dir ? '目录' : '文件'}，右键更多操作）`
 }
-function dirSizeText(e) {
-  if (isLinkOf(e)) return '链接'
-  if (!e.is_dir) return fmtSize(e.size)
-  const v = duCache[fpJoin(fpPath.value, e.name)]
-  return v == null ? '—' : fmtSize(v)
-}
-// 列表接口给的是 uid/gid（用户名要远端 stat 才有，逐条查太贵）；缺失时显示 —，不假称 0
-function ownText(e) {
-  if (e.uid == null && e.gid == null) return '—'
-  return `${e.uid ?? '?'}/${e.gid ?? '?'}`
-}
+
 
 // 换主机时由父组件调用：路径/列表/缓存全部作废（du 缓存是按路径的，跨主机必然错）
 function fpReset() {
   fpPath.value = '/'
-  fpEntries.value = []
+  fpCols.value = []
   fpQuery.value = ''
-  fpPage.value = 1
+  fpSideEntry.value = null
   for (const k of Object.keys(duCache)) delete duCache[k]
 }
 
-defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
+defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () => fpPath.value })
 </script>
 
 <template>
   <div class="fmp" :class="{ wide }" @contextmenu.prevent="openMenu($event, null)">
     <div class="fp-bar">
-      <el-input v-model="fpPath" size="small" placeholder="/root" @keyup.enter="fpLoad" />
+      <el-input v-model="fpPath" size="small" placeholder="/root" @keyup.enter="fpGo(fpPath)" />
       <el-button size="small" @click="fpUp" title="上一级目录">上级</el-button>
-      <el-button size="small" @click="fpLoad" title="重新读取当前目录">进入</el-button>
+      <el-button size="small" @click="fpGo(fpPath)" title="跳转到输入框里的路径（或按回车）">进入</el-button>
+      <el-button size="small" @click="fpReloadLast" title="重新读取当前列">刷新</el-button>
       <el-button size="small" :type="fpIsFav ? 'warning' : 'default'" :plain="!fpIsFav" @click="fpToggleFav"
                  :title="fpIsFav ? '取消收藏当前目录' : '收藏当前目录'">
         <el-icon><Star /></el-icon>
@@ -981,10 +1093,11 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
       </el-dropdown>
     </div>
     <div class="fp-search">
-      <el-input v-model="fpQuery" size="small" clearable :prefix-icon="Search" placeholder="搜索当前目录文件名…" />
+      <el-input v-model="fpQuery" size="small" clearable :prefix-icon="Search" placeholder="过滤当前列文件名…" />
       <el-button size="small" text class="fp-tb" :title="fpShowHidden ? '当前显示隐藏文件（以 . 开头）' : '当前隐藏以 . 开头的文件'"
                  @click="fpToggleHidden">{{ fpShowHidden ? '含隐藏' : '隐藏文件' }}</el-button>
-      <el-button size="small" text class="fp-tb" title="切换列表/详细表格" @click="fpToggleDetail">{{ fpDetail ? '简洁' : '详细' }}</el-button>
+      <el-button size="small" text class="fp-tb" title="显示/隐藏右侧预览窗（空格 = 全屏预览）"
+                 @click="fpSideOn = !fpSideOn; savePrefs()">{{ fpSideOn ? '隐藏预览' : '预览窗' }}</el-button>
     </div>
     <div class="fp-actions">
       <el-button size="small" type="primary" plain :loading="fpUploading > 0" @click="pickFiles()">
@@ -992,7 +1105,7 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
       </el-button>
       <el-button size="small" @click="fpMkdir">新建目录</el-button>
       <el-button size="small" @click="fpArchive(null)">打包当前目录</el-button>
-      <el-button size="small" @click="fpLoad">刷新</el-button>
+      <el-button size="small" @click="fpReloadLast">刷新列</el-button>
       <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
     </div>
     <div v-if="fpUploading > 0" class="fp-up-progress">
@@ -1000,56 +1113,63 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
       <el-progress :percentage="fpUploadProgress" :stroke-width="8" class="fp-up-bar" />
     </div>
 
-    <!-- 表头与行同一横向滚动容器：窄侧栏开详细视图时列不会互相挤压，改成横向滚动 -->
-    <div class="fp-tablewrap">
-    <div class="fp-head" :class="{ detail: fpDetail }">
-      <span class="fp-h fp-h-ico" />
-      <button class="fp-h fp-h-name" @click="fpSetSort('name')">名称
-        <el-icon v-if="fpSort.key === 'name'"><ArrowUp v-if="fpSort.dir === 1" /><ArrowDown v-else /></el-icon>
-      </button>
-      <button class="fp-h fp-h-size" @click="fpSetSort('size')">大小
-        <el-icon v-if="fpSort.key === 'size'"><ArrowUp v-if="fpSort.dir === 1" /><ArrowDown v-else /></el-icon>
-      </button>
-      <button class="fp-h fp-h-time" @click="fpSetSort('mtime')">时间
-        <el-icon v-if="fpSort.key === 'mtime'"><ArrowUp v-if="fpSort.dir === 1" /><ArrowDown v-else /></el-icon>
-      </button>
-      <template v-if="fpDetail">
-        <span class="fp-h fp-h-mode">权限</span>
-        <span class="fp-h fp-h-own">属主</span>
-      </template>
-      <span class="fp-h fp-h-ops" />
-    </div>
-
-    <div v-loading="fpLoading" ref="listEl" class="fp-list" :class="{ detail: fpDetail }">
-      <div v-for="e in fpPageEntries" :key="e.name" class="fp-row"
-           :class="{ dir: e.is_dir, link: isLinkOf(e), detail: fpDetail }"
-           :title="rowTitle(e)"
-           @click="fpOpen(e)" @contextmenu.stop.prevent="openMenu($event, e)">
-        <el-icon class="fp-ico"><Folder v-if="e.is_dir" /><Link v-else-if="isLinkOf(e)" /><Document v-else /></el-icon>
-        <span class="fp-name">{{ e.name }}</span>
-        <span class="fp-size" :class="{ dim: isLinkOf(e) }">{{ dirSizeText(e) }}</span>
-        <span class="fp-time">{{ fmtTime(e.mtime) }}</span>
-        <template v-if="fpDetail">
-          <span class="fp-mode mono">{{ (e.mode ? (e.mode & 0o7777).toString(8) : '').padStart(4, '0') }}</span>
-          <span class="fp-own">{{ ownText(e) }}</span>
+    <!-- Finder 列视图：点目录向右开列；单击文件右栏就地预览；双击/Enter 打开，空格全屏 -->
+    <div class="fp-main">
+      <div class="fp-cols" ref="listEl">
+        <div v-for="(col, ci) in fpCols" :key="col.path" class="fp-col" :class="{ cur: ci === fpActiveCol }">
+          <div class="fp-col-scroll">
+            <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
+            <div v-for="e in colShown(col, ci === fpCols.length - 1).slice(0, FP_COL_MAX)" :key="e.name" class="fp-row"
+                 :class="{ dir: e.is_dir, link: isLinkOf(e), sel: col.sel && col.sel.name === e.name }"
+                 :title="rowTitle(e)" @click="fpPick(ci, e)" @dblclick="fpActivate(ci, e)"
+                 @contextmenu.stop.prevent="openMenu($event, e, col.path)">
+              <el-icon class="fp-ico"><Folder v-if="e.is_dir" /><Link v-else-if="isLinkOf(e)" /><Document v-else /></el-icon>
+              <span class="fp-name">{{ e.name }}</span>
+              <span v-if="e.is_dir" class="fp-chev">›</span>
+            </div>
+            <div v-if="col.err" class="fp-empty">{{ col.err }}</div>
+            <div v-else-if="!col.loading && !colShown(col, ci === fpCols.length - 1).length" class="fp-empty">
+              {{ ci === fpCols.length - 1 && fpQuery ? '无匹配（过滤只作用于当前列）' : '空目录（可能有隐藏文件）' }}
+            </div>
+            <div v-if="colShown(col, ci === fpCols.length - 1).length > FP_COL_MAX" class="fp-col-note dim">
+              本列仅渲染前 {{ FP_COL_MAX }} 项 · 用过滤框收窄
+            </div>
+          </div>
+        </div>
+      </div>
+      <div v-if="fpSideOn" class="fp-side">
+        <div v-if="!fpSideEntry" class="dim fp-side-empty">点选文件即在此预览<br />图片 / 视频 / 音频 / 文本就地显示，不再弹窗</div>
+        <template v-else>
+          <div class="fp-side-name" :title="fpSideEntry.entry.name">{{ fpSideEntry.entry.name }}</div>
+          <div class="fp-side-meta dim mono">
+            <template v-if="fpSideEntry.entry.is_dir">目录 · {{ fmtTime(fpSideEntry.entry.mtime) }}</template>
+            <template v-else>{{ fmtSize(fpSideEntry.entry.size) }} · {{ fmtTime(fpSideEntry.entry.mtime) }}</template>
+            <span v-if="isLinkOf(fpSideEntry.entry)"> · 符号链接（点开跟随）</span>
+          </div>
+          <div v-if="fpSideBig" class="dim">文件过大（{{ fmtSize(fpSideEntry.entry.size) }}），不自动加载 · 用下方下载</div>
+          <div v-else-if="sideKind === 'image'" class="fp-side-imgwrap" title="点击放大" @click="fpPreviewOf(fpSideEntry.entry, fpSideEntry.base)">
+            <img :src="sideUrl" :alt="fpSideEntry.entry.name" />
+          </div>
+          <video v-else-if="sideKind === 'video'" :src="sideUrl" controls muted />
+          <audio v-else-if="sideKind === 'audio'" :src="sideUrl" controls />
+          <div v-else-if="sideKind === 'text'" class="fp-side-text">
+            <div v-if="fpSideText && fpSideText.busy" class="dim">读取中…</div>
+            <div v-else-if="fpSideText && fpSideText.error" class="dim">读取失败：{{ fpSideText.error }}</div>
+            <pre v-else-if="fpSideText" class="fp-side-pre">{{ fpSideText.text }}<span v-if="fpSideText.truncated" class="dim">
+…（截断至 200KB，全文用下载）</span></pre>
+          </div>
+          <div v-else-if="fpSideEntry.entry.is_dir" class="dim">
+            <template v-if="duCache[fpJoin(fpSideEntry.base, fpSideEntry.entry.name)] != null">占用 {{ fmtMB(duCache[fpJoin(fpSideEntry.base, fpSideEntry.entry.name)]) }}</template>
+            <template v-else>目录：点开进入 · 右键可打包 / 计算大小</template>
+          </div>
+          <div v-else class="dim">此类型不提供内联预览</div>
+          <div class="fp-side-ops">
+            <el-button v-if="!fpSideEntry.entry.is_dir" size="small" @click="fpDownload(fpSideEntry.entry, fpSideEntry.base)">下载</el-button>
+            <el-button v-if="fpSideEntry.entry.is_dir" size="small" @click="fpArchive(fpSideEntry.entry, fpSideEntry.base)">打包</el-button>
+            <el-button size="small" @click="fpProps(fpSideEntry.entry, fpSideEntry.base)">属性</el-button>
+          </div>
         </template>
-        <span class="fp-ops">
-          <button class="fp-more" @click.stop="openMenu($event, e)" title="更多操作（也可右键）">⋯</button>
-          <!-- 快捷按钮只在整页 Tab 显示：窄侧栏里塞三个按钮会把时间列挤到重叠 -->
-          <template v-if="wide">
-            <button v-if="!e.is_dir" class="fp-q" title="下载" @click.stop="fpDownload(e)">
-              <el-icon><Download /></el-icon>
-            </button>
-            <button class="fp-q danger" title="删除" @click.stop="fpDelete(e)">
-              <el-icon><Delete /></el-icon>
-            </button>
-          </template>
-        </span>
       </div>
-      <div v-if="!fpFilteredEntries.length && !fpLoading" class="fp-empty">
-        {{ fpQuery ? '无匹配文件' : (fpShowHidden ? '空目录' : '空目录（可能有隐藏文件，点【隐藏文件】）') }}
-      </div>
-    </div>
     </div>
 
     <div class="fp-pager">
@@ -1058,7 +1178,6 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
         · 文件合计 <b class="mono">{{ fmtSize(fpSummary.fileBytes) }}</b>
         <span class="dim">· 目录不计入（右键【计算大小】）</span>
         <template v-if="fpSummary.duCount"> · 已统计 {{ fpSummary.duCount }} 个目录 = <b class="mono">{{ fmtSize(fpSummary.duBytes) }}</b></template>
-        <template v-if="fpPageCount > 1"> · 第 {{ fpPage }}/{{ fpPageCount }} 页</template>
         <!-- 自检读数：行距、每屏行数、每行单元格数都摆在状态栏，一张截图就能定位问题 -->
         <span v-if="listBox.rowH" class="dim"> · 行距 {{ listBox.rowH }}px · 每屏约 {{ listBox.rows }} 行 · 单元格 {{ listBox.cells }}</span>
         <span v-if="listBox.bad.length" class="fp-warn" :title="listBox.bad.join('\n')"> · ⚠ {{ listBox.warn }}（悬停看详情）</span>
@@ -1067,8 +1186,6 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
         <span class="fp-diag" title="在页面左上角放一块与文件列表无关的对照文字和 canvas 文字：看得见→问题只在列表；看不见→浏览器整体不画字。再点一次撤掉"
               @click="fpControlProbe"> · 对照</span>
       </span>
-      <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage <= 1" @click="fpPage--">上一页</el-button>
-      <el-button v-if="fpPageCount > 1" size="small" :disabled="fpPage >= fpPageCount" @click="fpPage++">下一页</el-button>
     </div>
 
     <!-- 右键菜单 -->
@@ -1170,41 +1287,37 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fp-up-label { font-size: 12px; color: var(--lc-text-muted, #666); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fp-up-bar { flex: 1; }
 
-/* 窄侧栏开详细视图：列不许互相挤压，改为整块横向滚动（表头随行一起滚） */
-.fp-tablewrap { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow-x: auto; }
-.fp-head.detail, .fp-row.detail { min-width: 620px; }
-.fp-head, .fp-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 74px 112px var(--fp-ops); gap: 8px; align-items: center; }
-.fp-head.detail, .fp-row.detail { grid-template-columns: 18px minmax(0, 1fr) 74px 112px 50px 72px var(--fp-ops); }
-.fp-head { padding: 4px 10px; border-bottom: 1px solid var(--lc-border, #eee); font-size: 11px; color: var(--lc-text-muted, #888); line-height: 1; max-height: 24px; }
-.fp-h { background: none; border: none; color: inherit; font: inherit; font-size: 11px; text-align: left; display: inline-flex; align-items: center; gap: 2px; cursor: pointer; padding: 0; min-width: 0; }
-.fp-h-size, .fp-h-time, .fp-h-ops { justify-content: flex-end; }
-.fp-h:not(.fp-h-ico):not(.fp-h-ops):hover { color: var(--lc-primary, #409eff); }
-/* display: block !important 是刻意写的：这里没有任何内部规则需要 .fp-list 变成 flex/grid 容器，
-   可一旦外部样式（扩展、残留样式）把它变成弹性/网格并且行轨道用 1fr 或伸展，24 行就会被摊满整个
-   高度（现场就是 ~106px/行、一屏只剩 9 行）。带 !important 才压得住这种声明。
-   align-content / grid-auto-rows 是同一条失败链上的第二道保险。 */
-.fp-list { display: block !important; flex: 1; overflow-y: auto; min-height: 120px; align-content: flex-start; grid-auto-rows: min-content; line-height: normal; }
-/* 行盒子钉死：height + max-height 双向夹住外部规则（min-height / 绝对行距 / 扩展注入）撑高的可能；
-   line-height: 1.2 阻断继承来的绝对行距（「文字没变大、行距却变 96px」这类污染），又不会裁 CJK 字形；
-   min-height 归零，overflow: hidden 做最后一道闸。行内子元素实测最高 22px（操作按钮），27px 不裁字。 */
-.fp-row { padding: 2px 10px; height: 27px; max-height: 27px; min-height: 0; line-height: 1.2; flex: 0 0 auto; overflow: hidden; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--lc-border, #eee) 50%, transparent); }
-.fp-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 8%, transparent); }
+/* Finder 列视图（2026-11-19 用户点单重构）：每层一列横向排开，右侧预览窗就地显示。
+   .fp-col-scroll 沿用旧 .fp-list 的防线：外部样式（扩展/残留）把列表变 flex/grid 并用 1fr 行轨道
+   时，24 行会被摊满整个高度（现场 ~106px/行）。!important + align-content/grid-auto-rows 双保险。 */
+.fp-main { flex: 1; display: flex; min-height: 0; min-width: 0; }
+.fp-cols { flex: 1 1 auto; display: flex; overflow-x: auto; overflow-y: hidden; min-width: 0; min-height: 0; align-items: stretch; }
+.fp-col { flex: 0 0 196px; width: 196px; display: flex; flex-direction: column; min-height: 0;
+  border-right: 1px solid color-mix(in srgb, var(--lc-border, #eee) 70%, transparent); }
+.fmp.wide .fp-col { flex-basis: 236px; width: 236px; }
+.fp-col:last-child { border-right: none; }
+.fp-col.cur { background: color-mix(in srgb, var(--lc-primary, #409eff) 4%, transparent); }
+.fp-col-scroll { display: block !important; flex: 1; overflow-y: auto; min-height: 0; align-content: flex-start; grid-auto-rows: min-content; line-height: normal; }
+/* 行盒子钉死（现场教训不变）：height+max-height 双向夹外部撑高，line-height 1.2 阻断继承的绝对行距，overflow 最后闸 */
+.fp-row { display: flex; align-items: center; gap: 7px; padding: 0 10px; height: 27px; max-height: 27px; min-height: 0;
+  line-height: 1.2; overflow: hidden; cursor: pointer; }
+.fp-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 10%, transparent); }
+.fp-row.sel { background: var(--lc-primary, #409eff); }
+.fp-row.sel .fp-name, .fp-row.sel .fp-ico, .fp-row.sel .fp-chev { color: #fff; }
+.fp-row.sel .fp-name { font-weight: 400; }
+.fp-chev { margin-left: auto; color: var(--lc-text-muted, #999); font-size: 15px; line-height: 1; }
+.fp-col-note { font-size: 11px; padding: 5px 10px; }
 .fp-ico { color: var(--lc-text-muted, #999); }
 .fp-row.dir .fp-ico { color: #e0b34c; }
 .fp-row.link .fp-ico { color: var(--lc-primary, #409eff); }
 .fp-row.dir .fp-name { color: var(--lc-text, #ddd); font-weight: 600; }
 .fp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.fp-size, .fp-time, .fp-mode, .fp-own { font-size: 11px; color: var(--lc-text-muted, #888); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.fp-own, .fp-mode { text-align: left; }
-.fp-ops { display: flex; align-items: center; gap: 2px; justify-content: flex-end; flex-wrap: nowrap; }
 /* 快捷操作做成图标按钮（带 title）：文字按钮在窄列里会换行，一行变两行，
    整个列表 8 行就把屏幕吃满了（2026-11-09 用户反馈「文件展示这么高？」） */
 .fp-q { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px;
   border: none; background: none; border-radius: 4px; cursor: pointer; color: var(--lc-text-muted, #888); }
 .fp-q:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 16%, transparent); color: var(--lc-text, #ddd); }
 .fp-q.danger:hover { background: color-mix(in srgb, #f56c6c 18%, transparent); color: #f56c6c; }
-.fp-more { background: none; border: none; color: var(--lc-text-muted, #888); cursor: pointer; font-size: 14px; padding: 0 4px; border-radius: 4px; }
-.fp-more:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 16%, transparent); color: var(--lc-text, #ddd); }
 .fp-empty { padding: 18px 10px; text-align: center; color: var(--lc-text-muted, #888); font-size: 12px; }
 .fp-pager { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--lc-border, #eee); }
 .fp-pager-info { flex: 1; font-size: 11px; color: var(--lc-text-muted, #888); line-height: 1.5; }
@@ -1232,6 +1345,21 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fav-path { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fav-del { opacity: .5; }
 .fav-del:hover { opacity: 1; }
+
+/* 右侧预览窗（Finder Preview）：点文件就地显示，点图才放大进灯箱 */
+.fp-side { flex: 0 0 288px; width: 288px; border-left: 1px solid var(--lc-border, #eee); overflow-y: auto;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.fp-side-empty { margin: auto; text-align: center; line-height: 1.9; }
+.fp-side-name { font-weight: 600; font-size: 13px; word-break: break-all; }
+.fp-side-meta { font-size: 11px; }
+.fp-side-imgwrap { cursor: zoom-in; text-align: center; }
+.fp-side img { max-width: 100%; max-height: 300px; border-radius: 6px; object-fit: contain; }
+.fp-side video { width: 100%; border-radius: 6px; background: #000; }
+.fp-side audio { width: 100%; }
+.fp-side-text { border: 1px solid var(--lc-border, #eee); border-radius: 6px; padding: 10px; max-height: 46vh; overflow: auto; }
+.fp-side-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.fp-side-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 8px; }
 
 /* 媒体预览灯箱（z 高于右键菜单 3000） */
 .fp-lightbox { position: fixed; inset: 0; z-index: 3100; background: rgba(6, 8, 12, 0.88);
