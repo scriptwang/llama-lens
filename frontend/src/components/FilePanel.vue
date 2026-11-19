@@ -145,6 +145,11 @@ watch([() => props.dbId, () => props.active], ([id, act]) => {
 // 收藏是按主机存的：换主机必须重读，否则 A 主机的收藏会显示在 B 主机上
 watch(() => props.dbId, () => { fpLoadFavs() }, { immediate: true })
 
+function clearOtherFileSel(keepIdx) {
+  // 预览窗只装一个文件：其他列的「文件」选中必须清掉——否则两列青条打架，
+  // 用户按最新点的那行看预览却对不上号（2026-11-19 用户实报红框）。路径上的目录选中保留（Finder 链高亮）。
+  fpCols.value.forEach((c, i) => { if (i !== keepIdx && c.sel && !c.sel.is_dir) c.sel = null })
+}
 function expandCol(ci, e) {
   const col = fpCols.value[ci]
   if (!col) return
@@ -164,7 +169,7 @@ function fpPick(ci, e) {
   fpActiveCol.value = ci
   if (e.is_dir) expandCol(ci, e)
   else if (isLinkOf(e)) fpPickLink(ci, e)
-  else { fpPath.value = col.path; fpShowSide(e, col.path) }
+  else { fpPath.value = col.path; clearOtherFileSel(ci); fpShowSide(e, col.path) }
 }
 function fpActivate(ci, e) {   // 双击 / Enter：目录进、媒体全屏预览、其余下载
   const base = fpCols.value[ci] ? fpCols.value[ci].path : fpPath.value
@@ -181,7 +186,7 @@ async function fpPickLink(ci, e) {
   let info = null
   try { info = await http.get(`/hosts/${props.dbId}/files/stat`, { params: { path, follow: 1 } }) } catch { /* 断链等 */ }
   if (info && info.is_dir) return expandCol(ci, e)
-  if (info && info.type && info.type !== 'symbolic link' && info.type !== 'directory') return fpShowSide(e, base)
+  if (info && info.type && info.type !== 'symbolic link' && info.type !== 'directory') { clearOtherFileSel(ci); return fpShowSide(e, base) }
   fpProps(e, base)
 }
 function fpUp() {
@@ -605,7 +610,7 @@ function onGlobalKey(ev) {
     const i = shown.findIndex((x) => col.sel && x.name === col.sel.name)
     const j = ev.key === 'ArrowDown' ? Math.min(shown.length - 1, i + 1) : Math.max(0, i < 0 ? 0 : i - 1)
     col.sel = shown[j]
-    if (!col.sel.is_dir && !isLinkOf(col.sel)) fpShowSide(col.sel, col.path)
+    if (!col.sel.is_dir && !isLinkOf(col.sel)) { clearOtherFileSel(ci); fpShowSide(col.sel, col.path) }
     nextTick(() => {
       const el = document.querySelector('.fp-col.cur .fp-row.sel')
       if (el) el.scrollIntoView({ block: 'nearest' })
@@ -1347,16 +1352,16 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fav-del:hover { opacity: 1; }
 
 /* 右侧预览窗（Finder Preview）：点文件就地显示，点图才放大进灯箱 */
-.fp-side { flex: 0 0 288px; width: 288px; border-left: 1px solid var(--lc-border, #eee); overflow-y: auto;
-  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.fp-side { flex: 0 0 clamp(280px, 23vw, 430px); border-left: 1px solid var(--lc-border, #eee); overflow-y: auto;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; } /* 宽度随屏放大（2026-11-19 用户红框：大屏预览窗一小块，下面全是空） */
 .fp-side-empty { margin: auto; text-align: center; line-height: 1.9; }
 .fp-side-name { font-weight: 600; font-size: 13px; word-break: break-all; }
 .fp-side-meta { font-size: 11px; }
 .fp-side-imgwrap { cursor: zoom-in; text-align: center; }
-.fp-side img { max-width: 100%; max-height: 300px; border-radius: 6px; object-fit: contain; }
+.fp-side img { max-width: 100%; max-height: min(64vh, 640px); border-radius: 6px; object-fit: contain; }
 .fp-side video { width: 100%; border-radius: 6px; background: #000; }
 .fp-side audio { width: 100%; }
-.fp-side-text { border: 1px solid var(--lc-border, #eee); border-radius: 6px; padding: 10px; max-height: 46vh; overflow: auto; }
+.fp-side-text { border: 1px solid var(--lc-border, #eee); border-radius: 6px; padding: 10px; max-height: 62vh; overflow: auto; }
 .fp-side-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .fp-side-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 8px; }
