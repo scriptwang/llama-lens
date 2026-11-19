@@ -187,8 +187,8 @@ function gpuMemTip(g) {
 .unit { color: var(--text-dim); font-size: 11px; line-height: 1.4; }
 .prefill { color: #ffb454; }
 .pf-unit { opacity: 0.6; }
-/* 核数/内存总量小注：跟主数不抢视觉，一眼能扫到 */
-.lv-sub { font-style: normal; font-size: 10.5px; color: var(--text-faint); margin-left: 5px; }
+/* 核数/内存总量小注：跟主数不抢视觉，也要跟主数拉开——挤在一起像读数粘连（2026-11-19 用户实报） */
+.lv-sub { font-style: normal; font-size: 10.5px; color: var(--text-faint); margin-left: 9px; }
 .muted { opacity: 0.45; }
 .spark { width: 130px; height: 30px; flex: 0 1 130px; min-width: 56px; } /* 空间不足先缩图，数字不重叠 */
 .gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; min-height: 42px; } /* 恒留两行高：0/1/2 卡数不牵动卡高 */
@@ -198,7 +198,8 @@ function gpuMemTip(g) {
 .gpu-val { width: 36px; text-align: right; font-size: 12px; flex: none; }
 .gpu-temp { width: 40px; text-align: right; font-size: 11px; flex: none; color: var(--text); }
 .gpu-pw { width: 42px; text-align: right; font-size: 11px; flex: none; }
-.gpu-mem { width: 58px; text-align: right; font-size: 10px; flex: none; }
+/* 显存列定宽装下「20.8G/22.0G」：曾按 58px 排版，绝对值一长就溢出贴到功耗上（2026-11-19 用户实报） */
+.gpu-mem { width: 94px; text-align: right; font-size: 10px; flex: none; }
 .bottom { display: flex; gap: 16px; font-size: 12px; color: var(--text-dim); flex-wrap: wrap; }
 .bottom b { color: var(--text); font-weight: 600; }
 .bottom .eff { color: var(--cyan); }
