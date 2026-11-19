@@ -42,6 +42,9 @@ const PREF_KEY = 'llamalens.fpPrefs'
 const fpSort = ref({ key: 'name', dir: 1 })
 const fpDirFirst = ref(true)
 const fpSideOn = ref(props.wide)   // 预览窗：整页 Tab 默认开，窄侧栏默认关
+const FP_SIDE_MIN = 220
+const FP_SIDE_MAX = 640
+const fpSideW = ref(300)           // 预览窗宽度：拖分隔条可调，按浏览器记忆
 const duCache = reactive({})     // path -> size(bytes)，本次会话内缓存
 
 const FAVS_KEY = 'llama_favs'
@@ -55,13 +58,14 @@ function loadPrefs() {
     if (typeof p.dirFirst === 'boolean') fpDirFirst.value = p.dirFirst
     if (typeof p.showHidden === 'boolean') fpShowHidden.value = p.showHidden
     if (typeof p.sideOn === 'boolean') fpSideOn.value = p.sideOn
+    if (typeof p.sideW === 'number') fpSideW.value = Math.min(FP_SIDE_MAX, Math.max(FP_SIDE_MIN, p.sideW))
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
-      showHidden: fpShowHidden.value, sideOn: fpSideOn.value,
+      showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value,
     }))
   } catch { /* 忽略 */ }
 }
@@ -389,6 +393,33 @@ function fpShowSide(e, base) {
     })
 }
 function fmtMB(mb) { return fmtSize((mb || 0) * 1048576) }
+// 预览窗分隔条拖拽：mousedown 起点基准，move 实时改宽（clamp），up 落盘记忆
+let sideDrag = null
+function sideDragStart(ev) {
+  sideDrag = { x: ev.clientX, w: fpSideW.value }
+  window.addEventListener('mousemove', sideDragMove)
+  window.addEventListener('mouseup', sideDragEnd)
+  document.body.style.userSelect = 'none'
+  ev.preventDefault()
+}
+function sideDragMove(ev) {
+  if (!sideDrag) return
+  const w = sideDrag.w + (sideDrag.x - ev.clientX)   // 往左拖 = 预览窗变大
+  fpSideW.value = Math.min(FP_SIDE_MAX, Math.max(FP_SIDE_MIN, w))
+}
+function sideDragEnd() {
+  if (!sideDrag) return
+  sideDrag = null
+  window.removeEventListener('mousemove', sideDragMove)
+  window.removeEventListener('mouseup', sideDragEnd)
+  document.body.style.userSelect = ''
+  savePrefs()
+}
+function modeText(e) {
+  if (!e || e.mode == null) return '—'
+  const t = isLinkOf(e) ? 'l' : (e.is_dir ? 'd' : '-')
+  return t + (e.mode & 0o7777).toString(8).padStart(4, '0')
+}
 
 function fpPreviewStep(d) {
   const cur = fpPreview.value
@@ -1142,7 +1173,9 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           </div>
         </div>
       </div>
-      <div v-if="fpSideOn" class="fp-side">
+      <div v-if="fpSideOn" class="fp-resizer" @mousedown="sideDragStart" @dblclick="fpSideW = 300; savePrefs()"
+           title="拖动调整预览窗宽度（双击复位）"></div>
+      <div v-if="fpSideOn" class="fp-side" :style="{ flexBasis: fpSideW + 'px' }">
         <div v-if="!fpSideEntry" class="dim fp-side-empty">点选文件即在此预览<br />图片 / 视频 / 音频 / 文本就地显示，不再弹窗</div>
         <template v-else>
           <div class="fp-side-name" :title="fpSideEntry.entry.name">{{ fpSideEntry.entry.name }}</div>
@@ -1168,10 +1201,17 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             <template v-else>目录：点开进入 · 右键可打包 / 计算大小</template>
           </div>
           <div v-else class="dim">此类型不提供内联预览</div>
+          <div class="fp-side-info">
+            <div><i>类型</i><span>{{ fpSideEntry.entry.is_dir ? '目录' : (isLinkOf(fpSideEntry.entry) ? '符号链接' : (sideKind || '文件')) }}</span></div>
+            <div v-if="!fpSideEntry.entry.is_dir"><i>大小</i><span class="mono">{{ fmtSize(fpSideEntry.entry.size) }}</span></div>
+            <div v-if="fpSideEntry.entry.mtime"><i>修改</i><span class="mono">{{ fmtTime(fpSideEntry.entry.mtime) }}</span></div>
+            <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
+            <div v-if="fpSideEntry.entry.uid != null"><i>属主</i><span class="mono">{{ fpSideEntry.entry.uid }}/{{fpSideEntry.entry.gid }}</span></div>
+          </div>
           <div class="fp-side-ops">
             <el-button v-if="!fpSideEntry.entry.is_dir" size="small" @click="fpDownload(fpSideEntry.entry, fpSideEntry.base)">下载</el-button>
             <el-button v-if="fpSideEntry.entry.is_dir" size="small" @click="fpArchive(fpSideEntry.entry, fpSideEntry.base)">打包</el-button>
-            <el-button size="small" @click="fpProps(fpSideEntry.entry, fpSideEntry.base)">属性</el-button>
+            <el-button size="small" @click="fpProps(fpSideEntry.entry, fpSideEntry.base)">完整属性</el-button>
           </div>
         </template>
       </div>
@@ -1307,9 +1347,10 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-row { display: flex; align-items: center; gap: 7px; padding: 0 10px; height: 27px; max-height: 27px; min-height: 0;
   line-height: 1.2; overflow: hidden; cursor: pointer; }
 .fp-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 10%, transparent); }
-.fp-row.sel { background: var(--lc-primary, #409eff); }
-.fp-row.sel .fp-name, .fp-row.sel .fp-ico, .fp-row.sel .fp-chev { color: #fff; }
-.fp-row.sel .fp-name { font-weight: 400; }
+/* 选中态：纯 primary 实底会把白字洗成一片青（2026-11-19 用户点名「文字看不清」）。
+   半透明底 + 左侧实色条：既一眼定位，文字又保持本色 */
+.fp-row.sel { background: color-mix(in srgb, var(--lc-primary, #409eff) 24%, transparent);
+  box-shadow: inset 2px 0 0 var(--lc-primary, #409eff); }
 .fp-chev { margin-left: auto; color: var(--lc-text-muted, #999); font-size: 15px; line-height: 1; }
 .fp-col-note { font-size: 11px; padding: 5px 10px; }
 .fp-ico { color: var(--lc-text-muted, #999); }
@@ -1352,8 +1393,11 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fav-del:hover { opacity: 1; }
 
 /* 右侧预览窗（Finder Preview）：点文件就地显示，点图才放大进灯箱 */
-.fp-side { flex: 0 0 clamp(280px, 23vw, 430px); border-left: 1px solid var(--lc-border, #eee); overflow-y: auto;
-  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; } /* 宽度随屏放大（2026-11-19 用户红框：大屏预览窗一小块，下面全是空） */
+.fp-side { flex: 0 0 300px; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; } /* 宽度由 fpSideW（拖分隔条）控制 */
+/* 可拖分隔条（2026-11-19 用户点单「往左拖变大变小」）：视觉上像条缝，hover 起意 */
+.fp-resizer { flex: 0 0 6px; cursor: col-resize; background: transparent;
+  border-left: 1px solid var(--lc-border, #eee); }
+.fp-resizer:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 40%, transparent); }
 .fp-side-empty { margin: auto; text-align: center; line-height: 1.9; }
 .fp-side-name { font-weight: 600; font-size: 13px; word-break: break-all; }
 .fp-side-meta { font-size: 11px; }
@@ -1365,6 +1409,11 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-side-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .fp-side-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 8px; }
+.fp-side-info { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
+  border-top: 1px solid var(--lc-border, #eee); padding-top: 10px; }
+.fp-side-info > div { display: flex; gap: 8px; align-items: baseline; }
+.fp-side-info i { font-style: normal; color: var(--lc-text-muted, #888); flex: 0 0 44px; }
+.fp-side-info span { word-break: break-all; }
 
 /* 媒体预览灯箱（z 高于右键菜单 3000） */
 .fp-lightbox { position: fixed; inset: 0; z-index: 3100; background: rgba(6, 8, 12, 0.88);
