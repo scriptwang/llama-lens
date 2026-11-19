@@ -278,15 +278,19 @@ function fpPreviewOf(e) {
   fpPreview.value = { kind, entry: e, url, tooBig: (e.size || 0) > MEDIA_MAX[kind] }
   fpLbText.value = null
   if (kind !== 'text' || fpPreview.value.tooBig) return
-  const st = { busy: true, text: '', truncated: false, error: '' }
-  fpLbText.value = st // 回调只写自己那份 st：切换预览时旧请求迟到也不污染新灯箱
+  // 注意：必须整体替换 ref.value——直接改局部裸对象属性会绕过 Vue proxy，不触发重渲染
+  // （2026-11-19 实弹抓出：正文已到手，UI 永远「加载中」）。url 对号防旧请求污染新灯箱。
+  fpLbText.value = { busy: true, url, text: '', truncated: false, error: '' }
   fetch(url).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text() })
     .then((t) => {
-      st.text = t.length > TEXT_INLINE ? t.slice(0, TEXT_INLINE) : t
-      st.truncated = t.length > TEXT_INLINE
-      st.busy = false
+      if (!fpLbText.value || fpLbText.value.url !== url) return
+      fpLbText.value = { busy: false, url, text: t.length > TEXT_INLINE ? t.slice(0, TEXT_INLINE) : t,
+        truncated: t.length > TEXT_INLINE, error: '' }
     })
-    .catch((err) => { st.error = String(err && err.message ? err.message : err); st.busy = false })
+    .catch((err) => {
+      if (!fpLbText.value || fpLbText.value.url !== url) return
+      fpLbText.value = { busy: false, url, text: '', truncated: false, error: String(err && err.message ? err.message : err) }
+    })
 }
 function fpPreviewStep(d) {
   const cur = fpPreview.value
