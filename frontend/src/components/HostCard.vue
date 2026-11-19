@@ -165,7 +165,7 @@ function powerClass(g) {
 .speed-num { display: flex; align-items: flex-end; gap: 18px; flex: 1 1 auto; min-width: 0; }
 /* 单位放数字脚下（2026-11-19 用户点名「不要挡住」）：数字与曲线各占各的道，
    横向上限=组宽（数字与标签取大者），任何宽度都不与 spark 重叠 */
-.spd { display: inline-flex; flex-direction: column; align-items: flex-start; white-space: nowrap; }
+.spd { display: inline-flex; flex-direction: column; align-items: center; white-space: nowrap; }
 .big { font-size: 32px; font-weight: 700; color: var(--cyan); text-shadow: 0 0 14px rgba(0, 229, 255, 0.45); line-height: 1; }
 .unit { color: var(--text-dim); font-size: 11px; line-height: 1.4; }
 .prefill { color: #ffb454; }
