@@ -294,8 +294,10 @@
   display: flex;
   flex-direction: column;
 }
-.ctl-scope .svc-col { display: flex; }
-.ctl-scope .svc-col .svc-card { flex: 1; }
+/* 卡填满单元格（2026-11-19 对齐两轮真凶）：el-row 是 flex，等高的是 el-col；
+   卡不填高就吊在 col 顶、底边各自为政。间距从卡挪到 col，卡 height:100% 撑满。 */
+.ctl-scope .svc-cell { margin-bottom: 16px; }
+.ctl-scope .svc-cell .svc-card { height: 100%; margin-bottom: 0; }
 .ctl-scope .svc-cmd + .svc-actions, .ctl-scope .svc-metrics + .svc-actions { margin-top: auto; }
 .svc-card::before {
   content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px;

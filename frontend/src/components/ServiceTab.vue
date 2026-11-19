@@ -42,7 +42,7 @@
       <el-button type="primary" plain size="small" @click="clearCtlFilters">清空筛选</el-button>
     </el-empty>
     <el-row :gutter="16" v-else>
-      <el-col :xs="24" :sm="12" :lg="8" :xl="6" v-for="s in ctlFilteredServices" :key="s.name">
+      <el-col class="svc-cell" :xs="24" :sm="12" :lg="8" :xl="6" v-for="s in ctlFilteredServices" :key="s.name">
         <ServiceCard
           :service="s"
           :fav="ctlFavs.has(favKey(s.name))"
