@@ -16,6 +16,11 @@
         <el-option label="开机自启" value="enabled" />
         <el-option label="未自启" value="disabled" />
       </el-select>
+      <el-select v-model="ctlFilterFav" class="fb-fav" size="small">
+        <el-option label="全部收藏" value="all" />
+        <el-option label="仅收藏" value="fav" />
+        <el-option label="未收藏" value="unfav" />
+      </el-select>
       <span v-if="ctlHasFilter" class="fb-count">{{ ctlFilteredServices.length }}/{{ ctlServices.length }}</span>
       <el-button v-if="ctlHasFilter" text size="small" class="fb-clear" @click="clearCtlFilters">清空</el-button>
       <span class="toolbar-spacer" />
@@ -40,8 +45,10 @@
       <el-col :xs="24" :sm="12" :lg="8" :xl="6" v-for="s in ctlFilteredServices" :key="s.name">
         <ServiceCard
           :service="s"
+          :fav="ctlFavs.has(favKey(s.name))"
           :metrics="ctlMetrics ? ctlMetrics.services : null"
           :action-loading="ctlActionLoading[s.name] || ''"
+          @fav="toggleFav"
           @action="onCtlAction"
           @edit="openCtlConfig"
           @restore="onCtlRestore"
@@ -102,6 +109,23 @@ const ctlServices = ref([])
 const ctlFilterKeyword = ref('')
 const ctlFilterStatus = ref('all')
 const ctlFilterEnabled = ref('all')
+// 收藏：ctl settings 表（元素 "mid#unit名"，跨浏览器一致）；支持按收藏筛选
+const ctlFavs = ref(new Set())
+const ctlFilterFav = ref('all')
+const favKey = (name) => props.hostId + '#' + name
+async function loadFavs() {
+  try { ctlFavs.value = new Set(((await api.serviceFavs()).favs) || []) }
+  catch (e) { /* 拉不到按无收藏处理，不打扰 */ }
+}
+async function toggleFav(s) {
+  const old = ctlFavs.value
+  const next = new Set(old)
+  const k = favKey(s.name)
+  next.has(k) ? next.delete(k) : next.add(k)
+  ctlFavs.value = next                      // 本地先亮，保存失败再回滚
+  try { await api.saveServiceFavs([...next]) }
+  catch (e) { ctlFavs.value = old; ElMessage.warning('收藏保存失败') }
+}
 const ctlFilteredServices = computed(() => {
   const kw = ctlFilterKeyword.value.trim().toLowerCase()
   const list = ctlServices.value.filter((s) => {
@@ -113,6 +137,7 @@ const ctlFilteredServices = computed(() => {
     }
     if (ctlFilterEnabled.value === 'enabled' && s.unit_file_state !== 'enabled') return false
     if (ctlFilterEnabled.value === 'disabled' && s.unit_file_state === 'enabled') return false
+    if (ctlFilterFav.value !== 'all' && ctlFavs.value.has(favKey(s.name)) !== (ctlFilterFav.value === 'fav')) return false
     return true
   })
   // 最近用过（主进程最近启动）的排最前；从未启动过的按 运行中 > 异常 > 其余，再按名称
@@ -121,12 +146,14 @@ const ctlFilteredServices = computed(() => {
   return list.sort((a, b) => lastUsed(b) - lastUsed(a) || rank(a) - rank(b) || a.name.localeCompare(b.name))
 })
 const ctlHasFilter = computed(
-  () => !!(ctlFilterKeyword.value.trim() || ctlFilterStatus.value !== 'all' || ctlFilterEnabled.value !== 'all'),
+  () => !!(ctlFilterKeyword.value.trim() || ctlFilterStatus.value !== 'all'
+           || ctlFilterEnabled.value !== 'all' || ctlFilterFav.value !== 'all'),
 )
 function clearCtlFilters() {
   ctlFilterKeyword.value = ''
   ctlFilterStatus.value = 'all'
   ctlFilterEnabled.value = 'all'
+  ctlFilterFav.value = 'all'
 }
 const ctlMetrics = ref(null)
 const ctlMetricsError = ref('')
@@ -292,6 +319,7 @@ onMounted(async () => {
       authStore.setCurrentHost(h.db_id)
     }
   } catch (e) { /* 无管理数据 */ }
+  loadFavs()
 })
 
 // 首次进入懒加载 + 1s 状态轮询 + 5s 指标轮询；离开 Tab 停止轮询

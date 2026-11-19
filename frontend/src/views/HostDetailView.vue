@@ -20,10 +20,6 @@
          横幅就在顶栏下面，跳 Tab 属于让人绕一圈回到原地 -->
     <div v-if="!sshOk" class="banner-danger">主机不可达（SSH 断开{{ engineDisplay && engineDisplay !== '未识别' ? `，${engineDisplay} 引擎状态未知` : '' }}）· 若已按空闲策略挂起/关机，用右上角【唤醒】发 WOL</div>
 
-    <!-- 挂起/唤醒分步时间线：顶栏有【挂起】【关机】【唤醒】按钮。浮窗钉右下角
-         （不占正文；任意 Tab 可见；30 分钟内的最近一段才露面，进行中末行转「等待下一步」脉冲） -->
-    <PowerFlowTimeline :host-id="props.id" :float="true" />
-
     <!-- 平级 Tab：监控 / 服务（?tab=service 可深链） -->
     <nav ref="tabsRef" class="tabs">
       <button v-for="t in visibleTabs" :key="t.key" :class="{ on: currentTab === t.key }" @click="switchTab(t.key)">{{ t.label }}</button>
@@ -244,7 +240,6 @@ import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs, ca
 import { chartTheme } from '../theme'
 import { useEngineCaps } from '../composables/useEngineCaps'
 import TopBar from '../components/TopBar.vue'
-import PowerFlowTimeline from '../components/PowerFlowTimeline.vue'
 import BarCard from '../components/BarCard.vue'
 import GpuPanel from '../components/GpuPanel.vue'
 import CpuPanel from '../components/CpuPanel.vue'

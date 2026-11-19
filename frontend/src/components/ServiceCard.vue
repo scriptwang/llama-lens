@@ -8,7 +8,14 @@
           <el-icon class="svc-rename" @click="$emit('rename', service)"><EditPen /></el-icon>
         </el-tooltip>
       </div>
-      <span class="svc-status">{{ statusText }}</span>
+      <span class="svc-head-right">
+        <el-tooltip :content="fav ? '取消收藏' : '收藏服务'" placement="top">
+          <el-icon class="svc-fav" :class="{ on: fav }" @click="$emit('fav', service)">
+            <StarFilled v-if="fav" /><Star v-else />
+          </el-icon>
+        </el-tooltip>
+        <span class="svc-status">{{ statusText }}</span>
+      </span>
     </div>
 
     <div class="svc-meta">
@@ -25,7 +32,12 @@
       <span title="主进程最近一次启动时间（systemd ExecMainStartTimestamp）">最近启动 {{ lastStartedText }}</span>
     </div>
     <div class="svc-path" :title="service.fragment_path">{{ service.fragment_path || '（无单元文件）' }}</div>
-    <div class="svc-cmd" :title="service.execstart">{{ service.execstart || '（未找到 ExecStart）' }}</div>
+    <div class="svc-cmd" :class="{ open: cmdOpen }" :title="service.execstart">{{ service.execstart || '（未找到 ExecStart）' }}</div>
+    <div class="cmd-tools">
+      <button class="cmd-tool" :title="service.execstart ? '复制 ExecStart 命令' : ''"
+              :disabled="!service.execstart" @click="copyCmd">{{ copied ? '已复制' : '复制命令' }}</button>
+      <button v-if="cmdLong" class="cmd-tool" @click="cmdOpen = !cmdOpen">{{ cmdOpen ? '收起 ▲' : '看全 ▼' }}</button>
+    </div>
 
     <div v-if="isActive && svcMetrics" class="svc-metrics">
       <span class="sm-item" title="进程启动以来 CPU 均值"><el-icon><Cpu /></el-icon>CPU {{ fmtPct(svcMetrics.cpu_percent) }}</span>
@@ -65,14 +77,41 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 
 const props = defineProps({
   service: Object,
+  fav: { type: Boolean, default: false },
   metrics: { type: Object, default: null },
   actionLoading: { type: String, default: '' },  // 当前进行中的动作（start/stop/restart/delete）
 })
-defineEmits(['action', 'edit', 'restore', 'logs', 'duplicate', 'rename', 'delete'])
+defineEmits(['action', 'edit', 'restore', 'logs', 'duplicate', 'rename', 'delete', 'fav'])
+
+const cmdOpen = ref(false)
+const copied = ref(false)
+const cmdLong = computed(() => (props.service.execstart || '').length > 110)
+
+// 复制 ExecStart：http（非 secure context）下 navigator.clipboard 不存在，退回 textarea+execCommand
+async function copyCmd() {
+  const text = props.service.execstart || ''
+  if (!text) return
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      ta.remove()
+    }
+    copied.value = true
+    setTimeout(() => (copied.value = false), 1500)
+  } catch (e) { /* 复制失败静默：块上本就有 title 全量兜底 */ }
+}
 
 const isActive = computed(() => props.service.active_state === 'active')
 // 停止仅在「已停止」时禁用：启动中/停止中/失败等非停止态都允许停止（如 auto-restart 循环中服务永远不是 active，仍需可停）

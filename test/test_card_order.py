@@ -61,3 +61,45 @@ def test_card_order_bad_json_falls_back_empty(client):
                        (saved,))
         else:
             db.execute("DELETE FROM settings WHERE key='card_order'")
+
+
+# ---- 服务收藏（用户点名入库）：GET/PUT /api/ui/service-favs ----
+
+def _get_favs(client):
+    r = client.get("/api/ui/service-favs", headers=_headers())
+    assert r.status_code == 200
+    return r.json()["data"]["favs"]
+
+
+def test_service_favs_roundtrip_dedupe_and_require_hash(client):
+    original = _get_favs(client)
+    try:
+        r = client.put("/api/ui/service-favs", headers=_headers(), json={"favs": [
+            "2080ai#strata-iq3-1p.service", "dev#llmlens.service",
+            "2080ai#strata-iq3-1p.service",   # 重复去重
+            "nohash",                          # 缺 # 的分段键拒收
+            "",
+        ]})
+        assert r.status_code == 200
+        assert r.json()["data"]["favs"] == ["2080ai#strata-iq3-1p.service", "dev#llmlens.service"]
+        assert _get_favs(client) == ["2080ai#strata-iq3-1p.service", "dev#llmlens.service"]
+        # UPSERT 覆盖：再次 PUT 不追加
+        client.put("/api/ui/service-favs", headers=_headers(), json={"favs": ["ai#x.service"]})
+        assert _get_favs(client) == ["ai#x.service"]
+    finally:
+        client.put("/api/ui/service-favs", json={"favs": original}, headers=_headers())
+
+
+def test_service_favs_bad_json_falls_back_empty(client):
+    row = db.query_one("SELECT value FROM settings WHERE key='service_favs'")
+    saved = row["value"] if row else None
+    db.execute("INSERT INTO settings(key, value) VALUES('service_favs', '{broken') "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    try:
+        assert _get_favs(client) == []
+    finally:
+        if saved is not None:
+            db.execute("INSERT INTO settings(key, value) VALUES('service_favs', ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (saved,))
+        else:
+            db.execute("DELETE FROM settings WHERE key='service_favs'")

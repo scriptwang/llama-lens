@@ -14,6 +14,7 @@ from .auth import get_current_user
 router = APIRouter(prefix="/api", tags=["ui"])
 
 CARD_ORDER_KEY = "card_order"
+SERVICE_FAVS_KEY = "service_favs"
 
 
 @router.get("/ui")
@@ -42,3 +43,34 @@ def save_card_order(req: CardOrderReq, user: str = Depends(get_current_user)):
                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                (CARD_ORDER_KEY, json.dumps(ids)))
     return ok({"order": ids})
+
+
+@router.get("/ui/service-favs")
+def get_service_favs(user: str = Depends(get_current_user)):
+    """服务收藏：元素是 "mid#unit名"，跨浏览器一致（用户点名入库）。"""
+    row = db.query_one("SELECT value FROM settings WHERE key=?", (SERVICE_FAVS_KEY,))
+    try:
+        favs = json.loads(row["value"]) if row else []
+    except (ValueError, TypeError):
+        favs = []
+    return ok({"favs": favs if isinstance(favs, list) else []})
+
+
+class ServiceFavsReq(BaseModel):
+    favs: List[str]
+
+
+@router.put("/ui/service-favs")
+def save_service_favs(req: ServiceFavsReq, user: str = Depends(get_current_user)):
+    seen, out = set(), []
+    for x in req.favs:
+        s = str(x).strip()
+        if s and "#" in s and s not in seen:
+            seen.add(s)
+            out.append(s)
+        if len(out) >= 500:
+            break
+    db.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (SERVICE_FAVS_KEY, json.dumps(out)))
+    return ok({"favs": out})
