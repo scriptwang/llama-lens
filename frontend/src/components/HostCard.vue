@@ -32,14 +32,14 @@
         <span class="gpu-temp mono" :class="tempClass(g.temp_c)"
               :title="'GPU 温度（warn 75° / danger 85°）'">{{ g.temp_c == null ? '—' : Math.round(g.temp_c) + '°C' }}</span>
         <span class="gpu-pw mono" :class="powerClass(g)" :title="powerTip(g)">{{ g.power_w == null ? '—' : Math.round(g.power_w) + 'W' }}</span>
-        <span class="gpu-mem mono faint" :title="'显存占用率'">{{ g.mem_pct === null ? '' : '显存 ' + Math.round(g.mem_pct) + '%' }}</span>
+        <span class="gpu-mem mono faint" :title="gpuMemTip(g)">{{ gpuMemText(g) }}</span>
       </div>
       <div v-if="!host.gpus.length" class="faint small">无 GPU 数据</div>
     </div>
 
     <div class="bottom mono">
-      <span>CPU <b :class="valClass(host.cpu_pct)">{{ host.cpu_pct === null ? '—' : Math.round(host.cpu_pct) + '%' }}</b></span>
-      <span>MEM <b :class="valClass(host.mem_pct)">{{ host.mem_pct === null ? '—' : Math.round(host.mem_pct) + '%' }}</b></span>
+      <span>CPU <b :class="valClass(host.cpu_pct)">{{ host.cpu_pct === null ? '—' : Math.round(host.cpu_pct) + '%' }}</b><i v-if="host.cpu_cores" class="lv-sub">{{ host.cpu_cores }}核</i></span>
+      <span>MEM <b :class="valClass(host.mem_pct)">{{ host.mem_pct === null ? '—' : Math.round(host.mem_pct) + '%' }}</b><i v-if="host.mem_total_mb" class="lv-sub">{{ fmtG(host.mem_used_mb) }}/{{ fmtG(host.mem_total_mb) }}</i></span>
       <span v-if="tokensPerDay !== null" class="eff" title="近 24h Token 产出">⚡ {{ fmtTokens(tokensPerDay) }}/天</span>
       <span v-if="!host.ssh_ok" class="lv-warn">SSH 断开</span>
       <span v-else-if="!host.online && host.engine_name === '未识别'" class="lv-muted"
@@ -122,6 +122,23 @@ function powerClass(g) {
   if (g.power_limit_w && g.power_w / g.power_limit_w >= 0.85) return 'lv-warn'
   return 'faint'
 }
+// 显存绝对量（二十六批，用户点单）：卡上有用/总就报绝对值，没有退回占用率
+function fmtG(mb) {
+  if (mb === null || mb === undefined) return '—'
+  const g = mb / 1024
+  return (g >= 100 ? Math.round(g) : g.toFixed(1)) + 'G'
+}
+function gpuMemText(g) {
+  if (g.mem_total_mb) return fmtG(g.mem_used_mb) + '/' + fmtG(g.mem_total_mb)
+  return g.mem_pct === null || g.mem_pct === undefined ? '' : '显存 ' + Math.round(g.mem_pct) + '%'
+}
+function gpuMemTip(g) {
+  if (g.mem_total_mb) {
+    const pct = g.mem_pct === null || g.mem_pct === undefined ? '' : `（${Math.round(g.mem_pct)}%）`
+    return `显存 已用 ${fmtG(g.mem_used_mb)} / 全卡 ${fmtG(g.mem_total_mb)}${pct}`
+  }
+  return '显存占用率'
+}
 </script>
 
 <style scoped>
@@ -170,6 +187,8 @@ function powerClass(g) {
 .unit { color: var(--text-dim); font-size: 11px; line-height: 1.4; }
 .prefill { color: #ffb454; }
 .pf-unit { opacity: 0.6; }
+/* 核数/内存总量小注：跟主数不抢视觉，一眼能扫到 */
+.lv-sub { font-style: normal; font-size: 10.5px; color: var(--text-faint); margin-left: 5px; }
 .muted { opacity: 0.45; }
 .spark { width: 130px; height: 30px; flex: 0 1 130px; min-width: 56px; } /* 空间不足先缩图，数字不重叠 */
 .gpus { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; min-height: 42px; } /* 恒留两行高：0/1/2 卡数不牵动卡高 */

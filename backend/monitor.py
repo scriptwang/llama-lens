@@ -420,6 +420,9 @@ class HostMonitor:
                 "temp_c": g.get("temp_c"),
                 "power_w": g.get("power_w"),
                 "power_limit_w": g.get("power_limit_w"),
+                # 显存绝对量（二十六批，用户点单「把关键信息展示一下」）：卡上显示 用/总
+                "mem_used_mb": g.get("mem_used_mb"),
+                "mem_total_mb": g.get("mem_total_mb"),
             })
         spark = downsample(self.ring_engine.window("gen_speed", 60, time.time()), 30)
         alerts = snap.get("alerts", [])
@@ -438,6 +441,10 @@ class HostMonitor:
             "speed_source": ll.get("speed_source", "api"),
             "gpus": gpus,
             "cpu_pct": (hm.get("cpu") or {}).get("usage_pct"),
+            # 核数与内存绝对量（二十六批）：主页卡展示「16核 · 53/63G」这类关键信息
+            "cpu_cores": (hm.get("cpu") or {}).get("cores"),
+            "mem_total_mb": mem.get("total_mb"),
+            "mem_used_mb": mem.get("used_mb"),
             "mem_pct": round(mem["used_mb"] / mem["total_mb"] * 100.0, 1) if mem.get("total_mb") else None,
             "speed_spark": [[t, v] for t, v in spark],
             "alerts": alerts,
