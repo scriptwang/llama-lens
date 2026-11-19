@@ -97,10 +97,11 @@ function initTerm() {
   // ---------------- tmux 滚轮：合成按键，不走鼠标 ----------------
   // 刻意不开 tmux mouse（2026-11-12 开过当晚撤回）：mouse on 会把左键拖拽整个
   // 喂给 tmux，xterm 选区形同虚设——高亮松手即消失、选中即复制失效。
-  // 滚轮 = C-b [ 进 copy-mode + PgUp/PgDn 翻页；停滚 800ms 自动 Esc 回壳，
-  // 不滚动时 arrow/历史键完全属于 shell。prefix 由后端 attach 时钉死 C-b（会话级）。
+  // 滚轮 = C-b [ 进 copy-mode + PgUp/PgDn 翻页。
+  // 2026-11-19 撤「停滚 800ms 自动 Esc」：用户上翻看 ps 输出，800ms 后面板代发
+  // Esc 强制弹回底部（用户原话「刷到中间后自己跳到尾巴上了」）。现在上翻视图
+  // 常驻；任何非滚动键 tmux 会自己退 copy-mode 并透传，面板只同步标记。
   let copyMode = false
-  let copyExit = 0
   let wheelAcc = 0
   term.attachCustomWheelEventHandler((ev) => {
     if (!props.tmuxName) return true // 无 tmux 的会话：走 xterm 自己的 5000 行回滚
@@ -113,10 +114,7 @@ function initTerm() {
       if (!copyMode) { term.input('\x02['); copyMode = true }
       term.input(down ? '\x1b[6~' : '\x1b[5~')
     }
-    clearTimeout(copyExit)
-    copyExit = setTimeout(() => {
-      if (copyMode) { term.input('\x1b'); copyMode = false }
-    }, 800)
+    // copy-mode 里翻到最底再往下滚，tmux 自身会退出回壳——同步标记即可
     return false
   })
   term.onKey(({ domEvent }) => {
@@ -124,7 +122,6 @@ function initTerm() {
     // 翻页/方向键视为滚动还在继续，不拆状态。
     if (!copyMode) return
     if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(domEvent.key)) return
-    clearTimeout(copyExit)
     copyMode = false
   })
   // 选中即复制（鼠标松开时）
