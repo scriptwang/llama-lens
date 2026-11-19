@@ -128,6 +128,8 @@ async function loadColInto(col) {
         col.sel = shown[idx]
         col.win = idx >= FP_COL_MAX ? Math.max(0, idx - FP_COL_MAX + 120) : 0
         fpShowSide(shown[idx], col.path)
+        // 高亮行可能在渲染窗深处：滚到当前列中部，让用户一眼看到文件在哪
+        nextTick(() => document.querySelector('.fp-col.cur .fp-row.sel')?.scrollIntoView({ block: 'center' }))
       } else {
         const e = col.entries.find((x) => x.name === flatJump.name)  // 被过滤挡住的：状态选中，不强挪窗
         if (e) { col.sel = e; fpShowSide(e, col.path) }
