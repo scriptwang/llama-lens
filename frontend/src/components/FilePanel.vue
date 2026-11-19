@@ -121,7 +121,8 @@ watch(() => props.dbId, () => { fpLoadFavs() }, { immediate: true })
 function fpOpen(e) {
   if (e.is_dir) { fpPath.value = fpJoin(fpPath.value, e.name); fpLoad() }
   // 符号链接直接 cat 多半拿到空文件或一坨垃圾，先给属性（含目标路径）
-  else if (isLinkOf(e)) fpProps(e)
+  else if (isLinkOf(e)) fpOpenLink(e)
+  else if (mediaKind(e)) fpPreviewOf(e)
   else fpDownload(e)
 }
 function fpUp() {
@@ -242,6 +243,60 @@ function fpDownload(e) {
   a.remove()
 }
 function tokenQS() { return encodeURIComponent(localStorage.getItem('llama_token') || '') }
+
+// ---------------- 媒体预览（2026-11-19 用户点单）：媒体文件单击开预览，
+// ←/→ 在当前目录媒体间切换，Esc 关；超大文件不自动加载只给下载 ----------------
+const MEDIA_KIND = { png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image',
+  avif: 'image', svg: 'image', ico: 'image',
+  mp4: 'video', webm: 'video', mov: 'video', mkv: 'video',
+  mp3: 'audio', wav: 'audio', flac: 'audio', ogg: 'audio', m4a: 'audio', opus: 'audio',
+  txt: 'text', md: 'text', log: 'text', json: 'text', yaml: 'text', yml: 'text', toml: 'text',
+  ini: 'text', conf: 'text', env: 'text', csv: 'text', tsv: 'text',
+  py: 'text', sh: 'text', bash: 'text', js: 'text', ts: 'text', css: 'text', vue: 'text',
+  html: 'text', xml: 'text', sql: 'text', c: 'text', h: 'text', cpp: 'text', go: 'text', rs: 'text' }
+const MEDIA_MAX = { image: 60 * 1024 * 1024, video: 400 * 1024 * 1024, audio: 400 * 1024 * 1024,
+  text: 2 * 1024 * 1024 }
+const TEXT_INLINE = 200000 // 正文超过 200KB 截断显示，全文走下载
+function mediaKind(e) {
+  if (!e || e.is_dir) return null // 链接名也按扩展名分媒体：下载/预览路由都跟随链接
+  const i = e.name.lastIndexOf('.')
+  return i < 0 ? null : (MEDIA_KIND[e.name.slice(i + 1).toLowerCase()] || null)
+}
+const fpPreview = ref(null) // { kind, entry, url, tooBig }
+const fpLbText = ref(null)  // { busy, text, truncated, error } —— 仅文本类
+const fpMediaList = computed(() => fpFilteredEntries.value.filter((x) => mediaKind(x)))
+const fpLbPos = computed(() => {
+  if (!fpPreview.value) return ''
+  const i = fpMediaList.value.findIndex((x) => x.name === fpPreview.value.entry.name)
+  return i >= 0 ? (i + 1) + ' / ' + fpMediaList.value.length : ''
+})
+function fpPreviewOf(e) {
+  const kind = mediaKind(e)
+  if (!kind) return
+  const path = fpJoin(fpPath.value, e.name)
+  const url = '/api/hosts/' + props.dbId + '/files/download?path=' + encodeURIComponent(path) + '&token=' + tokenQS()
+  fpPreview.value = { kind, entry: e, url, tooBig: (e.size || 0) > MEDIA_MAX[kind] }
+  fpLbText.value = null
+  if (kind !== 'text' || fpPreview.value.tooBig) return
+  const st = { busy: true, text: '', truncated: false, error: '' }
+  fpLbText.value = st // 回调只写自己那份 st：切换预览时旧请求迟到也不污染新灯箱
+  fetch(url).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text() })
+    .then((t) => {
+      st.text = t.length > TEXT_INLINE ? t.slice(0, TEXT_INLINE) : t
+      st.truncated = t.length > TEXT_INLINE
+      st.busy = false
+    })
+    .catch((err) => { st.error = String(err && err.message ? err.message : err); st.busy = false })
+}
+function fpPreviewStep(d) {
+  const cur = fpPreview.value
+  if (!cur) return
+  const list = fpMediaList.value
+  const i = list.findIndex((x) => x.name === cur.entry.name)
+  const j = (i < 0 ? (d > 0 ? -1 : 0) : i) + d
+  if (j < 0 || j >= list.length) return
+  fpPreviewOf(list[j])
+}
 
 async function fpArchive(e) {
   const p = e && e.name ? fpJoin(fpPath.value, e.name) : fpPath.value
@@ -386,7 +441,9 @@ const menuItems = computed(() => {
        { k: 'du', label: '计算目录大小' }]
     : isLinkOf(e)
       ? [{ k: 'props', label: '查看链接目标' }]
-      : [{ k: 'open', label: '下载' }]
+      : (mediaKind(e)
+        ? [{ k: 'preview', label: '预览' }, { k: 'open', label: '下载' }]
+        : [{ k: 'open', label: '下载' }])
   items.push({ k: 'rename', label: '重命名 / 移动' })
   items.push({ k: 'props', label: '属性' })
   items.push({ k: 'copyPath', label: '复制路径' })
@@ -411,6 +468,7 @@ async function runMenu(it) {
     case 'upload': pickFiles(e ? fpJoin(fpPath.value, e.name) : fpPath.value); break
     case 'archive': fpArchive(e); break
     case 'open': if (e) fpOpen(e); break
+    case 'preview': if (e) fpPreviewOf(e); break
     case 'download': if (e) fpDownload(e); break
     case 'du': if (e && e.is_dir) fpDu(e); else if (e) fpProps(e); break
     case 'rename': if (e) fpRename(e); break
@@ -425,7 +483,15 @@ async function copyText(t) {
   try { await navigator.clipboard.writeText(t); ElMessage.success('已复制路径') }
   catch { ElMessage.warning('浏览器不允许剪贴板写入，请手动复制') }
 }
-function onGlobalKey(ev) { if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false } }
+function onGlobalKey(ev) {
+  if (fpPreview.value) {
+    if (ev.key === 'Escape') fpPreview.value = null
+    else if (ev.key === 'ArrowLeft') fpPreviewStep(-1)
+    else if (ev.key === 'ArrowRight') fpPreviewStep(1)
+    return
+  }
+  if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false }
+}
 
 // ---------------- 列表自检：行距 / 每屏行数 ----------------
 // 现场出现过「同一份前端，别人一屏 24 行、你这里一屏 9 行」：行盒子被页面外的样式
@@ -837,8 +903,22 @@ function cnType(t) { return TYPE_CN[t] || t || '' }
 // 后端 listdir_attr 走的是 lstat：符号链接的 size 是「链接串长度」（bin→usr/bin = 7 B），
 // 直接显示会让人以为「这个文件只有 7 字节」。所以标记成链接，真实目标去属性里看。
 function isLinkOf(e) { return ((e.mode || 0) & 0o170000) === 0o120000 }
+async function fpOpenLink(e) {
+  // 符号链接跟随（2026-11-19 用户点名「链接也打不开」）：stat -L 查目标——
+  // 目录链接进入；媒体链接预览；其余下载。断链/无权限退回属性对话框。
+  const path = fpJoin(fpPath.value, e.name)
+  let info = null
+  try { info = await http.get(`/hosts/${props.dbId}/files/stat`, { params: { path, follow: 1 } }) } catch { /* 断链等 */ }
+  if (info && info.is_dir) { fpPath.value = path; fpLoad(); return }
+  if (info && info.type && info.type !== 'symbolic link' && info.type !== 'directory') {
+    const kind = mediaKind(e)
+    if (kind) fpPreviewOf(e); else fpDownload(e)
+    return
+  }
+  fpProps(e)
+}
 function rowTitle(e) {
-  if (isLinkOf(e)) return `${e.name}：符号链接（点开看目标）；大小列的字节数是链接串本身，不是内容`
+  if (isLinkOf(e)) return `${e.name}：符号链接（点开跟随目标）；大小列的字节数是链接串本身，不是内容`
   return `${e.name}（${e.is_dir ? '目录' : '文件'}，右键更多操作）`
 }
 function dirSizeText(e) {
@@ -995,6 +1075,32 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
               :disabled="!!it.sep" @click="it.sep ? null : runMenu(it)">{{ it.label }}</button>
     </div>
 
+    <!-- 媒体预览灯箱：图像单击即开（右键菜单也有「预览」），←/→ 切相邻媒体，Esc/点背景关 -->
+    <div v-if="fpPreview" class="fp-lightbox" @click.self="fpPreview = null">
+      <div class="fp-lb-bar">
+        <span class="fp-lb-name" :title="fpPreview.entry.name">{{ fpPreview.entry.name }}</span>
+        <span class="dim mono">{{ fmtSize(fpPreview.entry.size) }}<template v-if="fpLbPos"> · {{ fpLbPos }}</template></span>
+        <span class="fp-lb-nav">
+          <button class="fp-q" title="上一个（←）" @click="fpPreviewStep(-1)">‹</button>
+          <button class="fp-q" title="下一个（→）" @click="fpPreviewStep(1)">›</button>
+          <a class="fp-q" title="下载原文件" :href="fpPreview.url" :download="fpPreview.entry.name">⬇</a>
+          <button class="fp-q" title="关闭（Esc）" @click="fpPreview = null">✕</button>
+        </span>
+      </div>
+      <div class="fp-lb-body">
+        <div v-if="fpPreview.tooBig" class="fp-lb-big">文件过大（{{ fmtSize(fpPreview.entry.size) }}），未加载预览 · 用右上 ⬇ 下载</div>
+        <img v-else-if="fpPreview.kind === 'image'" :src="fpPreview.url" :alt="fpPreview.entry.name" />
+        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay />
+        <audio v-else-if="fpPreview.kind === 'audio'" :src="fpPreview.url" controls autoplay />
+        <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text">
+          <div v-if="fpLbText && fpLbText.busy" class="dim">加载中…</div>
+          <div v-else-if="fpLbText && fpLbText.error" class="fp-lb-big">加载失败：{{ fpLbText.error }} · 可用右上 ⬇ 下载</div>
+          <pre v-else-if="fpLbText" class="fp-lb-pre">{{ fpLbText.text }}<span v-if="fpLbText.truncated" class="dim">
+…（已截断至 200KB，全文用右上 ⬇ 下载）</span></pre>
+        </div>
+      </div>
+    </div>
+
     <!-- 属性对话框 -->
     <el-dialog v-model="detail.open" title="属性" width="520px" append-to-body>
       <div v-if="detail.busy" class="fp-d-busy">读取中…</div>
@@ -1122,4 +1228,24 @@ defineExpose({ reload: fpLoad, reset: fpReset, path: () => fpPath.value })
 .fav-path { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fav-del { opacity: .5; }
 .fav-del:hover { opacity: 1; }
+
+/* 媒体预览灯箱（z 高于右键菜单 3000） */
+.fp-lightbox { position: fixed; inset: 0; z-index: 3100; background: rgba(6, 8, 12, 0.88);
+  display: flex; flex-direction: column; }
+.fp-lb-bar { display: flex; align-items: center; gap: 14px; padding: 12px 18px; color: #dfe6f3; }
+.fp-lb-name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; max-width: 58vw; }
+.fp-lb-nav { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.fp-lb-nav .fp-q { font-size: 16px; color: inherit; text-decoration: none; }
+.fp-lb-body { flex: 1; display: flex; align-items: center; justify-content: center;
+  min-height: 0; padding: 0 28px 28px; }
+.fp-lb-body img { max-width: 94%; max-height: 100%; object-fit: contain; border-radius: 6px;
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.55); }
+.fp-lb-body video { max-width: 94%; max-height: 100%; border-radius: 6px; background: #000; }
+.fp-lb-body audio { width: min(560px, 90%); }
+.fp-lb-big { color: #aeb8ca; font-size: 14px; }
+.fp-lb-text { width: min(1100px, 94%); height: 100%; overflow: auto; background: #10131b;
+  border: 1px solid #2a3040; border-radius: 6px; padding: 14px 16px; }
+.fp-lb-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12.5px;
+  line-height: 1.55; color: #d5dce9; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 </style>

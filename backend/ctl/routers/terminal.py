@@ -435,9 +435,11 @@ _STAT_KEYS = ("type", "mode_octal", "mode_symbolic", "uid", "user", "gid", "grou
 _NANO_RE = re.compile(r"\.\d+")
 
 
-def _remote_stat(client, p: str):
-    """文件属性。优先远端 stat（带用户名/符号链接目标/ctime），缺 stat 时退回 SFTP。"""
-    code, out, _err = exec_cmd(client, f"stat -c '{_STAT_FMT}' -- {shlex.quote(p)}", timeout=10)
+def _remote_stat(client, p: str, follow: bool = False):
+    """文件属性。优先远端 stat（带用户名/符号链接目标/ctime），缺 stat 时退回 SFTP。
+    follow=True 用 stat -L 跟随符号链接拿**目标**类型（点开链接进目录要用）。"""
+    flag = "-L " if follow else ""
+    code, out, _err = exec_cmd(client, f"stat {flag}-c '{_STAT_FMT}' -- {shlex.quote(p)}", timeout=10)
     line = (out or "").strip("\n")
     if code == 0 and line:
         parts = line.split("\t")
@@ -485,12 +487,12 @@ def _disposition(filename: str) -> str:
 
 
 @router.get("/{host_id}/files/stat")
-def file_stat(host_id: int, path: str, user: str = Depends(get_current_user)):
+def file_stat(host_id: int, path: str, follow: int = 0, user: str = Depends(get_current_user)):
     p = _norm_path(path)
     row = get_host_row(host_id)
     client = pool.checkout(host_to_conn_dict(row))
     try:
-        info = _remote_stat(client, p)
+        info = _remote_stat(client, p, follow=bool(follow))
         if info is None:
             raise ApiError(FILE_NOT_FOUND, f"不存在：{p}")
         return ok(info)
