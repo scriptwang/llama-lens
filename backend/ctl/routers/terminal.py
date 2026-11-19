@@ -519,6 +519,47 @@ def file_du(host_id: int, path: str, user: str = Depends(get_current_user)):
             pass
 
 
+@router.get("/{host_id}/files/flatten")
+def files_flatten(host_id: int, path: str, limit: int = 400,
+                  user: str = Depends(get_current_user)):
+    """穿透文件夹：目录下全部文件（含子目录）按 mtime 降序拉平。
+    远端 find+sort 截断，只回 top N——几万条目录不过网。独立连接防占命令池。"""
+    p = _norm_path(path)
+    lim = max(1, min(int(limit or 400), 2000))
+    row = get_host_row(host_id)
+    client = pool.create_client(host_to_conn_dict(row))
+    try:
+        cmd = (f"find {shlex.quote(p)} -type f -printf '%T@\\t%s\\t%m\\t%P\\n' 2>/dev/null"
+               f" | sort -rn | head -n {lim}")
+        _code, out, _err = exec_cmd(client, cmd, timeout=25)
+        items = []
+        for line in (out or "").splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            try:
+                mt = float(parts[0])
+                md = int(parts[2], 8)
+            except ValueError:
+                continue
+            items.append({"rel": parts[3],
+                          "size": int(parts[1]) if parts[1].isdigit() else 0,
+                          "mtime": mt, "mode": md})
+        if not items:
+            # find 把错误吞进 /dev/null：空结果必须回查是目录不存在还是真没文件
+            info = _remote_stat(client, p)
+            if info is None:
+                raise ApiError(FILE_NOT_FOUND, f"目录不存在或不可读：{p}")
+            if not info["is_dir"]:
+                raise ApiError(VALIDATION_FAILED, f"不是目录：{p}")
+        return ok({"path": p, "items": items, "limit": lim})
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 @router.get("/{host_id}/files/archive")
 def download_archive(host_id: int, path: str, token: Optional[str] = None,
                      user: str = Depends(get_current_user)):

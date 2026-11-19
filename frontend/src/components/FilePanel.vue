@@ -119,6 +119,21 @@ async function loadColInto(col) {
     if (col._seq !== seq) return                    // 列已被重建，旧响应作废
     col.entries = data.entries || []
     if (col.sel) col.sel = col.entries.find((e) => e.name === col.sel.name) || null
+    if (flatJump && fpCols.value[fpCols.value.length - 1] === col) {
+      // 索引必须在 colShown 结果上算——渲染 slice 的是它（zh-CN locale 排序+隐藏过滤），
+      // col.entries 是后端 Python 排序，两个顺序不同源会把渲染窗锚错（2026-11-19 实测踩中）
+      const shown = colShown(col, true)
+      const idx = shown.findIndex((x) => x.name === flatJump.name)
+      if (idx >= 0) {
+        col.sel = shown[idx]
+        col.win = idx >= FP_COL_MAX ? Math.max(0, idx - FP_COL_MAX + 120) : 0
+        fpShowSide(shown[idx], col.path)
+      } else {
+        const e = col.entries.find((x) => x.name === flatJump.name)  // 被过滤挡住的：状态选中，不强挪窗
+        if (e) { col.sel = e; fpShowSide(e, col.path) }
+      }
+      flatJump = null
+    }
   } catch {
     if (col._seq === seq) col.err = '读取失败（不存在或无权限）'
   } finally {
@@ -135,6 +150,7 @@ function fpGoCols(path) {
     cols.push({ path: i === 0 ? '/' : '/' + segs.slice(0, i).join('/'), entries: [], loading: true, err: '', sel: null })
   }
   for (let i = 0; i < segs.length; i++) cols[i].sel = { name: segs[i], is_dir: true }
+  flatJump = null
   fpCols.value = cols
   fpPath.value = p
   fpActiveCol.value = cols.length - 1
@@ -143,6 +159,61 @@ function fpGoCols(path) {
   fpCols.value.forEach((c) => { loadColInto(c) })
 }
 function fpReloadLast() { loadColInto(lastCol.value) }
+
+// ---------------- 穿透文件夹（flatten）----------------
+// 当前目录连子目录全部文件拉平一张表，默认最新在前——「看看当前目录下最新的文件是什么」一问到底。
+const fpFlat = ref(false)
+const fpFlatData = ref({ path: '', items: [], limit: 400 })
+const fpFlatBusy = ref(false)
+const fpFlatErr = ref('')
+const fpFlatSort = ref('time')   // time | size | rel
+const fpFlatAsc = ref(false)     // 默认时间降序＝最新在前
+const fpFlatSel = ref('')        // rel 即选中键
+let flatSeq = 0
+let flatJump = null              // 双击跳转后待选中的文件
+function fpToggleFlat() {
+  fpFlat.value = !fpFlat.value
+  if (fpFlat.value) fpLoadFlat()
+  else { fpFlatData.value = { path: '', items: [], limit: 400 }; fpFlatSel.value = ''; flatJump = null }
+}
+async function fpLoadFlat() {
+  if (!props.dbId) return
+  const seq = ++flatSeq
+  fpFlatBusy.value = true
+  fpFlatErr.value = ''
+  try {
+    const data = await http.get(`/hosts/${props.dbId}/files/flatten`, { params: { path: fpPath.value }, timeout: 30000 })
+    if (seq !== flatSeq || !fpFlat.value) return   // 期间切了路径/关了模式，旧响应作废
+    fpFlatData.value = { path: data.path || fpPath.value, items: data.items || [], limit: data.limit || 400 }
+  } catch { if (seq === flatSeq) fpFlatErr.value = '穿透读取失败（目录不可读或耗时过长）' }
+  finally { if (seq === flatSeq) fpFlatBusy.value = false }
+}
+const fpFlatSorted = computed(() => {
+  const it = fpFlatData.value.items.slice()
+  const dir = fpFlatAsc.value ? 1 : -1
+  if (fpFlatSort.value === 'size') it.sort((a, b) => (a.size - b.size) * dir)
+  else if (fpFlatSort.value === 'rel') it.sort((a, b) => a.rel.localeCompare(b.rel) * dir)
+  else it.sort((a, b) => (a.mtime - b.mtime) * dir)
+  return it
+})
+function fpFlatSortBy(k) {
+  if (fpFlatSort.value === k) fpFlatAsc.value = !fpFlatAsc.value
+  else { fpFlatSort.value = k; fpFlatAsc.value = (k === 'rel') }  // 大小/时间首点降序（大/新在前），名称首点升序
+}
+function dirOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? '' : rel.slice(0, i) + '/' }
+function baseOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? rel : rel.slice(i + 1) }
+function fpFlatPick(row) {
+  fpFlatSel.value = row.rel
+  const base = dirOf(row.rel) ? fpJoin(fpFlatData.value.path, dirOf(row.rel)) : fpFlatData.value.path
+  fpShowSide({ name: baseOf(row.rel), is_dir: false, size: row.size, mtime: row.mtime, mode: row.mode }, base)
+}
+function fpFlatOpen(row) {
+  // 双击＝退出拉平、跳到该文件所在列并选中预览——从「哪个最新」无缝接回「它在哪」
+  const base = dirOf(row.rel) ? fpJoin(fpFlatData.value.path, dirOf(row.rel)) : fpFlatData.value.path
+  fpFlat.value = false
+  fpGoCols(base)
+  flatJump = { name: baseOf(row.rel) }
+}
 watch([() => props.dbId, () => props.active], ([id, act]) => {
   if (id && act) fpGoCols(fpPath.value)
 }, { immediate: true })
@@ -625,6 +696,11 @@ function onGlobalKey(ev) {
     if (ev.key === 'Escape') fpPreview.value = null
     else if (ev.key === 'ArrowLeft') fpPreviewStep(-1)
     else if (ev.key === 'ArrowRight') fpPreviewStep(1)
+    return
+  }
+  if (fpFlat.value) {
+    // 拉平模式：列视图隐藏中，列导航键让路；Esc 退出拉平
+    if (ev.key === 'Escape') { ev.stopPropagation(); fpToggleFlat() }
     return
   }
   if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false; return }
@@ -1142,6 +1218,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <el-button size="small" @click="fpMkdir">新建目录</el-button>
       <el-button size="small" @click="fpArchive(null)">打包当前目录</el-button>
       <el-button size="small" @click="fpReloadLast">刷新列</el-button>
+      <el-button size="small" :type="fpFlat ? 'primary' : 'default'" :plain="fpFlat"
+                 title="把当前目录（含子目录）的全部文件拉平成一张表，默认按修改时间最新在前" @click="fpToggleFlat">穿透文件夹</el-button>
       <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
     </div>
     <div v-if="fpUploading > 0" class="fp-up-progress">
@@ -1151,11 +1229,35 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 
     <!-- Finder 列视图：点目录向右开列；单击文件右栏就地预览；双击/Enter 打开，空格全屏 -->
     <div class="fp-main">
-      <div class="fp-cols" ref="listEl">
+      <div v-if="fpFlat" class="fp-flat">
+        <div class="fp-flat-head">
+          <span class="fp-flat-title" :title="fpFlatData.path">穿透 · {{ fpFlatData.path }}</span>
+          <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'rel' }" @click="fpFlatSortBy('rel')">名称{{ fpFlatSort === 'rel' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
+          <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'size' }" @click="fpFlatSortBy('size')">大小{{ fpFlatSort === 'size' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
+          <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'time' }" @click="fpFlatSortBy('time')">修改{{ fpFlatSort === 'time' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
+          <span class="fp-flat-sp" />
+          <span v-if="!fpFlatBusy" class="fp-flat-count">共 {{ fpFlatData.items.length }} 个文件</span>
+          <el-button size="small" text :loading="fpFlatBusy" @click="fpLoadFlat">重新拉平</el-button>
+        </div>
+        <div v-if="fpFlatBusy && !fpFlatData.items.length" class="fp-col-note dim">正在穿透目录（深目录需数秒，按时间取最新前 {{ fpFlatData.limit }} 条）…</div>
+        <div v-if="fpFlatErr" class="fp-empty">{{ fpFlatErr }}</div>
+        <div class="fp-flat-list">
+          <div v-for="r in fpFlatSorted" :key="r.rel" class="fp-flat-row" :class="{ sel: fpFlatSel === r.rel }"
+               :title="dirOf(fpFlatData.path) + dirOf(r.rel) + baseOf(r.rel)" @click="fpFlatPick(r)" @dblclick="fpFlatOpen(r)">
+            <span class="fp-flat-nm"><i class="fp-flat-dir">{{ dirOf(r.rel) }}</i><b class="fp-flat-base">{{ baseOf(r.rel) }}</b></span>
+            <span class="fp-flat-size">{{ fmtSize(r.size) }}</span>
+            <span class="fp-flat-time">{{ fmtTime(r.mtime) }}</span>
+          </div>
+        </div>
+        <div v-if="!fpFlatBusy && fpFlatData.items.length >= fpFlatData.limit" class="fp-col-note dim">
+          仅显示按{{ fpFlatSort === 'time' ? '修改时间' : fpFlatSort === 'size' ? '大小' : '名称' }}排序的前 {{ fpFlatData.limit }} 条；进入子目录再穿透可缩小范围
+        </div>
+      </div>
+      <div v-else class="fp-cols" ref="listEl">
         <div v-for="(col, ci) in fpCols" :key="col.path" class="fp-col" :class="{ cur: ci === fpActiveCol }">
           <div class="fp-col-scroll">
             <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
-            <div v-for="e in colShown(col, ci === fpCols.length - 1).slice(0, FP_COL_MAX)" :key="e.name" class="fp-row"
+            <div v-for="e in colShown(col, ci === fpCols.length - 1).slice(col.win || 0, (col.win || 0) + FP_COL_MAX)" :key="e.name" class="fp-row"
                  :class="{ dir: e.is_dir, link: isLinkOf(e), sel: col.sel && col.sel.name === e.name }"
                  :title="rowTitle(e)" @click="fpPick(ci, e)" @dblclick="fpActivate(ci, e)"
                  @contextmenu.stop.prevent="openMenu($event, e, col.path)">
@@ -1398,12 +1500,33 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-resizer { flex: 0 0 6px; cursor: col-resize; background: transparent;
   border-left: 1px solid var(--lc-border, #eee); }
 .fp-resizer:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 40%, transparent); }
+/* 穿透文件夹（flatten）面板：替换列区，预览窗照常 */
+.fp-flat { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.fp-flat-head { display: flex; align-items: center; gap: 10px; padding: 5px 12px; font-size: 12px;
+  border-bottom: 1px solid var(--lc-border, #eee); }
+.fp-flat-title { color: var(--lc-text-muted, #888); max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fp-flat-sort { border: none; background: transparent; color: inherit; cursor: pointer; font-size: 12px;
+  padding: 2px 7px; border-radius: 4px; }
+.fp-flat-sort:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
+.fp-flat-sort.on { color: var(--lc-primary, #409eff); font-weight: 600; }
+.fp-flat-sp { flex: 1; }
+.fp-flat-count { color: var(--lc-text-muted, #888); font-size: 11.5px; }
+.fp-flat-list { flex: 1; overflow: auto; }
+.fp-flat-row { display: flex; align-items: center; gap: 14px; height: 27px; padding: 0 12px; cursor: pointer; font-size: 12.5px; }
+.fp-flat-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 9%, transparent); }
+.fp-flat-row.sel { background: color-mix(in srgb, var(--lc-primary, #409eff) 24%, transparent);
+  box-shadow: inset 2px 0 0 var(--lc-primary, #409eff); }
+.fp-flat-nm { flex: 1; min-width: 0; display: flex; overflow: hidden; white-space: nowrap; }
+.fp-flat-dir { font-style: normal; color: var(--lc-text-muted, #888); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fp-flat-base { font-weight: 400; white-space: nowrap; flex-shrink: 0; }
+.fp-flat-size { flex: 0 0 84px; text-align: right; font-variant-numeric: tabular-nums; }
+.fp-flat-time { flex: 0 0 120px; color: var(--lc-text-muted, #888); font-variant-numeric: tabular-nums; }
 .fp-side-empty { margin: auto; text-align: center; line-height: 1.9; }
 .fp-side-name { font-weight: 600; font-size: 13px; word-break: break-all; }
 .fp-side-meta { font-size: 11px; }
 .fp-side-imgwrap { cursor: zoom-in; text-align: center; }
 .fp-side img { max-width: 100%; max-height: min(64vh, 640px); border-radius: 6px; object-fit: contain; }
-.fp-side video { width: 100%; border-radius: 6px; background: #000; }
+.fp-side video { width: 100%; max-height: min(64vh, 640px); border-radius: 6px; background: #000; } /* 竖屏视频不加 max-height 会按宽度等比撑到窗格外（2026-11-19 用户红框：展示不完整） */
 .fp-side audio { width: 100%; }
 .fp-side-text { border: 1px solid var(--lc-border, #eee); border-radius: 6px; padding: 10px; max-height: 62vh; overflow: auto; }
 .fp-side-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
