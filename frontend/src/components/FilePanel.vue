@@ -64,6 +64,7 @@ function loadPrefs() {
     if (typeof p.mdView === 'boolean') fpMdView.value = p.mdView
     if (typeof p.drawerH === 'number') fpDrawerH.value = Math.min(560, Math.max(120, p.drawerH))
     if (typeof p.lbWrap === 'boolean') lbWrap.value = p.lbWrap
+    if (p.tocOn === false) tocOn.value = false
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
@@ -71,7 +72,7 @@ function savePrefs() {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
       showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
-      mdView: fpMdView.value, drawerH: fpDrawerH.value, lbWrap: lbWrap.value,
+      mdView: fpMdView.value, drawerH: fpDrawerH.value, lbWrap: lbWrap.value, tocOn: tocOn.value,
     }))
   } catch { /* 忽略 */ }
 }
@@ -511,6 +512,8 @@ const lbZoom = ref(1)
 const lbPan = ref({ x: 0, y: 0 })
 let lbBgDown = false
 watch(lbWrap, savePrefs)   // 必须跟在声明后：早于 const 就 TDZ（31批同款坑）
+const tocOn = ref(true)          // md 目录显隐（prefs 持久）
+watch(tocOn, savePrefs)
 const fpLbText = ref(null)  // { busy, text, truncated, error } —— 仅文本类
 const fpMediaList = computed(() => {
   // ←/→ 的媒体序列 = 预览所在那一列的媒体（不是「最后一列」：从旧列放大也能切）
@@ -736,6 +739,47 @@ function lbContextMenu(ev) {
 }
 function closeLbMenu() { lbMenu.open = false }
 function lbMenuCopySel() { closeLbMenu(); copyText(lbMenu.sel) }
+// ---------------- md 渲染目录（侧窗与灯箱共用引擎）----------------
+// 渲染后 DOM 后处理：mdlite 的标题是 .md-h1..6 div，取 1–4 级建目；id 现场盖，不改 mdlite
+const mdToc = { side: reactive({ items: [], cur: '', collapsed: {} }), lb: reactive({ items: [], cur: '', collapsed: {} }) }
+function tocBuild(root, store, key) {
+  if (!root) { store.items = []; store.cur = ''; return }
+  const hs = [...root.querySelectorAll('.md-h1,.md-h2,.md-h3,.md-h4')]
+  store.items = hs.map((el, i) => {
+    el.id = 'mtoh-' + key + '-' + i
+    return { id: el.id, lvl: +(el.className.match(/md-h(\d)/) || [0, 4])[1], text: (el.textContent || '').trim().slice(0, 60) }
+  })
+  store.collapsed = {}; store.cur = store.items[0] ? store.items[0].id : ''
+}
+function tocShow(store) {  // 折叠：某项被收 → 其后连续更深级全部隐藏，直到同级或更浅
+  const items = store.items; const res = []; let hideLvl = null
+  for (let i = 0; i < items.length; i++) {
+    const x = items[i]
+    if (hideLvl != null && x.lvl > hideLvl) { res.push({ ...x, hidden: true, kids: false }); continue }
+    hideLvl = null
+    const kids = i + 1 < items.length && items[i + 1].lvl > x.lvl
+    if (kids && store.collapsed[x.id]) hideLvl = x.lvl
+    res.push({ ...x, hidden: false, kids })
+  }
+  return res
+}
+const lbTocShow = computed(() => tocShow(mdToc.lb))
+const sideTocShow = computed(() => tocShow(mdToc.side))
+function tocJump(store, it) { const el = document.getElementById(it.id); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+function tocScroll(root, store) {
+  if (!root || !store.items.length) return
+  const top = root.getBoundingClientRect().top
+  let cur = store.items[0].id
+  for (const it of store.items) {
+    const el = document.getElementById(it.id)
+    if (el && el.getBoundingClientRect().top <= top + 80) cur = it.id; else break
+  }
+  store.cur = cur
+}
+const lbTocScroll = () => tocScroll(document.querySelector('.fp-lb-text'), mdToc.lb)
+const sideTocScroll = () => tocScroll(document.querySelector('.fp-side-text'), mdToc.side)
+watch([fpLbMdHtml, fpMdView, () => fpPreview.value?.entry?.name], () => nextTick(() => tocBuild(document.querySelector('.fp-md-lb'), mdToc.lb, 'lb')))
+watch([fpSideMdHtml, fpMdView, () => fpSideEntry.value?.entry?.name], () => nextTick(() => tocBuild(document.querySelector('.fp-side .fp-md'), mdToc.side, 'sd')))
 
 async function fpArchive(e, base) {
   const root = base || fpPath.value
@@ -1619,14 +1663,25 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           </div>
           <video v-else-if="sideKind === 'video'" :src="sideUrl" controls muted />
           <audio v-else-if="sideKind === 'audio'" :src="sideUrl" controls />
-          <div v-else-if="sideKind === 'text'" class="fp-side-text">
+          <div v-else-if="sideKind === 'text'" class="fp-side-text" @scroll.passive="sideTocScroll">
             <div v-if="fpSideText && fpSideText.busy" class="dim">读取中…</div>
             <div v-else-if="fpSideText && fpSideText.error" class="dim">读取失败：{{ fpSideText.error }}</div>
             <template v-else-if="fpSideText">
               <div v-if="fpSideIsMd" class="fp-mdseg">
                 <button :class="{ on: fpMdView }" @click="fpMdView = true">渲染</button>
                 <button :class="{ on: !fpMdView }" @click="fpMdView = false">源码</button>
+                <button v-if="fpMdView" :class="{ on: tocOn }" title="目录显示/隐藏" @click="tocOn = !tocOn">☰</button>
               </div>
+              <nav v-if="fpSideIsMd && fpMdView && tocOn && sideTocShow.length > 1" class="fp-toc">
+                <div v-for="it in sideTocShow" :key="it.id" v-show="!it.hidden"
+                     class="fp-toc-it" :class="{ cur: mdToc.side.cur === it.id }"
+                     :style="{ paddingLeft: (it.lvl - 1) * 12 + 6 + 'px' }" @click="tocJump(mdToc.side, it)">
+                  <span v-if="it.kids" class="fp-toc-ar" :class="{ col: mdToc.side.collapsed[it.id] }"
+                        @click.stop="mdToc.side.collapsed[it.id] = !mdToc.side.collapsed[it.id]">▾</span>
+                  <span v-else class="fp-toc-ar-ph"></span>
+                  <span class="fp-toc-tx" :title="it.text">{{ it.text }}</span>
+                </div>
+              </nav>
               <div v-if="fpSideIsMd && fpMdView" class="fp-md" v-html="fpSideMdHtml"></div>
               <pre v-else class="fp-side-pre" v-html="fpSideHtml"></pre>
             </template>
@@ -1706,6 +1761,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <span v-if="fpLbIsMd" class="fp-mdseg">
           <button :class="{ on: fpMdView }" @click="fpMdView = true">渲染</button>
           <button :class="{ on: !fpMdView }" @click="fpMdView = false">源码</button>
+          <button v-if="fpMdView" :class="{ on: tocOn }" title="目录显示/隐藏" @click="tocOn = !tocOn">☰</button>
         </span>
         <span class="fp-lb-ops">
           <button class="fp-q" :class="{ on: lbStarred }" :title="lbStarred ? '取消收藏' : '收藏（★）'" @click="lbStar">★</button>
@@ -1729,11 +1785,23 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
              @mousedown="lbDragStart" @mousemove="lbDragMove" @mouseup="lbDragEnd" @mouseleave="lbDragEnd" />
         <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay @loadedmetadata="lbApplyRate" />
         <audio v-else-if="fpPreview.kind === 'audio'" :src="fpPreview.url" controls autoplay @loadedmetadata="lbApplyRate" />
-        <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text">
+        <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text" :class="{ 'md-flex': !!fpLbText && fpLbIsMd && fpMdView }" @scroll.passive="lbTocScroll">
           <div v-if="fpLbText && fpLbText.busy" class="dim">加载中…</div>
           <div v-else-if="fpLbText && fpLbText.error" class="fp-lb-big">加载失败：{{ fpLbText.error }} · 可用右上 ⬇ 下载</div>
-          <div v-else-if="fpLbText && fpLbIsMd && fpMdView" class="fp-md fp-md-lb" v-html="fpLbMdHtml"></div>
-          <pre v-else-if="fpLbText" class="fp-lb-pre" :class="{ nowrap: !lbWrap }" v-html="fpLbHtml"></pre>
+          <template v-else-if="fpLbText">
+            <nav v-if="fpLbIsMd && fpMdView && tocOn && lbTocShow.length > 1" class="fp-toc">
+              <div v-for="it in lbTocShow" :key="it.id" v-show="!it.hidden"
+                   class="fp-toc-it" :class="{ cur: mdToc.lb.cur === it.id }"
+                   :style="{ paddingLeft: (it.lvl - 1) * 12 + 6 + 'px' }" @click="tocJump(mdToc.lb, it)">
+                <span v-if="it.kids" class="fp-toc-ar" :class="{ col: mdToc.lb.collapsed[it.id] }"
+                      @click.stop="mdToc.lb.collapsed[it.id] = !mdToc.lb.collapsed[it.id]">▾</span>
+                <span v-else class="fp-toc-ar-ph"></span>
+                <span class="fp-toc-tx" :title="it.text">{{ it.text }}</span>
+              </div>
+            </nav>
+            <div v-if="fpLbIsMd && fpMdView" class="fp-md fp-md-lb" v-html="fpLbMdHtml"></div>
+            <pre v-else class="fp-lb-pre" :class="{ nowrap: !lbWrap }" v-html="fpLbHtml"></pre>
+          </template>
         </div>
       </div>
       <div v-if="lbMenu.open" class="fcm fcm-lb" :style="{ left: lbMenu.x + 'px', top: lbMenu.y + 'px' }" @click.stop @mousedown.stop>
@@ -2033,4 +2101,18 @@ a.fcm-item { text-decoration: none; }
 :deep(.fp-md hr) { border: none; border-top: 1px solid var(--lc-border, #3a4150); margin: 12px 0; }
 :deep(.fp-md a) { color: var(--lc-primary, #4d9fff); }
 .fp-md-lb { max-width: 860px; margin: 0 auto; padding: 26px 10px 70px; }
+/* md 目录：灯箱=左侧 sticky 列；侧窗=顶部黏附块（窄，自带滚动） */
+.fp-lb-text.md-flex { display: flex; gap: 14px; align-items: flex-start; }
+.fp-lb-text.md-flex .fp-md-lb { flex: 1; min-width: 0; margin: 0 auto; }
+.fp-toc { flex: 0 0 216px; position: sticky; top: 0; align-self: flex-start; max-height: 100%; overflow: auto;
+  background: #0d1017; border: 1px solid #2a3040; border-radius: 6px; padding: 8px 4px; font-size: 12px; }
+.fp-side .fp-toc { flex: 0 0 auto; top: 0; max-height: 38vh; }
+.fp-toc-it { display: flex; align-items: center; gap: 3px; padding: 3px 4px; border-radius: 4px; cursor: pointer;
+  color: var(--lc-text-muted, #9aa3b2); }
+.fp-toc-it:hover { background: rgba(110, 160, 255, 0.10); color: var(--lc-text, #cfd4dd); }
+.fp-toc-it.cur { color: var(--lc-primary, #4d9fff); }
+.fp-toc-ar { flex: 0 0 12px; width: 12px; text-align: center; font-size: 10px; cursor: pointer; transition: transform .15s; }
+.fp-toc-ar.col { transform: rotate(-90deg); }
+.fp-toc-ar-ph { flex: 0 0 12px; }
+.fp-toc-tx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
