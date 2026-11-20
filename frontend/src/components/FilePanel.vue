@@ -1447,7 +1447,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-else class="dim">此类型不提供内联预览</div>
           <div class="fp-side-info">
             <div><i>类型</i><span>{{ fpSideEntry.entry.is_dir ? '目录' : (isLinkOf(fpSideEntry.entry) ? '符号链接' : (sideKind || '文件')) }}</span></div>
-            <div v-if="!fpSideEntry.entry.is_dir"><i>大小</i><span class="mono">{{ fmtSize(fpSideEntry.entry.size) }}</span></div>
+            <div v-if="!fpSideEntry.entry.is_dir"><i>大小</i><span class="mono">{{ fmtSize(fpSideEntry.entry.size) }}<template v-if="fpSideStat && fpSideStat.data && fpSideStat.data.size != null">（{{ fpSideStat.data.size.toLocaleString() }} B）</template></span></div>
             <div v-if="fpSideEntry.entry.mtime"><i>修改</i><span class="mono">{{ fmtTime(fpSideEntry.entry.mtime) }}</span></div>
             <template v-if="!(fpSideStat && fpSideStat.data)">
               <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
@@ -1462,7 +1462,6 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             </span></div>
             <div v-if="fpSideEntry.entry.link_target"><i>指向</i><span class="mono" style="word-break:break-all">{{ fpSideEntry.entry.link_target }}</span></div>
             <template v-if="fpSideStat && fpSideStat.data">
-              <div v-if="!fpSideEntry.entry.is_dir"><i>字节</i><span class="mono">{{ (fpSideStat.data.size || 0).toLocaleString() }} B</span></div>
               <div v-if="fpSideStat.data.atime"><i>访问</i><span class="mono">{{ fpSideStat.data.atime }}</span></div>
               <div v-if="fpSideStat.data.ctime"><i>变更</i><span class="mono">{{ fpSideStat.data.ctime }}</span></div>
               <div v-if="fpSideStat.data.mode_symbolic"><i>权限</i><span class="mono">{{ fpSideStat.data.mode_symbolic }} ({{ fpSideStat.data.mode_octal }})</span></div>
