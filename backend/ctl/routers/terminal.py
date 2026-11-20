@@ -5,6 +5,7 @@
 - 终端与文件管理都使用主机管理里配置的 SSH 用户登录。
 """
 import asyncio
+import io
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 
 from .. import database as db
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from ..errors import ApiError, FILE_NOT_FOUND, VALIDATION_FAILED, ok
@@ -764,6 +765,145 @@ def chmod_file(host_id: int, req: ChmodReq, user: str = Depends(get_current_user
         return ok({"path": p, "mode": mode})
     finally:
         pool.checkin(client)
+
+
+# ---------------- 媒体缩略图（列视图小图） ----------------
+# 磁盘缓存：key=host+path哈希+mtime+size，文件变→key 变→自然失效；浏览器 Cache-Control 7 天配合 URL 的 v=mtime。
+# 图片=PIL 缩 128；视频=优先远端 ffmpeg 抽首帧（ai 实测 0.4s），远端无 ffmpeg 退本机 ffmpeg+SFTP 头 16MB（moov 在尾的文件会失败→前端降级占位）。
+# 走 create_client 不占命令池：生成可能秒级，占池会卡监控轮询（download 同理）。
+
+_THUMB_IMG = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "tiff", "ico"}
+_THUMB_VID = {"mp4", "webm", "mov", "mkv"}
+_THUMB_IMG_MAX = 32 * 1024 * 1024
+_THUMB_HEAD_MAX = 16 * 1024 * 1024
+_THUMB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), ".cache", "thumbs")
+_THUMB_KEEP = 6000   # 缓存文件数上限，超了按 mtime 清最旧
+
+def _thumb_prune():
+    try:
+        names = os.listdir(_THUMB_DIR)
+        if len(names) <= _THUMB_KEEP:
+            return
+        named = [(os.path.getmtime(os.path.join(_THUMB_DIR, n)), n) for n in names]
+        named.sort()
+        for _, n in named[:len(names) - _THUMB_KEEP]:
+            try:
+                os.remove(os.path.join(_THUMB_DIR, n))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+def _remote_ffmpeg_frame(client, path):
+    q = shlex.quote(path)
+    cmd = (f"ffmpeg -nostdin -loglevel error -i {q} -frames:v 1 "
+           f"-vf scale=160:-2 -f image2pipe -c:v mjpeg -q:v 6 pipe:1")
+    transport = client.get_transport()
+    channel = transport.open_session()
+    channel.settimeout(20)
+    try:
+        channel.exec_command(cmd)
+        buf = b""
+        while len(buf) < 2 * 1024 * 1024:
+            chunk = channel.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        code = channel.recv_exit_status()
+        return buf if code == 0 and len(buf) > 200 else None
+    except Exception:
+        return None
+    finally:
+        try:
+            channel.close()
+        except Exception:
+            pass
+
+def _local_ffmpeg_frame(head):
+    # 兜底：本机 ffmpeg 从管道吃 mp4 头段（faststart 友好；moov 在尾则失败，诚实降级）
+    import subprocess as sp
+    try:
+        r = sp.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0",
+                    "-frames:v", "1", "-vf", "scale=160:-2",
+                    "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "6", "pipe:1"],
+                   input=head, capture_output=True, timeout=20)
+        return r.stdout if r.returncode == 0 and len(r.stdout) > 200 else None
+    except Exception:
+        return None
+
+@router.get("/{host_id}/files/thumb")
+def get_thumb(host_id: int, path: str, token: Optional[str] = None, user: str = Depends(get_current_user)):
+    import hashlib
+    p = _norm_path(path)
+    ext = p.rsplit(".", 1)[-1].lower() if "." in p else ""
+    kind = "img" if ext in _THUMB_IMG else ("vid" if ext in _THUMB_VID else None)
+    if not kind:
+        raise ApiError(VALIDATION_FAILED, "该类型无缩略图")
+    row = get_host_row(host_id)
+    client = pool.create_client(host_to_conn_dict(row))
+    try:
+        sftp = client.open_sftp()
+        try:
+            try:
+                st = sftp.stat(p)
+            except IOError:
+                raise ApiError(FILE_NOT_FOUND, f"文件不存在：{p}")
+            if statmod.S_ISDIR(st.st_mode):
+                raise ApiError(VALIDATION_FAILED, "目录无缩略图")
+            fsize, mtime = st.st_size or 0, int(st.st_mtime or 0)
+            if kind == "img" and fsize > _THUMB_IMG_MAX:
+                raise ApiError(VALIDATION_FAILED, f"图片超过 {_THUMB_IMG_MAX // 1048576}MB，不出缩略图")
+            key = f"{host_id}_{hashlib.md5(p.encode()).hexdigest()}_{mtime}_{fsize}.jpg"
+            cpath = os.path.join(_THUMB_DIR, key)
+            if os.path.isfile(cpath):
+                with open(cpath, "rb") as f:
+                    blob = f.read()
+                return Response(content=blob, media_type="image/jpeg",
+                                headers={"Cache-Control": "public, max-age=604800", "X-Thumb": "hit"})
+            blob = None
+            if kind == "img":
+                from PIL import Image
+                with sftp.open(p, "rb") as f:
+                    data = f.read()
+                try:
+                    im = Image.open(io.BytesIO(data))
+                    im.load()
+                except Exception:
+                    raise ApiError(VALIDATION_FAILED, "PIL 无法解码，无缩略图")
+                im.thumbnail((128, 128))
+                if "A" in im.getbands() or im.mode in ("P", "LA"):
+                    base = Image.new("RGB", im.size, (20, 23, 31))   # 与暗色 UI 同底
+                    rgba = im.convert("RGBA")
+                    base.paste(rgba, mask=rgba.split()[-1])
+                    im = base
+                else:
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=80)
+                blob = buf.getvalue()
+            else:
+                blob = _remote_ffmpeg_frame(client, p)
+                if blob is None and fsize and fsize <= 400 * 1024 * 1024:
+                    with sftp.open(p, "rb") as f:
+                        head = f.read(_THUMB_HEAD_MAX)
+                    blob = _local_ffmpeg_frame(head)
+                if blob is None:
+                    raise ApiError(VALIDATION_FAILED, "抽帧失败（远端与本机 ffmpeg 都拿不到首帧）")
+        finally:
+            sftp.close()
+        try:
+            os.makedirs(_THUMB_DIR, exist_ok=True)
+            tmp = cpath + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(blob)
+            os.replace(tmp, cpath)
+            _thumb_prune()
+        except OSError:
+            pass   # 缓存写失败不影响返回
+        return Response(content=blob, media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=604800", "X-Thumb": "miss"})
+    finally:
+        client.close()
 
 
 # ---------------- 图片编辑（保存为新文件，原图不动） ----------------

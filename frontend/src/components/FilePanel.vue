@@ -503,6 +503,15 @@ function mediaKind(e) {
   const i = e.name.lastIndexOf('.')
   return i < 0 ? null : (MEDIA_KIND[e.name.slice(i + 1).toLowerCase()] || null)
 }
+// 列/穿透视图行内缩略图：服务端能力集（PIL 图 + ffmpeg 视频帧）；svg/音频走图标
+const THUMB_KIND = { jpg: 'i', jpeg: 'i', png: 'i', gif: 'i', bmp: 'i', webp: 'i', tiff: 'i', ico: 'i', mp4: 'v', webm: 'v', mov: 'v', mkv: 'v' }
+const _THUMB_FAIL_I = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" rx="3" fill="#161a24"/></svg>')
+const _THUMB_FAIL_V = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" rx="3" fill="#161a24"/><path d="M12 9l9 6-9 6z" fill="#39414f"/></svg>')
+function thumbKindOf(name) { const i = (name || '').lastIndexOf('.'); return i > 0 ? (THUMB_KIND[name.slice(i + 1).toLowerCase()] || '') : '' }
+function thumbFail(e) { return thumbKindOf(e.name) === 'v' ? _THUMB_FAIL_V : _THUMB_FAIL_I }
+function thumbUrlRaw(name, base, mtime) {
+  return `/api/hosts/${props.dbId}/files/thumb?path=${encodeURIComponent(fpJoin(base, name))}&v=${mtime || 0}&token=${encodeURIComponent(tokenQS())}`
+}
 const fpPreview = ref(null) // { kind, entry, url, tooBig, colPath }
 // 灯箱按类型操作态：文本换行(prefs) / 播放倍速 / 图片缩放平移
 const lbWrap = ref(true)
@@ -1651,6 +1660,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <div class="fp-flat-list">
           <div v-for="r in fpFlatSorted" :key="r.rel" class="fp-flat-row" :class="{ sel: fpFlatSel === r.rel }"
                :title="dirOf(fpFlatData.path) + dirOf(r.rel) + baseOf(r.rel)" @click="fpFlatPick(r)" @dblclick="fpFlatOpen(r)">
+            <img v-if="thumbKindOf(baseOf(r.rel))" class="fp-thumb" loading="lazy" draggable="false"
+                 :src="thumbUrlRaw(baseOf(r.rel), dirOf(fpFlatData.path) + dirOf(r.rel), r.mtime)" @error="$event.target.src = thumbFail({ name: baseOf(r.rel) })" />
             <span class="fp-flat-nm"><i class="fp-flat-dir">{{ dirOf(r.rel) }}</i><b class="fp-flat-base">{{ baseOf(r.rel) }}</b></span>
             <span class="fp-flat-size">{{ fmtSize(r.size) }}</span>
             <span class="fp-flat-time">{{ fmtTime(r.mtime) }}</span>
@@ -1668,7 +1679,9 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                  :class="{ dir: e.is_dir, link: isLinkOf(e), sel: col.sel && col.sel.name === e.name, ['t-' + (markOf(fpJoin(col.path, e.name))?.color || '')]: !!markOf(fpJoin(col.path, e.name))?.color }"
                  :title="rowTitle(e)" @click="fpPick(ci, e)" @dblclick="fpActivate(ci, e)"
                  @contextmenu.stop.prevent="openMenu($event, e, col.path)">
-              <el-icon class="fp-ico"><Folder v-if="e.is_dir" /><Link v-else-if="isLinkOf(e)" /><Document v-else /></el-icon>
+              <img v-if="thumbKindOf(e.name)" class="fp-thumb" :src="thumbUrlRaw(e.name, col.path, e.mtime)" loading="lazy" draggable="false"
+                   :title="e.name" @error="$event.target.src = thumbFail(e)" />
+              <el-icon v-else class="fp-ico"><Folder v-if="e.is_dir" /><Link v-else-if="isLinkOf(e)" /><Document v-else /></el-icon>
               <i v-if="markOf(fpJoin(col.path, e.name))?.starred" class="fp-star-mini">★</i>
               <span class="fp-name">{{ e.name }}</span>
               <i v-if="markOf(fpJoin(col.path, e.name))?.color" class="fp-dot" :style="{ background: TAG_COLORS[markOf(fpJoin(col.path, e.name)).color] }" />
@@ -1980,7 +1993,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-col.cur { background: color-mix(in srgb, var(--lc-primary, #409eff) 4%, transparent); }
 .fp-col-scroll { display: block !important; flex: 1; overflow-y: auto; min-height: 0; align-content: flex-start; grid-auto-rows: min-content; line-height: normal; }
 /* 行盒子钉死（现场教训不变）：height+max-height 双向夹外部撑高，line-height 1.2 阻断继承的绝对行距，overflow 最后闸 */
-.fp-row { display: flex; align-items: center; gap: 7px; padding: 0 10px; height: 27px; max-height: 27px; min-height: 0;
+.fp-row { display: flex; align-items: center; gap: 7px; padding: 1px 10px; height: 34px; max-height: 34px; min-height: 0;
   line-height: 1.2; overflow: hidden; cursor: pointer; }
 .fp-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 10%, transparent); }
 /* 选中态：纯 primary 实底会把白字洗成一片青（2026-11-19 用户点名「文字看不清」）。
@@ -2111,7 +2124,8 @@ a.fcm-item { text-decoration: none; }
 .fp-flat-sp { flex: 1; }
 .fp-flat-count { color: var(--lc-text-muted, #888); font-size: 11.5px; }
 .fp-flat-list { flex: 1; overflow: auto; }
-.fp-flat-row { display: flex; align-items: center; gap: 14px; height: 27px; padding: 0 12px; cursor: pointer; font-size: 12.5px; }
+.fp-flat-row { display: flex; align-items: center; gap: 14px; height: 34px; padding: 0 12px; cursor: pointer; font-size: 12.5px; }
+.fp-thumb { flex: 0 0 30px; width: 30px; height: 30px; object-fit: cover; border-radius: 3px; background: #0d1017; border: 1px solid #232a38; }
 .fp-flat-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 9%, transparent); }
 .fp-flat-row.sel { background: color-mix(in srgb, var(--lc-primary, #409eff) 24%, transparent);
   box-shadow: inset 2px 0 0 var(--lc-primary, #409eff); }
