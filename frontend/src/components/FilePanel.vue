@@ -149,6 +149,11 @@ async function loadColInto(col) {
   }
 }
 // 列视图重建：路径链每层一列并行拉取；链上条目预高亮（Finder 进入路径的样子）
+function fpColsScrollEnd() {
+  // 列树基本功：开新列＝右端顶进视野（Finder 语义）。列区超宽后不自动滚，新列就
+  // 被推出屏幕外（2026-11-20 用户实报：「点了不会顶出来，不要让我去下面移动」）。
+  nextTick(() => { const el = listEl.value; if (el) el.scrollTo({ left: el.scrollWidth, behavior: 'smooth' }) })
+}
 function fpGoCols(path) {
   if (!props.dbId) return
   const p = path || '/'
@@ -165,6 +170,7 @@ function fpGoCols(path) {
   fpSideEntry.value = null
   // 必须走 fpCols.value 里的 proxy 元素：给局部裸对象写属性不触发重渲染（与文本预览同款坑）
   fpCols.value.forEach((c) => { loadColInto(c) })
+  fpColsScrollEnd()
 }
 function fpReloadLast() { loadColInto(lastCol.value) }
 
@@ -247,6 +253,7 @@ function expandCol(ci, e) {
   if (!col) return
   const path = fpJoin(col.path, e.name)
   fpCols.value = fpCols.value.slice(0, ci + 1)
+  fpColsScrollEnd()
   const next = { path, entries: [], loading: true, err: '', sel: null }
   fpCols.value.push(next)
   fpPath.value = path
