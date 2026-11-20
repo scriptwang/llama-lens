@@ -62,6 +62,7 @@ function loadPrefs() {
     if (typeof p.sideW === 'number') fpSideW.value = Math.min(sideMax(), Math.max(FP_SIDE_MIN, p.sideW))
     if (typeof p.sbOn === 'boolean') fpSbOn.value = p.sbOn
     if (typeof p.mdView === 'boolean') fpMdView.value = p.mdView
+    if (typeof p.drawerH === 'number') fpDrawerH.value = Math.min(560, Math.max(120, p.drawerH))
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
@@ -69,7 +70,7 @@ function savePrefs() {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
       showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
-      mdView: fpMdView.value,
+      mdView: fpMdView.value, drawerH: fpDrawerH.value,
     }))
   } catch { /* 忽略 */ }
 }
@@ -308,6 +309,16 @@ const TAG_LABEL = { red: '红色', orange: '橙色', yellow: '黄色', green: '�
 const fpMarks = ref({})            // path -> {color, starred, note}
 const fpTagFilter = ref('')
 const fpTagQ = ref('')
+const fpDrawerH = ref(240)   // 标签抽屉高度（prefs 记忆）
+let drawerDrag = null
+function drawerDragStart(ev) {
+  drawerDrag = { y: ev.clientY, h: fpDrawerH.value }
+  const move = (e) => { fpDrawerH.value = Math.min(560, Math.max(120, drawerDrag.h + (drawerDrag.y - e.clientY))) }
+  const end = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', end)
+    document.body.style.userSelect = ''; savePrefs() }
+  window.addEventListener('mousemove', move); window.addEventListener('mouseup', end)
+  document.body.style.userSelect = 'none'; ev.preventDefault()
+} 
 watch(fpTagFilter, () => { fpTagQ.value = '' })        // '' | 'star' | 颜色名：非空时列区换成标记浏览表
 async function loadMarks() {
   if (!props.dbId) { fpMarks.value = {}; return }
@@ -353,16 +364,10 @@ const fpMarkedStar = computed(() => Object.entries(fpMarks.value).filter(([, m])
 // 左侧栏（Finder 式常驻）：收藏按所在目录分组 + 即时搜索；数据多了也能一眼定位
 const fpSbOn = ref(true)
 const fpSbQ = ref('')
-const fpSbGroups = computed(() => {
+const fpSbHits = computed(() => {
   const q = fpSbQ.value.trim().toLowerCase()
-  const g = new Map()
-  for (const [p, m] of fpMarkedStar.value) {
-    if (q && !p.toLowerCase().includes(q)) continue
-    const par = p === '/' ? '/' : (p.slice(0, p.lastIndexOf('/')) || '/')
-    if (!g.has(par)) g.set(par, [])
-    g.get(par).push([p, m])
-  }
-  return [...g.entries()].sort((a, b) => a[0] === '/' ? -1 : b[0] === '/' ? 1 : a[0].localeCompare(b[0]))
+  if (!q) return []
+  return Object.entries(fpMarks.value).filter(([p]) => p.toLowerCase().includes(q)).slice(0, 200)
 })
 const fpMarkedByColor = computed(() => {
   const g = {}
@@ -392,9 +397,8 @@ function fpTagGoPath(p) {
   else { fpGoCols(row.dir); flatJump = { name: row.name } }
 }
 function fpTagGo(row) {
-  // 标签浏览是主区域完整视图（Finder 语义）：点行＝跳到该条所在处（目录进目录，文件进父列
-  // 并选中），同时退出浏览回列树。列路径状态没销毁（v-if 藏不是 clear），Esc/关闭同回原位。
-  fpTagFilter.value = ''
+  // 标签浏览是底部抽屉：列树照常。点行＝把列树定位到该条所在处（目录进目录，文件进父列
+  // 并选中），抽屉不关，方便连着跳。关抽屉走 Esc / ✕ / 双击把手。
   const m = markOf(row.path)
   const isDir = m && m.dir >= 0 ? m.dir === 1 : !row.name.includes('.')
   if (isDir) { fpGoCols(row.path) } else { fpGoCols(row.dir); flatJump = { name: row.name } }
@@ -1381,32 +1385,35 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <span>收藏与标签</span>
           <el-icon class="fp-sb-fold" title="收起侧栏" @click="fpSbOn = false; savePrefs()"><Fold /></el-icon>
         </div>
-        <el-input v-model="fpSbQ" size="small" class="fp-sb-q" clearable placeholder="搜索收藏…" :prefix-icon="Search" />
-        <template v-if="fpSbGroups.length">
-          <div v-for="[dir, its] in fpSbGroups" :key="dir" class="fp-sb-grp">
-            <div class="fp-sb-grp-h" :title="dir" @click="fpGoCols(dir)">
-              <el-icon class="fpm-ico fold"><Folder /></el-icon><span>{{ dir === '/' ? '/' : baseOf(dir) }}</span>
-            </div>
-            <div v-for="[p, m] in its" :key="p" class="fpm-item" :class="{ sub: p !== dir }" :title="m.note ? p + ' · ' + m.note : p" @click="fpMarkGo(p, m)">
-              <el-icon class="fpm-ico" :class="m.dir === 0 ? 'file' : 'fold'"><component :is="m.dir === 0 ? Document : Folder" /></el-icon>
-              <span class="fpm-nm">{{ p === '/' ? '/' : baseOf(p) }}</span>
-              <i v-if="m.color" class="fpm-tagdot" :style="{ background: TAG_COLORS[m.color] }" />
-              <el-icon class="fpm-x" title="取消收藏" @click.stop="markToggleStar(p, m.dir)"><Close /></el-icon>
-            </div>
+        <el-input v-model="fpSbQ" size="small" class="fp-sb-q" clearable placeholder="搜标签与收藏…" :prefix-icon="Search" />
+        <template v-if="!fpSbQ.trim()">
+          <div v-if="fpMarkedStar.length" class="fpm-item tag" :class="{ on: fpTagFilter === 'star' }"
+               @click="fpTagFilter = fpTagFilter === 'star' ? '' : 'star'">
+            <i class="fpm-star-lead lead">★</i><span class="fpm-nm">收藏</span>
+            <span class="fpm-n">{{ fpMarkedStar.length }}</span>
           </div>
+          <div v-for="c in fpTagUsed" :key="c" class="fpm-item tag" :class="{ on: fpTagFilter === c }"
+               @click="fpTagFilter = fpTagFilter === c ? '' : c">
+            <i class="fpm-tagdot lead" :style="{ background: TAG_COLORS[c] }" />
+            <span class="fpm-nm">{{ TAG_LABEL[c] }}</span>
+            <span class="fpm-n">{{ fpMarkedByColor[c].length }}</span>
+          </div>
+          <div v-if="!fpMarkedStar.length && !fpTagUsed.length" class="fpm-empty">右键文件/目录 → 收藏或选颜色，即出现于此。★收藏也是一种标签</div>
         </template>
-        <div v-else class="fpm-empty">{{ fpMarkedStar.length ? '无匹配收藏' : '在文件上右键 → 收藏' }}</div>
-        <div class="fp-sb-head pad">标签</div>
-        <div v-for="c in fpTagUsed" :key="c" class="fpm-item tag" @click="fpTagFilter = c">
-          <i class="fpm-tagdot lead" :style="{ background: TAG_COLORS[c] }" />
-          <span class="fpm-nm">{{ TAG_LABEL[c] }}</span>
-          <span class="fpm-n">{{ fpMarkedByColor[c].length }}</span>
-        </div>
-        <div v-if="!fpTagUsed.length" class="fpm-empty">右键文件 → 选颜色，即出现于此</div>
+        <template v-else>
+          <div v-for="[p, m] in fpSbHits" :key="p" class="fpm-item" :title="m.note ? p + ' · ' + m.note : p" @click="fpTagGoPath(p)">
+            <i v-if="m.color" class="fpm-tagdot lead" :style="{ background: TAG_COLORS[m.color] }" />
+            <i v-else-if="m.starred" class="fpm-star-lead lead">★</i>
+            <span class="fpm-nm">{{ p === '/' ? '/' : baseOf(p) }}</span>
+            <span class="fp-sb-loc dim mono" :title="p">{{ p.slice(0, p.lastIndexOf('/')) || '/' }}</span>
+          </div>
+          <div v-if="!fpSbHits.length" class="fpm-empty">标签与收藏里无匹配</div>
+        </template>
       </div>
       <div v-else class="fp-sb-rail" title="展开收藏与标签侧栏" @click="fpSbOn = true; savePrefs()">
         <el-icon><Expand /></el-icon>
       </div>
+      <div class="fp-stage">
       <div v-if="fpFlat" class="fp-flat">
         <div class="fp-flat-head">
           <span class="fp-flat-title" :title="fpFlatData.path">穿透 · {{ fpFlatData.path }}</span>
@@ -1431,7 +1438,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           仅显示按{{ fpFlatSort === 'time' ? '修改时间' : fpFlatSort === 'size' ? '大小' : '名称' }}排序的前 {{ fpFlatData.limit }} 条；进入子目录再穿透可缩小范围
         </div>
       </div>
-      <div v-if="!fpFlat && !fpTagFilter" class="fp-cols" ref="listEl">
+      <div v-if="!fpFlat" class="fp-cols" ref="listEl">
         <div v-for="(col, ci) in fpCols" :key="col.path" class="fp-col" :class="{ cur: ci === fpActiveCol }">
           <div class="fp-col-scroll">
             <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
@@ -1458,7 +1465,9 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       </div>
       <div v-if="fpSideOn" class="fp-resizer" @mousedown="sideDragStart" @dblclick="fpSideW = 300; savePrefs()"
            title="拖动调整预览窗宽度（双击复位）"></div>
-      <div v-if="fpTagFilter" class="fp-tagview">
+      <div v-if="fpTagFilter" class="fp-drawer" :style="{ height: fpDrawerH + 'px' }">
+        <div class="fp-drawer-grip" title="拖动调高 · 双击关闭" @mousedown="drawerDragStart" @dblclick="fpTagFilter = ''"></div>
+        <div class="fp-tagview">
         <div class="fp-tv-head">
           <b>标签浏览</b><span class="dim"> · {{ fpTagFilterLabel }} · 该主机共 {{ fpTagRows.length }} 项</span>
           <el-input v-model="fpTagQ" size="small" class="fp-tv-q" placeholder="标签内搜索…" clearable />
@@ -1478,6 +1487,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           </div>
         </div>
       </div>
+      </div>
+      </div><!-- /fp-stage -->
       <div v-if="fpSideOn" class="fp-side" :style="{ flexBasis: fpSideW + 'px' }">
         <div v-if="!fpSideEntry" class="dim fp-side-empty">点选文件即在此预览<br />图片 / 视频 / 音频 / 文本就地显示，不再弹窗</div>
         <template v-else>
@@ -1723,7 +1734,12 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
 .fcm-star { font-style: normal; color: var(--lc-warning, #e6a23c); margin-right: 7px; }
 .fp-tag-filter { width: 110px; margin-left: 8px; }
-.fp-tagview { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 6px 16px 12px; }
+.fp-stage { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.fp-drawer { flex: none; display: flex; flex-direction: column; min-height: 0;
+  border-top: 1px solid var(--lc-border, #2c3340); background: rgba(13, 16, 23, .5); }
+.fp-drawer-grip { height: 7px; flex: none; cursor: ns-resize; }
+.fp-drawer-grip:hover { background: rgba(77, 159, 255, .18); }
+.fp-tagview { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px 14px 8px; }
 .fp-tv-q { width: 200px; margin-left: 10px; }
 .fp-tv-loc { flex: 0 1 46%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 11px; color: var(--lc-text-muted, #7d8595); text-align: right; }
@@ -1762,6 +1778,10 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fpm-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fpm-tagdot { width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1px rgba(0,0,0,.3); }
 .fpm-tagdot.lead { margin: 0 3px; }
+.fpm-star-lead { font-style: normal; color: #d9a441; font-size: 12px; }
+.fpm-item.tag.on { background: rgba(77, 159, 255, .13); border-radius: 5px; }
+.fp-sb-loc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: right; font-size: 10.5px; color: var(--lc-text-muted, #667) !important; opacity: .75; }
 .fpm-x { flex: none; opacity: 0; font-size: 12px; color: var(--lc-text-muted, #8b93a3); border-radius: 4px; transition: opacity .12s; }
 .fpm-item:hover .fpm-x { opacity: 1; }
 .fpm-x:hover { color: #f56c6c; background: rgba(245,108,108,.12); }
