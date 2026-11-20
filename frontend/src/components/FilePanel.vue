@@ -190,7 +190,7 @@ let flatJump = null              // 双击跳转后待选中的文件
 function fpToggleFlat() {
   fpFlat.value = !fpFlat.value
   if (fpFlat.value) fpLoadFlat()
-  else { fpFlatData.value = { path: '', items: [], limit: 400 }; fpFlatSel.value = ''; flatJump = null; fpColsScrollEnd() }
+  else { fpFlatData.value = { path: '', items: [], limit: 400 }; fpFlatSel.value = ''; fpSearch.value = null; flatJump = null; fpColsScrollEnd() }
 }
 async function fpLoadFlat() {
   if (!props.dbId) return
@@ -217,6 +217,28 @@ function fpFlatSortBy(k) {
   else { fpFlatSort.value = k; fpFlatAsc.value = (k === 'rel') }  // 大小/时间首点降序（大/新在前），名称首点升序
 }
 function dirOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? '' : rel.slice(0, i) + '/' }
+// flat/搜索行的绝对定位：dirOf(fpFlatData.path) 会丢 base 最后一段（历史 bug，嵌套文件 hover 路径与缩略图都错过）
+function fpFlatBase(rel) { const d = dirOf(rel); return d ? fpJoin(fpFlatData.value.path, d.slice(0, -1)) : fpFlatData.value.path }
+function fpFlatFull(r) { const b = fpFlatBase(r.rel); return (b === '/' ? '' : b) + '/' + baseOf(r.rel) }
+const fpSearch = ref(null) // { q, root, t, partial } —— 非 null＝flat 表处于搜索结果态
+async function fpRunSearch(root, t) {
+  const q = (fpQuery.value || '').trim()
+  if (!q) { ElMessage({ message: '先在过滤框输入文件名', type: 'warning' }); return }
+  if (!props.dbId) return
+  const T = t || 8
+  fpFlat.value = true
+  fpSearch.value = { q, root, t: T, partial: false }
+  const seq = ++flatSeq
+  fpFlatBusy.value = true; fpFlatErr.value = ''
+  fpFlatData.value = { path: root, items: [], limit: 300 }
+  try {
+    const data = await http.get(`/hosts/${props.dbId}/files/search`, { params: { q, root, timeout_s: T }, timeout: (T + 16) * 1000 })
+    if (seq !== flatSeq || !fpFlat.value) return
+    fpFlatData.value = { path: data.path || root, items: data.items || [], limit: data.limit || 300 }
+    fpSearch.value.partial = !!data.partial
+  } catch { if (seq === flatSeq) fpFlatErr.value = '搜索失败（目录不可读或耗时过长）' }
+  finally { if (seq === flatSeq) fpFlatBusy.value = false }
+}
 function baseOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? rel : rel.slice(i + 1) }
 const tShort = (t) => (t || '').replace(/^\d{4}-/, '').replace(/(\d\d:\d\d):\d\d(\s*[+-]\d{4})?/, '$1')   // 预览窗双栏：时间去年份去秒（06-08 19:36），完整串进 hover
 function fpMarkGo(p, m) {
@@ -228,12 +250,11 @@ function fpMarkGo(p, m) {
 }
 function fpFlatPick(row) {
   fpFlatSel.value = row.rel
-  const base = dirOf(row.rel) ? fpJoin(fpFlatData.value.path, dirOf(row.rel)) : fpFlatData.value.path
-  fpShowSide({ name: baseOf(row.rel), is_dir: false, size: row.size, mtime: row.mtime, mode: row.mode }, base)
+  fpShowSide({ name: baseOf(row.rel), is_dir: false, size: row.size, mtime: row.mtime, mode: row.mode }, fpFlatBase(row.rel))
 }
 function fpFlatOpen(row) {
   // 双击＝退出拉平、跳到该文件所在列并选中预览——从「哪个最新」无缝接回「它在哪」
-  const base = dirOf(row.rel) ? fpJoin(fpFlatData.value.path, dirOf(row.rel)) : fpFlatData.value.path
+  const base = fpFlatBase(row.rel)
   fpFlat.value = false
   fpGoCols(base)
   flatJump = { name: baseOf(row.rel) }
@@ -1579,7 +1600,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <span class="fp-crumb-sp" />
     </div>
     <div class="fp-search">
-      <el-input v-model="fpQuery" size="small" clearable :prefix-icon="Search" placeholder="过滤当前列文件名…" />
+      <el-input v-model="fpQuery" size="small" clearable :prefix-icon="Search" placeholder="过滤当前列；回车＝递归搜本目录"
+               @keyup.enter="fpRunSearch(fpPath)" />
       <el-button size="small" text class="fp-tb" :title="fpShowHidden ? '当前显示隐藏文件（以 . 开头）' : '当前隐藏以 . 开头的文件'"
                  @click="fpToggleHidden">{{ fpShowHidden ? '含隐藏' : '隐藏文件' }}</el-button>
       <el-button size="small" text class="fp-tb" title="显示/隐藏右侧预览窗（空格 = 全屏预览）"
@@ -1601,6 +1623,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <el-button size="small" @click="fpReloadLast">刷新列</el-button>
       <el-button size="small" :type="fpFlat ? 'primary' : 'default'" :plain="fpFlat"
                  title="把当前目录（含子目录）的全部文件拉平成一张表，默认按修改时间最新在前" @click="fpToggleFlat">穿透文件夹</el-button>
+      <el-button size="small" title="在当前目录（含全部子目录）递归搜索文件名。远端 8s 硬超时、前 300 条封顶；扫不完会如实标注，可一键续搜 30s" @click="fpRunSearch(fpPath)">搜本目录</el-button>
+      <el-button size="small" title="从 / 递归搜索文件名（含 /mnt/k 等网络挂载——实测 SMB 8 秒约 2.4 万条目，全盘大概率只出部分结果，会如实标注）" @click="fpRunSearch('/')">从根搜索</el-button>
       <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
     </div>
     <div v-if="fpUploading > 0" class="fp-up-progress">
@@ -1647,21 +1671,26 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <div class="fp-stage">
       <div v-if="fpFlat" class="fp-flat">
         <div class="fp-flat-head">
-          <span class="fp-flat-title" :title="fpFlatData.path">穿透 · {{ fpFlatData.path }}</span>
+          <span class="fp-flat-title" :title="fpSearch ? fpSearch.root : fpFlatData.path">
+            {{ fpSearch ? '搜索「' + fpSearch.q + '」 · ' + (fpSearch.root === '/' ? '从根目录' : fpSearch.root) : '穿透 · ' + fpFlatData.path }}
+          </span>
           <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'rel' }" @click="fpFlatSortBy('rel')">名称{{ fpFlatSort === 'rel' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
           <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'size' }" @click="fpFlatSortBy('size')">大小{{ fpFlatSort === 'size' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
           <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'time' }" @click="fpFlatSortBy('time')">修改{{ fpFlatSort === 'time' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
           <span class="fp-flat-sp" />
-          <span v-if="!fpFlatBusy" class="fp-flat-count">共 {{ fpFlatData.items.length }} 个文件</span>
-          <el-button size="small" text :loading="fpFlatBusy" @click="fpLoadFlat">重新拉平</el-button>
+          <span v-if="!fpFlatBusy" class="fp-flat-count">
+            {{ fpSearch && fpSearch.partial ? `前 ${fpFlatData.items.length} 条 · ${fpSearch.t}s 内未扫完（部分结果，可续搜或缩小范围）` : `共 ${fpFlatData.items.length} 个文件` }}
+          </span>
+          <el-button v-if="fpSearch && fpSearch.partial && fpSearch.t < 30" size="small" text :loading="fpFlatBusy" @click="fpRunSearch(fpSearch.root, 30)">继续搜索（30s）</el-button>
+          <el-button size="small" text :loading="fpFlatBusy" @click="fpSearch ? fpRunSearch(fpSearch.root, fpSearch.t) : fpLoadFlat">{{ fpSearch ? '重新搜索' : '重新拉平' }}</el-button>
         </div>
-        <div v-if="fpFlatBusy && !fpFlatData.items.length" class="fp-col-note dim">正在穿透目录（深目录需数秒，按时间取最新前 {{ fpFlatData.limit }} 条）…</div>
+        <div v-if="fpFlatBusy && !fpFlatData.items.length" class="fp-col-note dim">{{ fpSearch ? `正在搜索「${fpSearch.q}」（远端硬超时 ${fpSearch.t}s；网络挂载点慢，扫不完会标注部分）…` : '正在穿透目录（深目录需数秒，按时间取最新前 ' + fpFlatData.limit + ' 条）…' }}</div>
         <div v-if="fpFlatErr" class="fp-empty">{{ fpFlatErr }}</div>
         <div class="fp-flat-list">
           <div v-for="r in fpFlatSorted" :key="r.rel" class="fp-flat-row" :class="{ sel: fpFlatSel === r.rel }"
-               :title="dirOf(fpFlatData.path) + dirOf(r.rel) + baseOf(r.rel)" @click="fpFlatPick(r)" @dblclick="fpFlatOpen(r)">
+               :title="fpFlatFull(r)" @click="fpFlatPick(r)" @dblclick="fpFlatOpen(r)">
             <img v-if="thumbKindOf(baseOf(r.rel))" class="fp-thumb" loading="lazy" draggable="false"
-                 :src="thumbUrlRaw(baseOf(r.rel), dirOf(fpFlatData.path) + dirOf(r.rel), r.mtime)" @error="$event.target.src = thumbFail({ name: baseOf(r.rel) })" />
+                 :src="thumbUrlRaw(baseOf(r.rel), fpFlatBase(r.rel), r.mtime)" @error="$event.target.src = thumbFail({ name: baseOf(r.rel) })" />
             <span class="fp-flat-nm"><i class="fp-flat-dir">{{ dirOf(r.rel) }}</i><b class="fp-flat-base">{{ baseOf(r.rel) }}</b></span>
             <span class="fp-flat-size">{{ fmtSize(r.size) }}</span>
             <span class="fp-flat-time">{{ fmtTime(r.mtime) }}</span>

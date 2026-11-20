@@ -657,6 +657,134 @@ def files_flatten(host_id: int, path: str, limit: int = 400,
             pass
 
 
+# ---------------- 名称搜索（目录递归 / 从根） ----------------
+# 性能铁律（实测 ai：全盘 find 8s ~197k 条，/mnt/k SMB 8s ~24k——网络挂载慢一个量级）：
+# 远端 `timeout T find` 硬超时（不留僵尸 find）+ head 封顶结果 + prune 伪FS/噪音目录 + 输出字节帽。
+# 哨兵行 __RC__N 经 sort -rn 沉底：见到 124=超时截断；被 head 切掉=至少 lim 条也按截断提示（宁可误报不漏报）。
+
+_SEARCH_PRUNE = (r"""\( -path '/proc*' -o -path '/sys*' -o -path '/dev*' -o -path '/run*' """
+                 r"""-o -name .git -o -name node_modules -o -name '$RECYCLE.BIN' """
+                 r"""-o -name 'System Volume Information' -o -name '.Trash*' -o -name __pycache__ \)""")
+
+@router.get("/{host_id}/files/search")
+def search_names(host_id: int, q: str, root: str = "/", limit: int = 300, timeout_s: int = 8,
+                 user: str = Depends(get_current_user)):
+    import re
+    q = (q or "").strip()
+    if not q or len(q) > 80:
+        raise ApiError(VALIDATION_FAILED, "搜索词需为 1–80 字符")
+    p = _norm_path(root)
+    lim = max(1, min(int(limit or 300), 1000))
+    T = max(1, min(int(timeout_s or 8), 30))
+    esc = re.sub(r"([*?\[\]])", r"\\\1", q)   # glob 元字符按字面匹配
+    pat = shlex.quote(f"*{esc}*")
+    row = get_host_row(host_id)
+    client = pool.create_client(host_to_conn_dict(row))
+    try:
+        def find_cmd(top):
+            return ("{ timeout " + str(T) + " find " + shlex.quote(top) + " -type f " + _SEARCH_PRUNE +
+                    " -prune -o -iname " + pat + " -printf '%T@\\t%s\\t%m\\t%P\\n' 2>/dev/null; "
+                    "echo -n $'\\n__RC__'$?; } | sort -rn | head -n " + str(lim + 2))
+
+        def parse_out(text):
+            items, rc = [], None
+            for line in (text or "").splitlines():
+                if line.startswith("__RC__"):
+                    rc = line[6:]; continue
+                parts = line.split("\t", 3)
+                if len(parts) != 4:
+                    continue
+                try:
+                    mt = float(parts[0]); md = int(parts[2], 8)
+                except ValueError:
+                    continue
+                items.append({"rel": parts[3],
+                              "size": int(parts[1]) if parts[1].isdigit() else 0,
+                              "mtime": mt, "mode": md})
+            return items, rc
+
+        # root=/ 时必须顶层并发：find 单进程按目录序扫，SMB(/mnt/k) 若排在队尾 8s 轮不到＝0 结果假阴性。
+        # 每个顶层一条 find 各带硬超时，同一 SSH 连接多 channel 并发，合并按 mtime 取 top。
+        tops = [p]
+        dropped = False
+        if p == "/":
+            _c, out0, _e = exec_cmd(client, "find / -maxdepth 1 -mindepth 1 -type d "
+                                    "! -name proc ! -name sys ! -name dev ! -name run 2>/dev/null | head -n 64", timeout=10)
+            tops = [x for x in (out0 or "").splitlines() if x.startswith("/")]
+            # 网络挂载（CIFS/NFS）展开一层：单通道会被卷内某个子树吃光配额，各卷/大盘子目录独立通道才公平
+            try:
+                _c2, mtxt, _e2 = exec_cmd(client, "awk '$3 ~ /cifs|nfs|smbfs|fuse/ {print $2}' /proc/mounts 2>/dev/null", timeout=5)
+                nets = [x for x in (mtxt or "").splitlines() if x.startswith("/")]
+                expanded = []
+                for t in tops:
+                    if any(n == t or n.startswith(t + "/") for n in nets):
+                        _c3, kids, _e3 = exec_cmd(client, f"find {shlex.quote(t)} -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -n 40", timeout=10)
+                        kid_list = [x for x in (kids or "").splitlines() if x.startswith("/")]
+                        expanded.extend(kid_list[:16] if kid_list else [t])
+                    else:
+                        expanded.append(t)
+                tops = expanded
+            except Exception:
+                pass
+            if len(tops) > 24:
+                tops, dropped = tops[:24], True
+            tops = tops or ["/"]
+        results = []   # (items, rc)
+        if len(tops) == 1:
+            _code, out, _err = exec_cmd(client, find_cmd(tops[0]), timeout=T + 15)
+            results = [parse_out(out)]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def run_top(top):
+                try:
+                    # sshd MaxSessions 默认 ~10：channel 必须限流开（2026-11-20 实测 16 并发直接 Unable to open channel）
+                    ch = client.get_transport().open_session()
+                except Exception:
+                    return [], "retry"
+                ch.settimeout(T + 4)
+                try:
+                    ch.exec_command(find_cmd(top))
+                    buf = b""
+                    while len(buf) < 131072:
+                        d = ch.recv(65536)
+                        if not d:
+                            break
+                        buf += d
+                    ch.recv_exit_status()
+                    return parse_out(buf.decode("utf-8", "replace"))
+                except Exception:
+                    return [], "err"
+                finally:
+                    try:
+                        ch.close()
+                    except Exception:
+                        pass
+            with ThreadPoolExecutor(max_workers=min(8, len(tops))) as ex:
+                results = list(ex.map(run_top, tops))
+            retry = [t for t, (_i, rc) in zip(tops, results) if rc == "retry"]
+            for t in retry:   # 前波 channel 已释放，串行补跑一次
+                results[tops.index(t)] = run_top(t)
+        items = []
+        partial = False
+        for its, rc in results:
+            items.extend(its)
+            if rc != "0":
+                partial = True   # 任一子树没扫完就按部分提示（宁可误报不漏报）
+        if dropped:
+            partial = True   # 超出通道预算被丢的顶层也算未扫完
+        items.sort(key=lambda it: it["mtime"], reverse=True)
+        items = items[:lim]
+        if not items and all(rc not in (None, "0", "124", "err") for _its, rc in results) and len(tops) == 1:
+            raise ApiError(FILE_NOT_FOUND, f"目录不存在或不可读：{p}")
+        return ok({"path": p, "items": items, "limit": lim, "partial": partial, "timeout_s": T})
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 @router.get("/{host_id}/files/archive")
 def download_archive(host_id: int, path: str, token: Optional[str] = None,
                      user: str = Depends(get_current_user)):
