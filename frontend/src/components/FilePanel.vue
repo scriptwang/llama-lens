@@ -266,7 +266,7 @@ function fpPick(ci, e) {
   if (!col) return
   col.sel = e
   fpActiveCol.value = ci
-  if (e.is_dir) expandCol(ci, e)
+  if (e.is_dir) { expandCol(ci, e); fpShowSide(e, col.path) }   // 目录进预览窗：模板早就备了目录头部/打包按钮，此前无人填
   else if (isLinkOf(e)) fpPickLink(ci, e)
   else { fpPath.value = col.path; clearOtherFileSel(ci); fpShowSide(e, col.path) }
 }

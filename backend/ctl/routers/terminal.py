@@ -413,6 +413,39 @@ def _rmtree_sftp(sftp, path: str):
     sftp.rmdir(path)
 
 
+def _marks_like_prefix(p: str) -> str:
+    # 路径当 LIKE 模式用必须转义：下划线/百分号是通配符，漏转义会误伤兄弟路径
+    return p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+
+
+def _cascade_marks_drop(host_id: int, p: str) -> None:
+    """删除文件/目录后清掉它及其子路径的标签。孤儿标签留在 tag 视图里指向幽灵路径，
+    点击定位只会得到红条报错——用户故事 S12 暴露的缺陷。"""
+    db.get_conn().execute(
+        "DELETE FROM file_marks WHERE host_id=? AND (path=? OR path LIKE ? ESCAPE '\\')",
+        (host_id, p, _marks_like_prefix(p)))
+    db.get_conn().commit()
+
+
+def _cascade_marks_move(host_id: int, src: str, dst: str) -> None:
+    """重命名/移动后把标签迁到新路径（自身 + 子树），否则旧标签成孤儿、新路径丢标。"""
+    conn = db.get_conn()
+    rows = conn.execute(
+        "SELECT path, color, starred, note, dir FROM file_marks"
+        " WHERE host_id=? AND (path=? OR path LIKE ? ESCAPE '\\')",
+        (host_id, src, _marks_like_prefix(src))).fetchall()
+    for r in rows:
+        newp = dst if r["path"] == src else dst + r["path"][len(src):]
+        conn.execute("DELETE FROM file_marks WHERE host_id=? AND path=?", (host_id, r["path"]))
+        # OR REPLACE：dst 可能留有历史孤儿 mark（级联修复前删的文件），撞 UNIQUE 会把 rename 变 500
+        conn.execute(
+            "INSERT OR REPLACE INTO file_marks (host_id, path, color, starred, note, dir, updated_at)"
+            " VALUES (?,?,?,?,?,?,datetime('now'))",
+            (host_id, newp, r["color"], r["starred"], r["note"], r["dir"]))
+    if rows:
+        conn.commit()
+
+
 @router.delete("/{host_id}/files")
 def delete_file(host_id: int, path: str, user: str = Depends(get_current_user)):
     p = _norm_path(path)
@@ -435,6 +468,7 @@ def delete_file(host_id: int, path: str, user: str = Depends(get_current_user)):
             raise ApiError(VALIDATION_FAILED, f"删除失败：{e}")
         finally:
             sftp.close()
+        _cascade_marks_drop(host_id, p)
         return ok({"path": p})
     finally:
         pool.checkin(client)
@@ -700,6 +734,7 @@ def rename_file(host_id: int, req: RenameReq, user: str = Depends(get_current_us
                 raise ApiError(VALIDATION_FAILED, f"重命名/移动失败：{e}")
         finally:
             sftp.close()
+        _cascade_marks_move(host_id, src, dst)
         return ok({"src": src, "dst": dst})
     finally:
         pool.checkin(client)
