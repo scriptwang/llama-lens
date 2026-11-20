@@ -108,6 +108,7 @@ def _norm_path(path: str) -> str:
 @router.websocket("/{host_id}/terminal/ws")
 async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
                       session: Optional[str] = None):
+    token = token or ws.cookies.get("llmlens_session", "")   # 浏览器同源 ws 自动带 httpOnly cookie
     await ws.accept()
     client = None
     channel = None

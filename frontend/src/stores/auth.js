@@ -16,7 +16,7 @@ function readCurrentHostId() {
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
-    token: localStorage.getItem('llama_token') || '',
+    session: null,   // null=未知 true=已登录(cookie) false=未登录；token 本体在 httpOnly cookie，JS 摸不到
     username: '',
     authEnabled: true,
     hosts: [],
@@ -28,9 +28,10 @@ export const useAuthStore = defineStore('auth', {
   actions: {
     async login(username, password) {
       const data = await http.post('/auth/login', { username, password })
-      this.token = data.token
+      // 服务器同时下发 httpOnly cookie；body.token 仅 curl/脚本兼容用，浏览器不落任何存储
+      this.session = true
+      this.username = data.username || username
       this.authEnabled = data.auth_enabled
-      localStorage.setItem('llama_token', data.token)
     },
     async fetchHosts() {
       this.hosts = await http.get('/hosts')
@@ -41,8 +42,21 @@ export const useAuthStore = defineStore('auth', {
       localStorage.setItem(HOST_KEY, String(id))
     },
     logout() {
-      this.token = ''
-      localStorage.removeItem('llama_token')
+      // 先把本地会话判死再后台删 cookie：反过来会让登录页 onMounted 的 checkSession 把用户弹回主页
+      this.session = false
+      this.username = ''
+      http.post('/auth/logout', {}, { silent: true }).catch(() => {})
+    },
+    async checkSession() {
+      if (this.session === true) return true
+      try {
+        const me = await http.get('/auth/me', { silent: true })
+        this.session = true
+        this.username = me.username || ''
+      } catch {
+        this.session = false
+      }
+      return this.session
     },
   },
 })

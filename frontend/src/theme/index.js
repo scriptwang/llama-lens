@@ -43,6 +43,18 @@ export const themeState = reactive({
   version: 0
 })
 
+// 服务器 prefs 为权威（跨设备一致）；localStorage 只是首帧缓存（index.html 内联脚本靠它防闪白）。
+import { loadPrefs as _prefsLoad, prefGet as _prefsGet, prefSet as _prefsSet } from '../prefs'
+queueMicrotask(() => _prefsLoad().then(() => {
+  const v = _prefsGet(STORAGE_KEY, '')
+  if (THEMES.some((x) => x.id === v) && v !== themeState.id) {
+    themeState.id = v
+    themeState.version++
+    applyThemeAttrs(v)
+    try { localStorage.setItem(STORAGE_KEY, v) } catch (e) { /* 隐私模式 */ }
+  }
+}))
+
 export function isTerminal() {
   return themeState.id === 'terminal'
 }
@@ -52,9 +64,8 @@ export function setTheme(id) {
   themeState.id = id
   themeState.version++
   applyThemeAttrs(id)
-  try {
-    localStorage.setItem(STORAGE_KEY, id)
-  } catch (e) { /* 隐私模式下忽略 */ }
+  try { localStorage.setItem(STORAGE_KEY, id) } catch (e) { /* 隐私模式下忽略 */ }
+  _prefsSet(STORAGE_KEY, id)
 }
 
 // 首帧前应用持久化主题（index.html 内联脚本已做同样处理，这里兜底）

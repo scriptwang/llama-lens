@@ -55,7 +55,7 @@ onMounted(async () => {
     home()
     return
   }
-  if (store.token) home()
+  if (store.session === true || (await store.checkSession())) home()
 })
 
 // 登录成功后直接进门户；主机在门户【主机管理】中维护

@@ -1,6 +1,6 @@
 import time
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
 from .. import database as db
@@ -37,16 +37,24 @@ def _login_rate_limited(ip: str, username: str) -> bool:
     return count > _MAX_LOGIN_ATTEMPTS
 
 
+SESSION_COOKIE = "llmlens_session"   # httpOnly：浏览器 JS 拿不到（XSS 偷不走），同源 img/ws/请求自动携带
+
+
+def _bearer_or_cookie_or_query(request: Request) -> str:
+    # 优先级：Authorization 头（curl/脚本/旧 e2e）→ httpOnly cookie（浏览器主通道）→ ?token=（遗留直链）
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return auth[7:]
+    ck = request.cookies.get(SESSION_COOKIE, "")
+    if ck:
+        return ck
+    return request.query_params.get("token", "")
+
+
 def get_current_user(request: Request) -> str:
     if not settings.auth_enabled:
         return "local"
-    # 优先 Authorization 头；回退 ?token= 查询参数（供 <a href> 直链下载等无法带头的场景）
-    token = ""
-    auth = request.headers.get("Authorization", "")
-    if auth.startswith("Bearer "):
-        token = auth[7:]
-    else:
-        token = request.query_params.get("token", "")
+    token = _bearer_or_cookie_or_query(request)
     if not token:
         raise ApiError(JWT_INVALID, "未登录或登录已过期")
     try:
@@ -62,24 +70,36 @@ def auth_config():
 
 
 @router.post("/login")
-def login(req: LoginReq, request: Request):
+def login(req: LoginReq, request: Request, response: Response):
     ip = request.client.host if request.client else ""
     if _login_rate_limited(ip, req.username):
         raise ApiError(LOGIN_FAILED, "尝试次数过多，请 15 分钟后再试")
     if not settings.auth_enabled:
+        tok = create_token("local")
+        response.set_cookie(SESSION_COOKIE, tok, max_age=settings.jwt_expire_hours * 3600,
+                            httponly=True, samesite="lax", path="/")
         return ok({
-            "token": create_token("local"),
+            "token": tok,
             "expires_in": settings.jwt_expire_hours * 3600,
             "auth_enabled": False,
         })
     row = db.query_one("SELECT * FROM users WHERE username = ?", (req.username,))
     if row is None or not verify_password(req.password, row["password_hash"]):
         raise ApiError(LOGIN_FAILED, "账号或密码错误")
+    tok = create_token(row["username"])
+    response.set_cookie(SESSION_COOKIE, tok, max_age=settings.jwt_expire_hours * 3600,
+                        httponly=True, samesite="lax", path="/")
     return ok({
-        "token": create_token(row["username"]),
+        "token": tok,
         "expires_in": settings.jwt_expire_hours * 3600,
         "auth_enabled": True,
     })
+
+
+@router.post("/logout")
+def logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return ok(None)
 
 
 @router.get("/me")

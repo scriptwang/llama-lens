@@ -531,7 +531,7 @@ async function runStress() {
   try {
     const resp = await fetch('/api/gateway/stress', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('llama_token')}` },
+      headers: { 'Content-Type': 'application/json' },
       signal: stressAbort.signal,
       body: JSON.stringify({ model: model.value, ...stressCfg }),
     })

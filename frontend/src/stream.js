@@ -2,10 +2,9 @@ import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { api } from './api'
 
 function wsUrl(path) {
+  // 同源 WebSocket 自动携带 httpOnly cookie，URL 不再带 token
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
-  const token = localStorage.getItem('llama_token')
-  const sep = path.includes('?') ? '&' : '?'
-  return `${proto}://${window.location.host}${path}${token ? `${sep}token=${encodeURIComponent(token)}` : ''}`
+  return `${proto}://${window.location.host}${path}`
 }
 
 /**

@@ -23,10 +23,15 @@ import './theme/tokyonight.css'
 import './theme/matrix.css'
 import './styles/ctl-theme.css'
 import { initTheme } from './theme'
+import { migrateLegacy } from './prefs'
+import { useUiStore } from './stores/ui'
 
 initTheme()
+// 偏好/旧键上收：启动即跑（服务器 prefs 权威；旧 localStorage 迁移一次即删）
+migrateLegacy()
 const app = createApp(App)
 app.use(createPinia())
+useUiStore().syncFromPrefs()
 app.use(router)
 // v-loading 指令（按需引入模式下需手动注册）
 app.directive('loading', ElLoading.directive)

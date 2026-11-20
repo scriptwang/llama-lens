@@ -24,6 +24,7 @@
 
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { prefGet, prefSet } from '../prefs'
 
 // 监控页自动浏览（纯前端）：
 // - 自动滑动：按速度连续向下滚动，到底回顶循环
@@ -45,8 +46,9 @@ const paused = ref(false)
 // 恢复上次设置（无本地设置时，开关取 config.yaml 默认值）
 let hasSaved = false
 let userToggled = false
+function applySaved() {
 try {
-  const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null')
+  const saved = JSON.parse(prefGet(STORE_KEY, '') || 'null')
   if (saved) {
     hasSaved = true
     if (typeof saved.enabled === 'boolean') enabled.value = saved.enabled
@@ -58,6 +60,11 @@ try {
     if (enabled.value) mode.value = 'carousel'  // 默认开启 → 默认轮播（而非滑动）
   }
 } catch { /* 忽略损坏的本地设置 */ }
+}
+applySaved()
+// 服务器 prefs 晚到时补应用（用户还没手动动过才应用，避免覆盖现场操作）
+import { loadPrefs as _pl } from '../prefs'
+_pl().then(() => { if (!userToggled && prefGet(STORE_KEY, '')) applySaved() })
 
 // 配置默认值异步到达（uiCfg 在 onMounted 才加载完）：用户未手动切换过时跟随配置
 watch(() => props.defaultEnabled, (v) => {
@@ -70,7 +77,7 @@ watch(enabled, () => { userToggled = true })
 
 watch([enabled, mode, speed, interval], () => {
   try {
-    localStorage.setItem(STORE_KEY, JSON.stringify({ enabled: enabled.value, mode: mode.value, speed: speed.value, interval: interval.value }))
+    prefSet(STORE_KEY, JSON.stringify({ enabled: enabled.value, mode: mode.value, speed: speed.value, interval: interval.value }))
   } catch { /* 隐私模式等写入失败可忽略 */ }
 }, { deep: true })
 

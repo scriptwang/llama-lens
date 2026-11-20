@@ -60,9 +60,8 @@ watch(status, (v) => emit('status', { id: props.id, status: v }))
 
 function wsUrl() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const token = encodeURIComponent(localStorage.getItem('llama_token') || '')
-  const sess = props.tmuxName ? `&session=${encodeURIComponent(props.tmuxName)}` : ''
-  return `${proto}://${location.host}/api/hosts/${props.dbId}/terminal/ws?token=${token}${sess}`
+  const sess = props.tmuxName ? `?session=${encodeURIComponent(props.tmuxName)}` : ''
+  return `${proto}://${location.host}/api/hosts/${props.dbId}/terminal/ws${sess}`   // 同源 ws 自动带 httpOnly cookie
 }
 
 function initTerm() {

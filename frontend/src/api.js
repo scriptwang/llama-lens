@@ -1,10 +1,7 @@
 async function getJson(url) {
   const headers = { Accept: 'application/json' }
-  const token = localStorage.getItem('llama_token')
-  if (token) headers.Authorization = `Bearer ${token}`
   const resp = await fetch(url, { headers })
   if (resp.status === 401) {
-    localStorage.removeItem('llama_token')
     window.location.href = '/login'
     throw new Error(`${url} → 401`)
   }
@@ -14,12 +11,9 @@ async function getJson(url) {
 
 async function request(method, url, body) {
   const headers = { Accept: 'application/json' }
-  const token = localStorage.getItem('llama_token')
-  if (token) headers.Authorization = `Bearer ${token}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const resp = await fetch(url, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined })
   if (resp.status === 401) {
-    localStorage.removeItem('llama_token')
     window.location.href = '/login'
     throw new Error(`${url} → 401`)
   }

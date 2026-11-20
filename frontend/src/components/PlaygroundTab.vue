@@ -215,6 +215,7 @@ import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } 
 import { ElMessage } from 'element-plus'
 import { Rank } from '@element-plus/icons-vue'
 import { renderMd } from '../utils/md'
+import { prefGet, prefSet, loadPrefs } from '../prefs'
 
 // Playground Tab（P1-1）：代理所选主机引擎的 OpenAI 兼容 chat（SSE 流式）+ TTFT/tokens/s 指标。
 // 地址与鉴权都跟采集器同源（后端 engine_http_base + engine.api_key），不是只给 llama-server 用。
@@ -251,12 +252,17 @@ const PKEY = `llamalens.pg.params.${props.hostId}`
 const DEFAULT_PARAMS = { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.1, max_tokens: 0 }
 const params = reactive({ ...DEFAULT_PARAMS })
 try {
-  const saved = JSON.parse(localStorage.getItem(PKEY) || 'null')
+  const saved = JSON.parse(prefGet(PKEY, '') || 'null')
   if (saved) Object.assign(params, DEFAULT_PARAMS, saved)
 } catch { /* 忽略损坏的参数 */ }
-watch(params, () => {
-  try { localStorage.setItem(PKEY, JSON.stringify(params)) } catch { /* 忽略 */ }
-}, { deep: true })
+watch(params, () => { prefSet(PKEY, JSON.stringify(params)) }, { deep: true })
+// 服务器 prefs 晚到：用户还没动过参数才补应用
+loadPrefs().then(() => {
+  const raw = prefGet(PKEY, '')
+  if (raw && !paramsTouched) { try { Object.assign(params, DEFAULT_PARAMS, JSON.parse(raw)) } catch { /* ignore */ } }
+})
+let paramsTouched = false
+watch(params, () => { paramsTouched = true }, { deep: true, flush: 'post' })
 function resetParams() {
   Object.assign(params, DEFAULT_PARAMS)
 }
@@ -274,20 +280,22 @@ const WKEY = 'llamalens.pg.width'
 const TKEY = 'llamalens.pg.tall'
 const pgWidth = ref(768)
 try {
-  const saved = parseInt(localStorage.getItem(WKEY), 10)
+  const saved = parseInt(prefGet(WKEY, ''), 10)
   if (!Number.isNaN(saved) && WIDTH_OPTIONS.some((w) => w.v === saved)) pgWidth.value = saved
 } catch { /* 忽略损坏的偏好 */ }
-function setWidth(v) {
-  pgWidth.value = v
-  try { localStorage.setItem(WKEY, String(v)) } catch { /* 忽略 */ }
-}
+function setWidth(v) { pgWidth.value = v; prefSet(WKEY, String(v)) }
+loadPrefs().then(() => {
+  const v = parseInt(prefGet(WKEY, ''), 10)
+  if (!Number.isNaN(v) && WIDTH_OPTIONS.some((w) => w.v === v) && v !== pgWidth.value) pgWidth.value = v
+})
 // 0 = 满宽：CSS 里 max-width: none 是合法值，直接交给 var
 const pgWidthStyle = computed(() => (pgWidth.value > 0 ? pgWidth.value + 'px' : 'none'))
 
-const pgTall = ref(localStorage.getItem(TKEY) === '1')
+const pgTall = ref(prefGet(TKEY, '') === '1')
+loadPrefs().then(() => { const v = prefGet(TKEY, ''); if (v !== '' && (v === '1') !== pgTall.value) pgTall.value = v === '1' })
 function toggleTall() {
   pgTall.value = !pgTall.value
-  try { localStorage.setItem(TKEY, pgTall.value ? '1' : '0') } catch { /* 忽略 */ }
+  prefSet(TKEY, pgTall.value ? '1' : '0')
   scrollBottom(true)
   nextTick(measureChat)
 }
@@ -329,7 +337,7 @@ function blankSession() {
   return { title: '新会话', created: Date.now(), updated: Date.now() }
 }
 function authHeaders() {
-  return { Authorization: `Bearer ${localStorage.getItem('llama_token')}` }
+  return {}   // cookie 鉴权：不再手拼 Authorization
 }
 async function apiGet(path) {
   const resp = await fetch(path, { headers: { Accept: 'application/json', ...authHeaders() } })
@@ -524,9 +532,8 @@ function bindTaResize() {
 // ---------------- 聊天 ----------------
 async function loadInfo() {
   try {
-    const token = localStorage.getItem('llama_token')
     const resp = await fetch(`/api/hosts/${encodeURIComponent(props.hostId)}/playground`, {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+      headers: { Accept: 'application/json' },
     })
     if (resp.ok) info.value = await resp.json()
   } catch (e) { /* 忽略 */ }
@@ -654,12 +661,10 @@ async function send() {
   abortCtrl = new AbortController()
   scrollBottom(true)
   try {
-    const token = localStorage.getItem('llama_token')
     const resp = await fetch(`/api/hosts/${encodeURIComponent(props.hostId)}/chat`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
       },
       signal: abortCtrl.signal,
       body: JSON.stringify({
@@ -743,7 +748,7 @@ async function runStress() {
   try {
     const resp = await fetch(`/api/hosts/${encodeURIComponent(props.hostId)}/stress`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('llama_token')}` },
+      headers: { 'Content-Type': 'application/json' },
       signal: stressAbort.signal,
       body: JSON.stringify({ ...stressCfg }),
     })

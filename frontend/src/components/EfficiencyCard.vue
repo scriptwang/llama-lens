@@ -113,9 +113,8 @@ async function load() {
   const seq = ++reqSeq
   loading.value = true
   try {
-    const token = localStorage.getItem('llama_token')
     const resp = await fetch(`/api/efficiency?host_id=${encodeURIComponent(props.hostId)}&start=${s}&end=${e}`, {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+      headers: { Accept: 'application/json' },
     })
     if (seq !== reqSeq) return  // 已有更新请求，丢弃过期响应
     if (resp.ok) {

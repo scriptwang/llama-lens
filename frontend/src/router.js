@@ -14,12 +14,15 @@ const router = createRouter({
   ]
 })
 
-// 无 token 一律进登录页；auth 关闭时 LoginView 会自动以 local 登录放行
-router.beforeEach((to) => {
-  const token = localStorage.getItem('llama_token')
-  if (!token && to.path !== '/login') {
-    return { path: '/login', query: { redirect: to.fullPath } }
-  }
+// 会话=服务器 httpOnly cookie：首跳 /auth/me 验一次（store 缓存结果），之后走内存态。
+// auth 关闭时 LoginView 会自动以 local 登录放行。
+router.beforeEach(async (to) => {
+  if (to.path === '/login') return
+  const { useAuthStore } = await import('./stores/auth')
+  const store = useAuthStore()
+  if (store.session === false) return { path: '/login', query: { redirect: to.fullPath } }
+  const okSession = await store.checkSession()
+  if (!okSession) return { path: '/login', query: { redirect: to.fullPath } }
 })
 
 export default router

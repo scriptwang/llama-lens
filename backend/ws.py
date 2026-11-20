@@ -31,7 +31,7 @@ def _ws_auth(ws: WebSocket) -> bool:
     """WS 鉴权：auth 关闭放行；否则校验 query 参数 token。"""
     if not ctl_settings.auth_enabled:
         return True
-    token = ws.query_params.get("token", "")
+    token = ws.cookies.get("llmlens_session", "") or ws.query_params.get("token", "")
     if not token:
         return False
     try:

@@ -134,15 +134,32 @@ export const termDisplay = reactive({
   palette: storedPalette(),
 })
 
+// 服务器 prefs 权威（跨设备），localStorage 是缓存；到达后校正响应式值，打开中的终端即时生效
+import { prefGet as _pg, prefSet as _ps, loadPrefs as _pl } from './prefs'
+queueMicrotask(() => _pl().then(() => {
+  const f = _pg(FONT_KEY, '')
+  if (f && clampFont(f) !== termDisplay.fontSize) {
+    termDisplay.fontSize = clampFont(f)
+    try { localStorage.setItem(FONT_KEY, String(termDisplay.fontSize)) } catch (e) { /* ignore */ }
+  }
+  const p = _pg(PALETTE_KEY, '')
+  if (p && PALETTE_BY_ID.has(p) && p !== termDisplay.palette) {
+    termDisplay.palette = p
+    try { localStorage.setItem(PALETTE_KEY, p) } catch (e) { /* ignore */ }
+  }
+}))
+
 export function setTermFontSize(v) {
   termDisplay.fontSize = clampFont(v)
   try { localStorage.setItem(FONT_KEY, String(termDisplay.fontSize)) } catch (e) { /* 隐私模式忽略 */ }
+  _ps(FONT_KEY, String(termDisplay.fontSize))
 }
 
 export function setTermPalette(id) {
   if (!PALETTE_BY_ID.has(id)) return
   termDisplay.palette = id
   try { localStorage.setItem(PALETTE_KEY, id) } catch (e) { /* 隐私模式忽略 */ }
+  _ps(PALETTE_KEY, id)
 }
 
 // 解析实际生效的 xterm 配色：固定主题直接用；auto 按面板主题映射，未知深色兜底 Tokyo Night

@@ -61,9 +61,8 @@ const props = defineProps({
 const tokensPerDay = ref(null)
 onMounted(async () => {
   try {
-    const token = localStorage.getItem('llama_token')
     const resp = await fetch(`/api/efficiency?host_id=${encodeURIComponent(props.host.id)}&range=24h`, {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+      headers: { Accept: 'application/json' },
     })
     if (resp.ok) {
       const d = await resp.json()

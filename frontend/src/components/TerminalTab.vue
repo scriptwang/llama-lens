@@ -100,6 +100,7 @@ import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import { FullScreen } from '@element-plus/icons-vue'
 import http from '../api/client'
+import { prefGet, prefSet, loadPrefs } from '../prefs'
 import { api } from '../api'
 import SplitPane from './SplitPane.vue'
 import FilePanel from './FilePanel.vue'
@@ -354,24 +355,37 @@ function pickSession(paneNode, newId) {
   save()
 }
 
-// ---------------- 持久化（localStorage：标签 + 各标签布局，刷新后恢复） ----------------
-function save() {
-  try {
-    const all = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '{}')
-    all[props.hostId] = {
-      tabs: tabs.value.map((t) => ({
-        id: t.id, title: t.title,
-        sessions: t.sessions.map((s) => ({ id: s.id, title: s.title, tmuxName: s.tmuxName })),
-        layout: t.layout, activeId: t.activeId,
-      })),
-      activeTabId: activeTabId.value,
-    }
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(all))
-  } catch { /* 忽略 */ }
+// ---------------- 持久化（服务器 term_sessions：标签+布局跨浏览器携带；旧 LS 键一次性上收） ----------------
+let sessCache = null          // {hostId: entry}，模块级：多主机 Tab 共用一次 GET
+const sessTimers = new Map()
+async function serverSessions() {
+  if (sessCache) return sessCache
+  try { sessCache = ((await http.get('/term/sessions', { silent: true })) || {}).sessions || {} }
+  catch { sessCache = {} }
+  return sessCache
 }
-function load() {
+function buildEntry() {
+  return {
+    tabs: tabs.value.map((t) => ({
+      id: t.id, title: t.title,
+      sessions: t.sessions.map((s) => ({ id: s.id, title: s.title, tmuxName: s.tmuxName })),
+      layout: t.layout, activeId: t.activeId,
+    })),
+    activeTabId: activeTabId.value,
+  }
+}
+function save() {
+  const entry = buildEntry()
+  if (!sessCache) sessCache = {}
+  sessCache[props.hostId] = entry
+  clearTimeout(sessTimers.get(props.hostId))
+  sessTimers.set(props.hostId, setTimeout(() => {
+    http.put(`/term/sessions/${encodeURIComponent(props.hostId)}`, { value: entry }, { silent: true }).catch(() => {})
+  }, 800))
+}
+async function load() {
   try {
-    const all = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '{}')
+    const all = await serverSessions()
     const saved = all[props.hostId]
     if (!saved) return
     if (Array.isArray(saved.tabs) && saved.tabs.length) {
@@ -415,28 +429,40 @@ async function resolveDbId() {
 // （含 tmuxName，即远端 tmux 会话的名字）全体变孤儿：刷新 = 全新 tmux 窗口，
 // 用户视角就是「会话没保持住」。这里把数字键条目搬到对应 name 键；两边都有布局时
 // 新键为准（用户后来用的那套赢），数字键怎么都是垃圾，一律删。
+// 旧 localStorage 键一次性上收：数字键→name 键（2026-11-13 教训保留），再逐个上传服务器。
+// 服务器已有该主机数据＝服务器赢（新权威），旧浏览器残值直接丢弃。
 async function migrateLegacyKeys() {
   try {
-    const all = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '{}')
+    const raw = localStorage.getItem(SESSIONS_KEY)
+    if (!raw) return
+    const all = JSON.parse(raw || '{}')
     const legacy = Object.keys(all).filter((k) => /^\d+$/.test(k))
-    if (!legacy.length) return
-    const hosts = await api.hosts()
-    const byDb = new Map(hosts.filter((h) => h.db_id != null).map((h) => [String(h.db_id), h.id]))
-    for (const k of legacy) {
-      const entry = all[k]
-      const name = byDb.get(k)
-      const keep = all[name] && (all[name].tabs || []).length
-      if (name && entry && !keep) all[name] = entry
-      delete all[k]
+    if (legacy.length) {
+      const hosts = await api.hosts()
+      const byDb = new Map(hosts.filter((h) => h.db_id != null).map((h) => [String(h.db_id), h.id]))
+      for (const k of legacy) {
+        const entry = all[k]
+        const name = byDb.get(k)
+        const keep = all[name] && (all[name].tabs || []).length
+        if (name && entry && !keep) all[name] = entry
+        delete all[k]
+      }
     }
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(all))
+    const srv = await serverSessions()
+    let ok = true
+    for (const [hid, entry] of Object.entries(all)) {
+      if (hid && !srv[hid] && (entry?.tabs?.length || entry?.sessions?.length)) {
+        await http.put(`/term/sessions/${encodeURIComponent(hid)}`, { value: entry }, { silent: true }).then(() => { srv[hid] = entry }).catch(() => { ok = false })
+      }
+    }
+    if (ok) localStorage.removeItem(SESSIONS_KEY)   // 全部安置妥当才删源，失败下次再试
   } catch { /* 忽略：迁移失败最坏维持现状 */ }
 }
 
 async function ensureLoaded() {
   if (tabs.value.length) return
   await migrateLegacyKeys()
-  load()
+  await load()
   if (!tabs.value.length) addTab()
 }
 
@@ -445,7 +471,8 @@ async function ensureLoaded() {
 // 纯 CSS（fixed + inset:0），不测 getBoundingClientRect、不写 calc(100vh − 魔术数)：
 // 高度交给 .term-body { flex: 1 }，xterm 的行列由 TermSession 里的 ResizeObserver 重新 fit。
 const FILL_KEY = 'llmlens.term.fill'
-const fill = ref(localStorage.getItem(FILL_KEY) === '1')
+const fill = ref(prefGet(FILL_KEY, '') === '1')
+loadPrefs().then(() => { const v = prefGet(FILL_KEY, ''); if (v !== '' && (v === '1') !== fill.value) fill.value = v === '1' })
 
 function applyBodyLock(on) {
   // 铺满时锁掉整页滚动：留着页面滚动条就等于右边还有一条没盖住的空白，看着像没铺满
@@ -454,7 +481,7 @@ function applyBodyLock(on) {
 
 function toggleFill() {
   fill.value = !fill.value
-  try { localStorage.setItem(FILL_KEY, fill.value ? '1' : '0') } catch { /* 忽略 */ }
+  prefSet(FILL_KEY, fill.value ? '1' : '0')
   applyBodyLock(fill.value && props.active)
 }
 
@@ -469,7 +496,7 @@ const FP_W_MAX = 900
 const FP_W_DEFAULT = 460
 const fpWidth = ref(FP_W_DEFAULT)
 function loadFpWidth() {
-  const v = parseInt(localStorage.getItem(FP_W_KEY) || '', 10)
+  const v = parseInt(prefGet(FP_W_KEY, '') || '', 10)
   if (Number.isFinite(v) && v >= FP_W_MIN && v <= FP_W_MAX) fpWidth.value = v
 }
 function startFpDrag(ev) {
@@ -484,7 +511,7 @@ function startFpDrag(ev) {
   const up = () => {
     window.removeEventListener('mousemove', move)
     window.removeEventListener('mouseup', up)
-    try { localStorage.setItem(FP_W_KEY, String(fpWidth.value)) } catch { /* 忽略 */ }
+    prefSet(FP_W_KEY, String(fpWidth.value))
   }
   window.addEventListener('mousemove', move)
   window.addEventListener('mouseup', up)

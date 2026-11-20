@@ -41,6 +41,7 @@ const fpQuery = ref('')
 const fpShowHidden = ref(false)
 
 // 排序 / 显示偏好：按浏览器记忆（个人视图设置，不入库）
+import { prefGet as lsGet, prefSet as lsSet, loadPrefs as prefsBoot } from '../prefs'
 const PREF_KEY = 'llamalens.fpPrefs'
 const fpSort = ref({ key: 'name', dir: 1 })
 const fpDirFirst = ref(true)
@@ -54,7 +55,7 @@ const FAVS_KEY = 'llama_favs'   // 旧版 localStorage 键：只做一次性迁�
 
 function loadPrefs() {
   try {
-    const p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}')
+    const p = JSON.parse(lsGet(PREF_KEY, '{}') || '{}')
     if (p.sort && p.sort.key) fpSort.value = p.sort
     if (typeof p.dirFirst === 'boolean') fpDirFirst.value = p.dirFirst
     if (typeof p.showHidden === 'boolean') fpShowHidden.value = p.showHidden
@@ -68,15 +69,14 @@ function loadPrefs() {
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
-  try {
-    localStorage.setItem(PREF_KEY, JSON.stringify({
-      sort: fpSort.value, dirFirst: fpDirFirst.value,
-      showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
-      mdView: fpMdView.value, drawerH: fpDrawerH.value, lbWrap: lbWrap.value, tocOn: tocOn.value,
-    }))
-  } catch { /* 忽略 */ }
+  lsSet(PREF_KEY, JSON.stringify({
+    sort: fpSort.value, dirFirst: fpDirFirst.value,
+    showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
+    mdView: fpMdView.value, drawerH: fpDrawerH.value, lbWrap: lbWrap.value, tocOn: tocOn.value,
+  }))
 }
 watch(fpMdView, savePrefs)
+prefsBoot().then(() => loadPrefs())
 
 // ---------------- 列表 ----------------
 function colShown(col, applyQuery) {
@@ -363,7 +363,13 @@ function migrateFavs() {
   try {
     const all = JSON.parse(localStorage.getItem('llama_favs') || '{}')
     const arr = Array.isArray(all[props.dbId]) ? all[props.dbId] : []
-    if (!arr.length) return
+    if (!arr.length) {
+      // 本主机无旧藏：清掉该键位；整包空了就删整个死键
+      delete all[props.dbId]
+      if (!Object.keys(all).length) localStorage.removeItem('llama_favs')
+      else localStorage.setItem('llama_favs', JSON.stringify(all))
+      return
+    }
     if (Object.keys(fpMarks.value).length) return   // 库里已有标记：不重复合入
     arr.forEach((p) => markPut(p, { starred: 1, dir: 1 }))
     delete all[props.dbId]
@@ -498,13 +504,12 @@ function fpDownload(e, base) {
   // 直链 + token：浏览器原生下载管理器流式写盘（大文件不占内存、不阻塞页面）
   const p = fpJoin(base || fpPath.value, e.name)
   const a = document.createElement('a')
-  a.href = `/api/hosts/${props.dbId}/files/download?path=${encodeURIComponent(p)}&token=${tokenQS()}`
+  a.href = `/api/hosts/${props.dbId}/files/download?path=${encodeURIComponent(p)}`
   a.download = e.name
   document.body.appendChild(a)
   a.click()
   a.remove()
 }
-function tokenQS() { return encodeURIComponent(localStorage.getItem('llama_token') || '') }
 
 // ---------------- 媒体预览（2026-11-19 用户点单）：媒体文件单击开预览，
 // ←/→ 在当前目录媒体间切换，Esc 关；超大文件不自动加载只给下载 ----------------
@@ -531,7 +536,7 @@ const _THUMB_FAIL_V = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="ht
 function thumbKindOf(name) { const i = (name || '').lastIndexOf('.'); return i > 0 ? (THUMB_KIND[name.slice(i + 1).toLowerCase()] || '') : '' }
 function thumbFail(e) { return thumbKindOf(e.name) === 'v' ? _THUMB_FAIL_V : _THUMB_FAIL_I }
 function thumbUrlRaw(name, base, mtime) {
-  return `/api/hosts/${props.dbId}/files/thumb?path=${encodeURIComponent(fpJoin(base, name))}&v=${mtime || 0}&token=${encodeURIComponent(tokenQS())}`
+  return `/api/hosts/${props.dbId}/files/thumb?path=${encodeURIComponent(fpJoin(base, name))}&v=${mtime || 0}`
 }
 const fpPreview = ref(null) // { kind, entry, url, tooBig, colPath }
 // 灯箱按类型操作态：文本换行(prefs) / 播放倍速 / 图片缩放平移
@@ -557,7 +562,7 @@ const fpLbPos = computed(() => {
   return i >= 0 ? (i + 1) + ' / ' + fpMediaList.value.length : ''
 })
 function mediaUrl(e, base) {
-  return '/api/hosts/' + props.dbId + '/files/download?path=' + encodeURIComponent(fpJoin(base, e.name)) + '&token=' + tokenQS()
+  return '/api/hosts/' + props.dbId + '/files/download?path=' + encodeURIComponent(fpJoin(base, e.name))
 }
 function fpPreviewOf(e, base) {
   const kind = mediaKind(e)
@@ -884,7 +889,7 @@ async function fpArchive(e, base) {
     )
   } catch { return }
   const a = document.createElement('a')
-  a.href = `/api/hosts/${props.dbId}/files/archive?path=${encodeURIComponent(p)}&token=${tokenQS()}`
+  a.href = `/api/hosts/${props.dbId}/files/archive?path=${encodeURIComponent(p)}`
   a.download = `${name}.tar.gz`
   document.body.appendChild(a)
   a.click()

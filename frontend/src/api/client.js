@@ -2,13 +2,15 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import router from '../router'
 
-const http = axios.create({ baseURL: '/api', timeout: 120000 })
+// 会话失效（cookie 过期/登出）：把 auth store 的会话态判死，防 guard 的缓存把它当活的
+function markSessionDead() {
+  import('../stores/auth').then(({ useAuthStore }) => {
+    try { useAuthStore().session = false } catch { /* store 未就绪 */ }
+  }).catch(() => {})
+}
 
-http.interceptors.request.use((cfg) => {
-  const token = localStorage.getItem('llama_token')
-  if (token) cfg.headers.Authorization = `Bearer ${token}`
-  return cfg
-})
+const http = axios.create({ baseURL: '/api', timeout: 120000, withCredentials: true })
+// 鉴权走 httpOnly cookie（登录时后端下发）：JS 拿不到 token，URL 也不再带 token。
 
 http.interceptors.response.use(
   (res) => {
@@ -16,7 +18,7 @@ http.interceptors.response.use(
     if (body && typeof body === 'object' && 'code' in body) {
       if (body.code === 0) return body.data
       if (body.code === 3001) {
-        localStorage.removeItem('llama_token')
+        markSessionDead()
         router.push('/login')
       }
       if (!res.config?.silent) ElMessage.error(body.msg || '请求失败')
@@ -27,7 +29,7 @@ http.interceptors.response.use(
   (err) => {
     const body = err.response?.data
     if (err.response?.status === 401 || body?.code === 3001) {
-      localStorage.removeItem('llama_token')
+      markSessionDead()
       router.push('/login')
     }
     if (!err.config?.silent) ElMessage.error(body?.msg || err.message || '网络错误')
