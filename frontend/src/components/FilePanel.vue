@@ -188,7 +188,7 @@ let flatJump = null              // 双击跳转后待选中的文件
 function fpToggleFlat() {
   fpFlat.value = !fpFlat.value
   if (fpFlat.value) fpLoadFlat()
-  else { fpFlatData.value = { path: '', items: [], limit: 400 }; fpFlatSel.value = ''; flatJump = null }
+  else { fpFlatData.value = { path: '', items: [], limit: 400 }; fpFlatSel.value = ''; flatJump = null; fpColsScrollEnd() }
 }
 async function fpLoadFlat() {
   if (!props.dbId) return
@@ -852,13 +852,22 @@ async function copyText(t) {
 function onGlobalKey(ev) {
   if (fpPreview.value) {
     if (ev.key === 'Escape') fpPreview.value = null
+    else if (ev.key === ' ' && !/^(VIDEO|AUDIO|INPUT|TEXTAREA)$/.test((ev.target && ev.target.tagName) || '') && !(ev.target && ev.target.isContentEditable)) {
+      // 空格 = Quick Look 的对称开关：开→关。聚焦视频/音频时让位给原生播放暂停；
+      // preventDefault 顺带掐掉 keyup 对按钮的再次触发（否则刚点过 ‹ 再按空格会倒退翻页）
+      ev.preventDefault(); fpPreview.value = null
+    }
     else if (ev.key === 'ArrowLeft') fpPreviewStep(-1)
     else if (ev.key === 'ArrowRight') fpPreviewStep(1)
     return
   }
   if (fpFlat.value) {
-    // 拉平模式：列视图隐藏中，列导航键让路；Esc 退出拉平
+    // 拉平模式：列视图隐藏中，列导航键让路；Esc 退出拉平；空格 = 放大当前预览（与列模式对称）
     if (ev.key === 'Escape') { ev.stopPropagation(); fpToggleFlat() }
+    else if (ev.key === ' ') {
+      const se = fpSideEntry.value
+      if (se && !se.entry.is_dir) { ev.preventDefault(); fpPreviewOf(se.entry, se.base) }
+    }
     return
   }
   if (ev.key === 'Escape') {
