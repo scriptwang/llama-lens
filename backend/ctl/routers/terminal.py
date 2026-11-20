@@ -686,7 +686,7 @@ def search_names(host_id: int, q: str, root: str = "/", limit: int = 300, timeou
                     " -prune -o -iname " + pat + " -printf '%T@\\t%s\\t%m\\t%P\\n' 2>/dev/null; "
                     "echo -n $'\\n__RC__'$?; } | sort -rn | head -n " + str(lim + 2))
 
-        def parse_out(text):
+        def parse_out(text, top=None):
             items, rc = [], None
             for line in (text or "").splitlines():
                 if line.startswith("__RC__"):
@@ -698,9 +698,12 @@ def search_names(host_id: int, q: str, root: str = "/", limit: int = 300, timeou
                     mt = float(parts[0]); md = int(parts[2], 8)
                 except ValueError:
                     continue
-                items.append({"rel": parts[3],
-                              "size": int(parts[1]) if parts[1].isdigit() else 0,
-                              "mtime": mt, "mode": md})
+                it = {"rel": parts[3],
+                      "size": int(parts[1]) if parts[1].isdigit() else 0,
+                      "mtime": mt, "mode": md}
+                if top and top != p:
+                    it["top"] = top   # rel 的基准是多通道之一的 top，不是搜索 root；不带 top 前端拼绝对路径会丢段
+                items.append(it)
             return items, rc
 
         # root=/ 时必须顶层并发：find 单进程按目录序扫，SMB(/mnt/k) 若排在队尾 8s 轮不到＝0 结果假阴性。
@@ -732,7 +735,7 @@ def search_names(host_id: int, q: str, root: str = "/", limit: int = 300, timeou
         results = []   # (items, rc)
         if len(tops) == 1:
             _code, out, _err = exec_cmd(client, find_cmd(tops[0]), timeout=T + 15)
-            results = [parse_out(out)]
+            results = [parse_out(out, tops[0])]
         else:
             from concurrent.futures import ThreadPoolExecutor
 
@@ -752,7 +755,7 @@ def search_names(host_id: int, q: str, root: str = "/", limit: int = 300, timeou
                             break
                         buf += d
                     ch.recv_exit_status()
-                    return parse_out(buf.decode("utf-8", "replace"))
+                    return parse_out(buf.decode("utf-8", "replace"), top)
                 except Exception:
                     return [], "err"
                 finally:

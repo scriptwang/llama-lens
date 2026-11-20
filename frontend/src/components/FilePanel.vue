@@ -218,8 +218,8 @@ function fpFlatSortBy(k) {
 }
 function dirOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? '' : rel.slice(0, i) + '/' }
 // flat/搜索行的绝对定位：dirOf(fpFlatData.path) 会丢 base 最后一段（历史 bug，嵌套文件 hover 路径与缩略图都错过）
-function fpFlatBase(rel) { const d = dirOf(rel); return d ? fpJoin(fpFlatData.value.path, d.slice(0, -1)) : fpFlatData.value.path }
-function fpFlatFull(r) { const b = fpFlatBase(r.rel); return (b === '/' ? '' : b) + '/' + baseOf(r.rel) }
+function fpFlatBase(r) { const root = r.top || fpFlatData.value.path; const d = dirOf(r.rel); return d ? fpJoin(root, d.slice(0, -1)) : root }
+function fpFlatFull(r) { const b = fpFlatBase(r); return (b === '/' ? '' : b) + '/' + baseOf(r.rel) }
 const fpSearch = ref(null) // { q, root, t, partial } —— 非 null＝flat 表处于搜索结果态
 async function fpRunSearch(root, t) {
   const q = (fpQuery.value || '').trim()
@@ -250,11 +250,11 @@ function fpMarkGo(p, m) {
 }
 function fpFlatPick(row) {
   fpFlatSel.value = row.rel
-  fpShowSide({ name: baseOf(row.rel), is_dir: false, size: row.size, mtime: row.mtime, mode: row.mode }, fpFlatBase(row.rel))
+  fpShowSide({ name: baseOf(row.rel), is_dir: false, size: row.size, mtime: row.mtime, mode: row.mode }, fpFlatBase(row))
 }
 function fpFlatOpen(row) {
   // 双击＝退出拉平、跳到该文件所在列并选中预览——从「哪个最新」无缝接回「它在哪」
-  const base = fpFlatBase(row.rel)
+  const base = fpFlatBase(row)
   fpFlat.value = false
   fpGoCols(base)
   flatJump = { name: baseOf(row.rel) }
@@ -1690,7 +1690,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-for="r in fpFlatSorted" :key="r.rel" class="fp-flat-row" :class="{ sel: fpFlatSel === r.rel }"
                :title="fpFlatFull(r)" @click="fpFlatPick(r)" @dblclick="fpFlatOpen(r)">
             <img v-if="thumbKindOf(baseOf(r.rel))" class="fp-thumb" loading="lazy" draggable="false"
-                 :src="thumbUrlRaw(baseOf(r.rel), fpFlatBase(r.rel), r.mtime)" @error="$event.target.src = thumbFail({ name: baseOf(r.rel) })" />
+                 :src="thumbUrlRaw(baseOf(r.rel), fpFlatBase(r), r.mtime)" @error="$event.target.src = thumbFail({ name: baseOf(r.rel) })" />
             <span class="fp-flat-nm"><i class="fp-flat-dir">{{ dirOf(r.rel) }}</i><b class="fp-flat-base">{{ baseOf(r.rel) }}</b></span>
             <span class="fp-flat-size">{{ fmtSize(r.size) }}</span>
             <span class="fp-flat-time">{{ fmtTime(r.mtime) }}</span>
