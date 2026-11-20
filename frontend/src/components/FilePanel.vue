@@ -536,6 +536,8 @@ function fpPreviewOf(e, base) {
   const url = mediaUrl(e, base)
   fpPreview.value = { kind, entry: e, url, tooBig: (e.size || 0) > MEDIA_MAX[kind], colPath: base }
   lbResetView()   // 翻页后缩放/平移归零，倍速保留（连续看片意图明确）
+  if (lbEdit.value || lbOut.value) { lbEdit.value = false; lbEditReset(); lbOut.value = '' }   // 编辑半路翻页=作废，不串文件
+  if (vidRot.value) vidRot.value = 0
   fpLbText.value = null
   if (kind !== 'text' || fpPreview.value.tooBig) return
   // 注意：必须整体替换 ref.value——直接改局部裸对象属性会绕过 Vue proxy，不触发重渲染
@@ -697,8 +699,16 @@ async function lbCopyAll() {
 }
 function lbResetView() { lbFit.value = true; lbZoom.value = 1; lbPan.value = { x: 0, y: 0 } }
 function lbImgStyle() {
-  return lbFit.value ? { cursor: 'zoom-in' }
-    : { transform: `translate(${lbPan.value.x}px,${lbPan.value.y}px) scale(${lbZoom.value})`, cursor: lbDragOn ? 'grabbing' : 'grab' }
+  const t = []
+  if (!lbFit.value) t.push(`translate(${lbPan.value.x}px,${lbPan.value.y}px) scale(${lbZoom.value})`)
+  if (lbAdj.rotate) t.push(`rotate(${lbAdj.rotate}deg)`)
+  if (lbAdj.flop) t.push('scaleX(-1)')
+  if (lbAdj.flip) t.push('scaleY(-1)')
+  const st = { cursor: lbFit.value ? 'zoom-in' : (lbDragOn ? 'grabbing' : 'grab') }
+  if (t.length) st.transform = t.join(' ')
+  const f = lbEditFilter()
+  if (f) st.filter = f
+  return st
 }
 let lbDragOn = false
 function lbToggle1to1() {
@@ -716,6 +726,8 @@ let lbDrag = null
 function lbDragStart(ev) { if (lbFit.value) return; lbDrag = { x: ev.clientX, y: ev.clientY, px: lbPan.value.x, py: lbPan.value.y }; lbDragOn = true; ev.preventDefault() }
 function lbDragMove(ev) { if (lbDrag) lbPan.value = { x: lbDrag.px + ev.clientX - lbDrag.x, y: lbDrag.py + ev.clientY - lbDrag.y } }
 function lbDragEnd() { lbDrag = null; lbDragOn = false }
+const vidRot = ref(0)   // 视频视图旋转（不写盘；写盘需 ffmpeg 转码，另议）
+function vidRotCycle() { vidRot.value = (vidRot.value + 90) % 360 }
 const LB_RATES = [1, 1.25, 1.5, 2, 0.75]
 function lbRateCycle() {
   lbRate.value = LB_RATES[(LB_RATES.indexOf(lbRate.value) + 1) % LB_RATES.length]
@@ -725,6 +737,50 @@ function lbApplyRate() {
   const m = document.querySelector('.fp-lightbox video, .fp-lightbox audio')
   if (m) m.playbackRate = lbRate.value
 }
+// ---------------- 图片编辑（保存为新文件，原图永不动）----------------
+// 能力对齐 Finder 预览基本操作：旋转/镜像/缩放/对比度/亮度/饱和度/gamma(曲线近似)/格式转换/质量压缩。
+// 预览用 CSS filter/transform 近似（gamma 不映射，诚实标注）；保存走后端 PIL，所见=80% 所得。
+const lbEdit = ref(false)
+const lbAdj = reactive({ rotate: 0, flop: false, flip: false, scale: 1, contrast: 1, brightness: 1, saturation: 1, gamma: 1, quality: 90, fmt: 'png', overwrite: false })
+const lbOut = ref('')
+const lbBusy = ref(false)
+function lbEditReset() { Object.assign(lbAdj, { rotate: 0, flop: false, flip: false, scale: 1, contrast: 1, brightness: 1, saturation: 1, gamma: 1, quality: 90, overwrite: false }) }
+function lbEditDefaultOut() {
+  const name = fpPreview.value?.entry?.name || 'image'
+  const dot = name.lastIndexOf('.')
+  const stem = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : 'png'
+  lbAdj.fmt = ['jpg', 'jpeg', 'png', 'webp', 'bmp'].includes(ext) ? ext : 'png'
+  lbOut.value = stem + '_edit.' + lbAdj.fmt
+}
+function lbEditOpen() { lbEdit.value = !lbEdit.value; if (lbEdit.value && !lbOut.value) lbEditDefaultOut() }
+function lbFmtChange() { const n = lbOut.value.trim(); const dot = n.lastIndexOf('.'); lbOut.value = (dot > 0 ? n.slice(0, dot) : n) + '.' + lbAdj.fmt }
+function lbEditFilter() {
+  const f = []
+  if (Math.abs(lbAdj.contrast - 1) > 1e-3) f.push(`contrast(${lbAdj.contrast})`)
+  if (Math.abs(lbAdj.brightness - 1) > 1e-3) f.push(`brightness(${lbAdj.brightness})`)
+  if (Math.abs(lbAdj.saturation - 1) > 1e-3) f.push(`saturate(${lbAdj.saturation})`)
+  return f.join(' ')
+}
+async function lbEditSave() {
+  const pv = fpPreview.value
+  if (!pv || lbBusy.value || !lbOut.value.trim()) return
+  lbBusy.value = true
+  try {
+    const r = await http.post(`/hosts/${props.dbId}/files/edit_image`, {
+      path: lbPath.value, out: fpJoin(pv.colPath || fpPath.value, lbOut.value.trim()),
+      overwrite: lbAdj.overwrite, rotate: lbAdj.rotate, flop: lbAdj.flop, flip: lbAdj.flip,
+      scale: lbAdj.scale, contrast: lbAdj.contrast, brightness: lbAdj.brightness,
+      saturation: lbAdj.saturation, gamma: lbAdj.gamma, quality: lbAdj.quality,
+    })
+    const d = r.data?.data
+    ElMessage.success('已保存 ' + (d ? fmtSize(d.size) + ' → ' + d.path : ''))
+    lbEdit.value = false; lbEditReset(); lbOut.value = ''
+    fpReloadLast()
+  } catch (e) { ElMessage.warning(e?.response?.data?.msg || '保存失败') }
+  finally { lbBusy.value = false }
+}
+
 // 灯箱内右键菜单：选中→右键→复制 是肌肉记忆，不该让人去顶栏找按钮
 const lbMenu = reactive({ open: false, x: 0, y: 0, sel: '' })
 function lbContextMenu(ev) {
@@ -1775,7 +1831,9 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <button v-if="fpPreview.kind === 'text'" class="fp-q" title="复制全文" @click="lbCopyAll">⎘</button>
           <button v-if="fpPreview.kind === 'text'" class="fp-q" :class="{ on: !lbWrap }" title="软换行开/关（关=保持原行，横向滚动看长行）" @click="lbWrap = !lbWrap">↩</button>
           <button v-if="fpPreview.kind === 'image'" class="fp-q" :class="{ on: !lbFit }" title="原始尺寸/适配（双击图片、滚轮缩放亦可）" @click="lbToggle1to1">1:1</button>
+          <button v-if="fpPreview.kind === 'image'" class="fp-q" :class="{ on: lbEdit }" title="编辑：旋转/镜像/调色/格式/压缩——另存新文件，原图不动" @click="lbEditOpen">✂</button>
           <button v-if="fpPreview.kind === 'video' || fpPreview.kind === 'audio'" class="fp-q" title="播放速度循环切换" @click="lbRateCycle">{{ lbRate }}x</button>
+          <button v-if="fpPreview.kind === 'video'" class="fp-q" title="旋转视图 90°（不改文件；写盘旋转需转码）" @click="vidRotCycle">⟳</button>
         </span>
         <span class="fp-lb-nav">
           <button class="fp-q" title="上一个（← / ↑）" @click="fpPreviewStep(-1)">‹</button>
@@ -1789,7 +1847,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <img v-else-if="fpPreview.kind === 'image'" :src="fpPreview.url" :alt="fpPreview.entry.name"
              :style="lbImgStyle()" @wheel.prevent="lbWheel" @dblclick="lbToggle1to1"
              @mousedown="lbDragStart" @mousemove="lbDragMove" @mouseup="lbDragEnd" @mouseleave="lbDragEnd" />
-        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay @loadedmetadata="lbApplyRate" />
+        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay @loadedmetadata="lbApplyRate"
+             :style="vidRot ? { transform: `rotate(${vidRot}deg)` } : null" />
         <audio v-else-if="fpPreview.kind === 'audio'" :src="fpPreview.url" controls autoplay @loadedmetadata="lbApplyRate" />
         <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text" :class="{ 'md-flex': !!fpLbText && fpLbIsMd && fpMdView }" @scroll.passive="lbTocScroll">
           <div v-if="fpLbText && fpLbText.busy" class="dim">加载中…</div>
@@ -1809,6 +1868,29 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             <pre v-else class="fp-lb-pre" :class="{ nowrap: !lbWrap }" v-html="fpLbHtml"></pre>
           </template>
         </div>
+      </div>
+      <div v-if="lbEdit && fpPreview.kind === 'image'" class="fp-lb-edit">
+        <span class="fp-lb-edit-btns">
+          <button class="fp-q" title="顺时针 90°" @click="lbAdj.rotate = (lbAdj.rotate + 90) % 360">⟳</button>
+          <button class="fp-q" title="逆时针 90°" @click="lbAdj.rotate = (lbAdj.rotate + 270) % 360">⟲</button>
+          <button class="fp-q" :class="{ on: lbAdj.flop }" title="左右镜像" @click="lbAdj.flop = !lbAdj.flop">⇋</button>
+          <button class="fp-q" :class="{ on: lbAdj.flip }" title="上下镜像" @click="lbAdj.flip = !lbAdj.flip">⇅</button>
+          <button class="fp-q" title="全部调回原样" @click="lbEditReset(); lbFmtChange()">清零</button>
+        </span>
+        <label>对比度 <em>{{ lbAdj.contrast.toFixed(2) }}</em><input type="range" min="0" max="3" step="0.05" v-model.number="lbAdj.contrast"></label>
+        <label>亮度 <em>{{ lbAdj.brightness.toFixed(2) }}</em><input type="range" min="0" max="3" step="0.05" v-model.number="lbAdj.brightness"></label>
+        <label>饱和 <em>{{ lbAdj.saturation.toFixed(2) }}</em><input type="range" min="0" max="3" step="0.05" v-model.number="lbAdj.saturation"></label>
+        <label>灰伽 <em>{{ lbAdj.gamma.toFixed(2) }}</em><input type="range" min="0.2" max="3" step="0.05" v-model.number="lbAdj.gamma" title="中间调曲线（预览不显示，保存后生效）"></label>
+        <label>缩放 <em>{{ lbAdj.scale.toFixed(2) }}×</em><input type="range" min="0.1" max="2" step="0.05" v-model.number="lbAdj.scale"></label>
+        <label v-if="lbAdj.fmt !== 'png' && lbAdj.fmt !== 'bmp'">质量 <em>{{ lbAdj.quality }}</em><input type="range" min="10" max="95" step="1" v-model.number="lbAdj.quality"></label>
+        <label>格式
+          <select v-model="lbAdj.fmt" @change="lbFmtChange">
+            <option value="jpg">jpg</option><option value="png">png</option><option value="webp">webp</option><option value="bmp">bmp</option>
+          </select>
+        </label>
+        <input class="fp-lb-edit-out mono" v-model="lbOut" spellcheck="false" placeholder="另存为（新文件）">
+        <label class="fp-lb-edit-ow"><input type="checkbox" v-model="lbAdj.overwrite">存在则覆盖</label>
+        <button class="fp-q edit-save" :disabled="lbBusy || !lbOut.trim()" @click="lbEditSave">{{ lbBusy ? '保存中…' : '保存' }}</button>
       </div>
       <div v-if="lbMenu.open" class="fcm fcm-lb" :style="{ left: lbMenu.x + 'px', top: lbMenu.y + 'px' }" @click.stop @mousedown.stop>
         <div class="fcm-title">{{ fpPreview.entry.name }}</div>
@@ -1960,6 +2042,17 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-item.sep { height: 1px; padding: 0; margin: 4px 0; background: var(--lc-border, #333); cursor: default; }
 .fcm-lb { width: 200px; }   /* 灯箱内右键菜单：在 .fp-lightbox 层内后置，天然在最上 */
 a.fcm-item { text-decoration: none; }
+.fp-lb-edit { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 9px 14px;
+  border-top: 1px solid #2a3040; background: #12151d; font-size: 12px; color: var(--lc-text-muted, #9aa3b2); }
+.fp-lb-edit-btns { display: inline-flex; gap: 4px; }
+.fp-lb-edit label { display: inline-flex; flex-direction: column; gap: 2px; }
+.fp-lb-edit input[type="range"] { width: 92px; }
+.fp-lb-edit em { font-style: normal; color: var(--lc-text, #cfd4dd); }
+.fp-lb-edit select { background: #0d1017; border: 1px solid #2a3040; border-radius: 5px; color: var(--lc-text, #ddd); padding: 3px 6px; }
+.fp-lb-edit-out { width: 240px; background: #0d1017; border: 1px solid #2a3040; border-radius: 5px; color: var(--lc-text, #ddd); padding: 5px 8px; font-size: 12px; }
+.fp-lb-edit-ow { flex-direction: row; align-items: center; gap: 4px; }
+.fp-lb-edit .edit-save { padding: 5px 14px; border: 1px solid var(--lc-primary, #4d9fff); border-radius: 5px; color: var(--lc-primary, #4d9fff); cursor: pointer; }
+.fp-lb-edit .edit-save:disabled { opacity: .5; cursor: default; }
 
 .fp-d-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
 .fp-d-tbl th { text-align: left; color: var(--lc-text-muted, #888); font-weight: 500; padding: 5px 8px 5px 0; width: 88px; vertical-align: top; }

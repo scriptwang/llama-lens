@@ -766,6 +766,108 @@ def chmod_file(host_id: int, req: ChmodReq, user: str = Depends(get_current_user
         pool.checkin(client)
 
 
+# ---------------- 图片编辑（保存为新文件，原图不动） ----------------
+# 字节经 SFTP 取回，本机 PIL 处理后写回：不依赖目标主机装工具。
+# 能力=Finder 预览基本操作：旋转/镜像/缩放/对比度/亮度/饱和度/gamma(曲线近似)/格式转换(=按保存扩展名)/质量(=压缩)。
+
+class EditImageReq(BaseModel):
+    path: str
+    out: str
+    overwrite: bool = False
+    rotate: int = 0
+    flop: bool = False
+    flip: bool = False
+    scale: float = 1.0
+    contrast: float = 1.0
+    brightness: float = 1.0
+    saturation: float = 1.0
+    gamma: float = 1.0
+    quality: int = 90
+
+_FMT_BY_EXT = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP", "bmp": "BMP"}
+_EDIT_MAX_BYTES = 64 * 1024 * 1024
+
+@router.post("/{host_id}/files/edit_image")
+def edit_image(host_id: int, req: EditImageReq, user: str = Depends(get_current_user)):
+    import io
+    from PIL import Image, ImageEnhance, ImageOps
+    src, dst = _norm_path(req.path), _norm_path(req.out)
+    if req.rotate not in (0, 90, 180, 270):
+        raise ApiError(VALIDATION_FAILED, "rotate 只能 0/90/180/270")
+    src_ext = src.rsplit(".", 1)[-1].lower() if "." in src else ""
+    dst_ext = dst.rsplit(".", 1)[-1].lower() if "." in dst else ""
+    if dst_ext not in _FMT_BY_EXT:
+        raise ApiError(VALIDATION_FAILED, "保存格式只支持 jpg/jpeg/png/webp/bmp（由目标文件名扩展名决定）")
+    scale = min(4.0, max(0.05, float(req.scale or 1.0)))
+    quality = min(95, max(1, int(req.quality or 90)))
+    row = get_host_row(host_id)
+    client = pool.checkout(host_to_conn_dict(row))
+    try:
+        sftp = client.open_sftp()
+        try:
+            try:
+                st = sftp.stat(src)
+            except IOError:
+                raise ApiError(FILE_NOT_FOUND, f"文件不存在：{src}")
+            if statmod.S_ISDIR(st.st_mode):
+                raise ApiError(VALIDATION_FAILED, "这是目录")
+            if (st.st_size or 0) > _EDIT_MAX_BYTES:
+                raise ApiError(VALIDATION_FAILED, f"原图超过 {_EDIT_MAX_BYTES // 1048576}MB，不支持在线编辑")
+            try:
+                sftp.stat(dst); dst_exists = True
+            except IOError:
+                dst_exists = False
+            if dst_exists and not req.overwrite:
+                raise ApiError(VALIDATION_FAILED, f"目标已存在（要覆盖请明确勾选）：{dst}")
+            with sftp.open(src, "rb") as f:
+                data = f.read()
+            try:
+                im = Image.open(io.BytesIO(data))
+                im.load()
+            except Exception:
+                raise ApiError(VALIDATION_FAILED, "PIL 无法解码该图（格式不支持或文件损坏）")
+            if getattr(im, "n_frames", 1) > 1:
+                raise ApiError(VALIDATION_FAILED, "动图不支持编辑（只会保留第一帧，属于骗人）")
+            if req.rotate:
+                im = im.rotate(-req.rotate, expand=True)   # PIL 正角=逆时针；取负成顺时针
+            if req.flop:
+                im = ImageOps.mirror(im)
+            if req.flip:
+                im = ImageOps.flip(im)
+            if abs(scale - 1.0) > 1e-6:
+                im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.LANCZOS)
+            for cls, v in ((ImageEnhance.Contrast, req.contrast), (ImageEnhance.Brightness, req.brightness),
+                           (ImageEnhance.Color, req.saturation)):
+                v = min(3.0, max(0.0, float(v)))
+                if abs(v - 1.0) > 1e-3:
+                    im = cls(im).enhance(v)
+            g = min(5.0, max(0.2, float(req.gamma or 1.0)))
+            if abs(g - 1.0) > 1e-3:
+                lut = [min(255, int(round(255 * pow(i / 255.0, 1.0 / g)))) for i in range(256)]
+                im = im.point(lut * len(im.getbands()))
+            out_fmt = _FMT_BY_EXT[dst_ext]
+            has_alpha = "A" in im.getbands() or im.mode in ("P", "LA")
+            if out_fmt == "JPEG" and has_alpha:
+                base = Image.new("RGB", im.size, (255, 255, 255))
+                base.paste(im.convert("RGBA"), mask=im.convert("RGBA").split()[-1])
+                im = base
+            buf = io.BytesIO()
+            kw = {}
+            if out_fmt in ("JPEG", "WEBP"):
+                kw = {"quality": quality}
+            im.save(buf, format=out_fmt, **kw)
+            blob = buf.getvalue()
+            if len(blob) > _EDIT_MAX_BYTES:
+                raise ApiError(VALIDATION_FAILED, "结果超过 64MB，试调低质量/缩放")
+            with sftp.file(dst, "wb") as f:
+                f.write(blob)
+        finally:
+            sftp.close()
+        return ok({"path": dst, "size": len(blob)})
+    finally:
+        pool.checkin(client)
+
+
 # ---------------- 孤儿会话清理 ----------------
 # 终端跑在 tmux 里以支持刷新恢复；若用户清 localStorage/换浏览器，远端 llama-* 会话会越积越多。
 # 前端传入当前所有标签正在用的会话名（keep），这里杀掉不在 keep 里的 llama-* 会话（安全：只动 llama- 前缀）。
