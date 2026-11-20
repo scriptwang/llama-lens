@@ -600,13 +600,18 @@ function hlJson(s) {
     })
 }
 function hlCode(s, hashCmt) {
-  let out = s.replace(/("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')/g, '<span class="hl-str">$1</span>')
-  if (hashCmt) out = out.replace(/(^|[^"'\S ])(#[^\n]*)/gm, (m, pfx, cmt) => `${pfx}<span class="hl-cmt">${cmt}</span>`)
-  return out.replace(/\b(\d+(?:\.\d+)?)\b/g, (m, num, off, str) => {
-    const before = str.slice(Math.max(0, off - 30), off)
-    if (before.includes('class="hl-str"') && before.lastIndexOf('<span') > before.lastIndexOf('</span>')) return m
-    return `<span class="hl-num">${num}</span>`
-  })
+  // 字符串先藏成字母占位符（无数字，不被数字正则误缠），最后还原；旧版靠回看 30 字符防串内数字，脆
+  const strs = []
+  const enc = i => { let t = ''; do { t += String.fromCharCode(97 + i % 26); i = Math.floor(i / 26) } while (i); return t }
+  const dec = t => { let n = 0; for (let i = t.length - 1; i >= 0; i--) n = n * 26 + (t.charCodeAt(i) - 97); return n }
+  let out = s.replace(/("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')/g,
+    (m) => { strs.push(m); return '\x01' + enc(strs.length - 1) + '\x02' })
+  // 行首或空白后的 # 注释（旧版要求 # 前必须是非空白，行内注释全漏）
+  if (hashCmt) out = out.replace(/(^|\s)(#[^\n]*)/gm, '$1<span class="hl-cmt">$2</span>')
+  // key: 着色（注释后跑，行首 span 头不匹配 key 正则；py 的 else: 等着色无害）
+  out = out.replace(/^([ \t]*)([A-Za-z_][\w.-]*)(:)(?=[ \t]|$)/gm, '$1<span class="hl-key">$2$3</span>')
+  out = out.replace(/\b\d+(?:\.\d+)?\b/g, '<span class="hl-num">$1</span>')
+  return out.replace(/\x01([a-z]+)\x02/g, (m, t) => `<span class="hl-str">${strs[dec(t)]}</span>`)
 }
 const fpSideIsMd = computed(() => sideKind.value === 'text' && isMdName(fpSideEntry.value?.entry?.name))
 const fpSideMdHtml = computed(() => {
@@ -717,6 +722,20 @@ function lbApplyRate() {
   const m = document.querySelector('.fp-lightbox video, .fp-lightbox audio')
   if (m) m.playbackRate = lbRate.value
 }
+// 灯箱内右键菜单：选中→右键→复制 是肌肉记忆，不该让人去顶栏找按钮
+const lbMenu = reactive({ open: false, x: 0, y: 0, sel: '' })
+function lbContextMenu(ev) {
+  if (!fpPreview.value) return
+  lbBgDown = false   // 背景上右键：撤销「点背景关闭」的起手，松开不关灯箱
+  const sel = window.getSelection()
+  const host = ev.currentTarget
+  lbMenu.sel = (sel && !sel.isCollapsed && sel.anchorNode && host.contains(sel.anchorNode) && host.contains(sel.focusNode)) ? sel.toString() : ''
+  lbMenu.x = Math.min(ev.clientX + 2, window.innerWidth - 210)
+  lbMenu.y = Math.min(ev.clientY + 2, window.innerHeight - 175)
+  lbMenu.open = true
+}
+function closeLbMenu() { lbMenu.open = false }
+function lbMenuCopySel() { closeLbMenu(); copyText(lbMenu.sel) }
 
 async function fpArchive(e, base) {
   const root = base || fpPath.value
@@ -927,7 +946,7 @@ async function copyText(t) {
 }
 function onGlobalKey(ev) {
   if (fpPreview.value) {
-    if (ev.key === 'Escape') fpPreview.value = null
+    if (ev.key === 'Escape') { if (lbMenu.open) { lbMenu.open = false; return } fpPreview.value = null }
     else if (ev.key === ' ' && !/^(VIDEO|AUDIO|INPUT|TEXTAREA)$/.test((ev.target && ev.target.tagName) || '') && !(ev.target && ev.target.isContentEditable)) {
       // 空格 = Quick Look 的对称开关：开→关。聚焦视频/音频时让位给原生播放暂停；
       // preventDefault 顺带掐掉 keyup 对按钮的再次触发（否则刚点过 ‹ 再按空格会倒退翻页）
@@ -1366,6 +1385,7 @@ watch([() => fpShownLast.value.length, () => props.active, fpShowHidden], () => 
 onMounted(() => {
   loadPrefs()
   window.addEventListener('click', closeMenu)
+  window.addEventListener('click', closeLbMenu)
   window.addEventListener('keydown', onGlobalKey)
   measureList()
   listRO = new ResizeObserver(remeasure)        // 窗口/分屏尺寸变化 → 每屏行数跟着变
@@ -1678,7 +1698,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
     </div>
 
     <!-- 媒体预览灯箱：图像单击即开（右键菜单也有「预览」），←/→ 切相邻媒体，Esc/点背景关 -->
-    <div v-if="fpPreview" class="fp-lightbox" @mousedown.self="lbBgDown = true" @mouseup.self="lbBgUp" @mouseleave="lbBgDown = false">
+    <div v-if="fpPreview" class="fp-lightbox" @contextmenu.prevent.stop="lbContextMenu"
+      @mousedown.self="lbBgDown = true" @mouseup.self="lbBgUp" @mouseleave="lbBgDown = false">
       <div class="fp-lb-bar">
         <span class="fp-lb-name" :title="fpPreview.entry.name">{{ fpPreview.entry.name }}</span>
         <span class="dim mono">{{ fmtSize(fpPreview.entry.size) }}<template v-if="fpLbPos"> · {{ fpLbPos }}</template></span>
@@ -1714,6 +1735,14 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-else-if="fpLbText && fpLbIsMd && fpMdView" class="fp-md fp-md-lb" v-html="fpLbMdHtml"></div>
           <pre v-else-if="fpLbText" class="fp-lb-pre" :class="{ nowrap: !lbWrap }" v-html="fpLbHtml"></pre>
         </div>
+      </div>
+      <div v-if="lbMenu.open" class="fcm fcm-lb" :style="{ left: lbMenu.x + 'px', top: lbMenu.y + 'px' }" @click.stop @mousedown.stop>
+        <div class="fcm-title">{{ fpPreview.entry.name }}</div>
+        <button v-if="lbMenu.sel" class="fcm-item" @click="lbMenuCopySel">复制选中</button>
+        <button v-if="fpPreview.kind === 'text'" class="fcm-item" :disabled="!!fpPreview.tooBig" @click="closeLbMenu(); lbCopyAll()">复制全文</button>
+        <button class="fcm-item sep" disabled></button>
+        <button class="fcm-item" @click="closeLbMenu(); lbCopyPath()">复制路径</button>
+        <a class="fcm-item" :href="fpPreview.url" :download="fpPreview.entry.name" @click="closeLbMenu()">下载</a>
       </div>
     </div>
 
@@ -1855,6 +1884,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-item:hover:not(:disabled) { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
 .fcm-item.danger { color: #f56c6c; }
 .fcm-item.sep { height: 1px; padding: 0; margin: 4px 0; background: var(--lc-border, #333); cursor: default; }
+.fcm-lb { width: 200px; }   /* 灯箱内右键菜单：在 .fp-lightbox 层内后置，天然在最上 */
+a.fcm-item { text-decoration: none; }
 
 .fp-d-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
 .fp-d-tbl th { text-align: left; color: var(--lc-text-muted, #888); font-weight: 500; padding: 5px 8px 5px 0; width: 88px; vertical-align: top; }
