@@ -23,6 +23,9 @@
   --chip-inset: rgba(0, 0, 0, 0.2);
   --track-bg: rgba(0, 0, 0, 0.3);
   --card-inset-grad: linear-gradient(155deg, rgba(0, 229, 255, 0.06) 0%, rgba(0, 0, 0, 0.22) 55%);
+  /* 灯箱蒙层：恒深半透明（内容区随主题变浅变白，蒙层负责聚焦）；条上文字恒浅 */
+  --lb-mask: rgba(6, 8, 12, 0.88);
+  --lb-fg: #dfe6f3;
   --host-card-grad: linear-gradient(160deg, rgba(0, 229, 255, 0.04) 0%, rgba(0, 0, 0, 0.18) 60%);
 }
 

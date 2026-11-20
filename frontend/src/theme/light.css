@@ -26,6 +26,7 @@ html[data-theme='light'] {
   --track-bg: rgba(87, 96, 106, 0.16);
   --card-inset-grad: linear-gradient(155deg, rgba(9, 105, 218, 0.05) 0%, #f6f8fa 60%);
   --host-card-grad: linear-gradient(160deg, rgba(9, 105, 218, 0.04) 0%, #f6f8fa 60%);
+  --lb-mask: rgba(15, 23, 42, 0.5);
 }
 
 /* 浅色：去玻璃拟态，实底卡片 + 柔和投影 */
