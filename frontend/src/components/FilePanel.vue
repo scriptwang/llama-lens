@@ -204,6 +204,13 @@ function fpFlatSortBy(k) {
 }
 function dirOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? '' : rel.slice(0, i) + '/' }
 function baseOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? rel : rel.slice(i + 1) }
+function fpMarkGo(p, m) {
+  // 收藏条目点击：文件（dir=0）必须进它【所在】目录并用 flatJump 选中它——
+  // 直接把文件路径喂给 fpGoCols 会把最后一段当目录去列，后端回「目录不存在或不可读」
+  // （2026-11-20 用户实报：点侧栏收藏的 json 弹红横幅）。目录照旧直进。
+  if (m && m.dir === 0) { fpGoCols(p.slice(0, p.lastIndexOf('/')) || '/'); flatJump = { name: baseOf(p) } }
+  else fpGoCols(p)
+}
 function fpFlatPick(row) {
   fpFlatSel.value = row.rel
   const base = dirOf(row.rel) ? fpJoin(fpFlatData.value.path, dirOf(row.rel)) : fpFlatData.value.path
@@ -1354,7 +1361,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             <div class="fp-sb-grp-h" :title="dir" @click="fpGoCols(dir)">
               <el-icon class="fpm-ico fold"><Folder /></el-icon><span>{{ dir === '/' ? '/' : baseOf(dir) }}</span>
             </div>
-            <div v-for="[p, m] in its" :key="p" class="fpm-item" :class="{ sub: p !== dir }" :title="m.note ? p + ' · ' + m.note : p" @click="fpGoCols(p)">
+            <div v-for="[p, m] in its" :key="p" class="fpm-item" :class="{ sub: p !== dir }" :title="m.note ? p + ' · ' + m.note : p" @click="fpMarkGo(p, m)">
               <el-icon class="fpm-ico" :class="m.dir === 0 ? 'file' : 'fold'"><component :is="m.dir === 0 ? Document : Folder" /></el-icon>
               <span class="fpm-nm">{{ p === '/' ? '/' : baseOf(p) }}</span>
               <i v-if="m.color" class="fpm-tagdot" :style="{ background: TAG_COLORS[m.color] }" />
