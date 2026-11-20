@@ -63,6 +63,7 @@ function loadPrefs() {
     if (typeof p.sbOn === 'boolean') fpSbOn.value = p.sbOn
     if (typeof p.mdView === 'boolean') fpMdView.value = p.mdView
     if (typeof p.drawerH === 'number') fpDrawerH.value = Math.min(560, Math.max(120, p.drawerH))
+    if (typeof p.lbWrap === 'boolean') lbWrap.value = p.lbWrap
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
@@ -70,7 +71,7 @@ function savePrefs() {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
       showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
-      mdView: fpMdView.value, drawerH: fpDrawerH.value,
+      mdView: fpMdView.value, drawerH: fpDrawerH.value, lbWrap: lbWrap.value,
     }))
   } catch { /* 忽略 */ }
 }
@@ -502,6 +503,14 @@ function mediaKind(e) {
   return i < 0 ? null : (MEDIA_KIND[e.name.slice(i + 1).toLowerCase()] || null)
 }
 const fpPreview = ref(null) // { kind, entry, url, tooBig, colPath }
+// 灯箱按类型操作态：文本换行(prefs) / 播放倍速 / 图片缩放平移
+const lbWrap = ref(true)
+const lbRate = ref(1)
+const lbFit = ref(true)
+const lbZoom = ref(1)
+const lbPan = ref({ x: 0, y: 0 })
+let lbBgDown = false
+watch(lbWrap, savePrefs)   // 必须跟在声明后：早于 const 就 TDZ（31批同款坑）
 const fpLbText = ref(null)  // { busy, text, truncated, error } —— 仅文本类
 const fpMediaList = computed(() => {
   // ←/→ 的媒体序列 = 预览所在那一列的媒体（不是「最后一列」：从旧列放大也能切）
@@ -523,6 +532,7 @@ function fpPreviewOf(e, base) {
   base = base || fpPath.value
   const url = mediaUrl(e, base)
   fpPreview.value = { kind, entry: e, url, tooBig: (e.size || 0) > MEDIA_MAX[kind], colPath: base }
+  lbResetView()   // 翻页后缩放/平移归零，倍速保留（连续看片意图明确）
   fpLbText.value = null
   if (kind !== 'text' || fpPreview.value.tooBig) return
   // 注意：必须整体替换 ref.value——直接改局部裸对象属性会绕过 Vue proxy，不触发重渲染
@@ -604,16 +614,26 @@ const fpSideMdHtml = computed(() => {
   if (!t || t.busy || t.error || !t.text) return undefined
   return mdToHtml(t.text) + (t.truncated ? '<div class="dim">…（已截断至 200KB，全文用下载）</div>' : '')
 })
+function hlExtText(name, text, truncated) {
+  const ext = ((name || '').split('.').pop() || '').toLowerCase()
+  let body
+  if (ext === 'json') body = hlJson(escHtml(text))
+  else if (['py', 'sh', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env', 'rb'].includes(ext)) body = hlCode(escHtml(text), true)
+  else if (['js', 'ts', 'css', 'java', 'c', 'cpp', 'go', 'rs'].includes(ext)) body = hlCode(escHtml(text), false)
+  else body = escHtml(text)
+  return body + (truncated ? '\n<span class="dim">…（截断至 200KB，全文用下载）</span>' : '')
+}
 const fpSideHtml = computed(() => {
   const t = fpSideText.value
   if (!t || t.busy || t.error || !t.text) return undefined   // undefined：Vue 不覆盖占位文本
-  const ext = ((fpSideEntry.value?.entry?.name || '').split('.').pop() || '').toLowerCase()
-  let body
-  if (ext === 'json') body = hlJson(escHtml(t.text))
-  else if (['py', 'sh', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env', 'rb'].includes(ext)) body = hlCode(escHtml(t.text), true)
-  else if (['js', 'ts', 'css', 'java', 'c', 'cpp', 'go', 'rs'].includes(ext)) body = hlCode(escHtml(t.text), false)
-  else body = escHtml(t.text)
-  return body + (t.truncated ? '\\n<span class="dim">…（截断至 200KB，全文用下载）</span>' : '')
+  return hlExtText(fpSideEntry.value?.entry?.name, t.text, t.truncated)
+})
+// 灯箱文本同款高亮；md 渲染态由 fp-md 分支自理
+const fpLbHtml = computed(() => {
+  const t = fpLbText.value
+  if (!t || t.busy || t.error || !t.text) return undefined
+  if (fpLbIsMd.value && fpMdView.value) return undefined
+  return hlExtText(fpPreview.value?.entry?.name, t.text, t.truncated)
 })
 // 预览窗分隔条拖拽：mousedown 起点基准，move 实时改宽（clamp），up 落盘记忆
 let sideDrag = null
@@ -651,6 +671,51 @@ function fpPreviewStep(d) {
   const j = (i < 0 ? (d > 0 ? -1 : 0) : i) + d
   if (j < 0 || j >= list.length) return
   fpPreviewOf(list[j])
+}
+
+// ---------------- 灯箱按类型操作 ----------------
+// ★收藏/复制路径（所有）· 复制全文/原行切换（文本）· 1:1·滚轮缩放·拖拽平移（图片）· 倍速（音视频）
+const lbPath = computed(() => fpPreview.value ? fpJoin(fpPreview.value.colPath || fpPath.value, fpPreview.value.entry.name) : '')
+const lbStarred = computed(() => !!(fpMarks.value[lbPath.value] && fpMarks.value[lbPath.value].starred))
+function lbBgUp() { if (lbBgDown) fpPreview.value = null; lbBgDown = false }   // 按下与抬起都落在背景才算「点背景」，拖选文字不误关
+function lbStar() { markToggleStar(lbPath.value, false) }
+function lbCopyPath() { copyText(lbPath.value) }
+async function lbCopyAll() {
+  if (!fpPreview.value) return
+  try {
+    const r = await fetch(fpPreview.value.url); if (!r.ok) throw new Error('HTTP ' + r.status)
+    await copyText(await r.text())
+  } catch (err) { ElMessage.warning('复制失败：' + err.message) }
+}
+function lbResetView() { lbFit.value = true; lbZoom.value = 1; lbPan.value = { x: 0, y: 0 } }
+function lbImgStyle() {
+  return lbFit.value ? { cursor: 'zoom-in' }
+    : { transform: `translate(${lbPan.value.x}px,${lbPan.value.y}px) scale(${lbZoom.value})`, cursor: lbDragOn ? 'grabbing' : 'grab' }
+}
+let lbDragOn = false
+function lbToggle1to1() {
+  if (!lbFit.value) { lbResetView(); return }
+  const im = document.querySelector('.fp-lightbox img')
+  const ratio = im && im.clientWidth ? (im.naturalWidth || im.clientWidth) / im.clientWidth : 2
+  lbFit.value = false; lbZoom.value = Math.min(12, Math.max(0.2, ratio)); lbPan.value = { x: 0, y: 0 }
+}
+function lbWheel(ev) {
+  ev.preventDefault()
+  if (lbFit.value) lbFit.value = false
+  lbZoom.value = Math.min(12, Math.max(0.2, lbZoom.value * (ev.deltaY < 0 ? 1.15 : 0.87)))
+}
+let lbDrag = null
+function lbDragStart(ev) { if (lbFit.value) return; lbDrag = { x: ev.clientX, y: ev.clientY, px: lbPan.value.x, py: lbPan.value.y }; lbDragOn = true; ev.preventDefault() }
+function lbDragMove(ev) { if (lbDrag) lbPan.value = { x: lbDrag.px + ev.clientX - lbDrag.x, y: lbDrag.py + ev.clientY - lbDrag.y } }
+function lbDragEnd() { lbDrag = null; lbDragOn = false }
+const LB_RATES = [1, 1.25, 1.5, 2, 0.75]
+function lbRateCycle() {
+  lbRate.value = LB_RATES[(LB_RATES.indexOf(lbRate.value) + 1) % LB_RATES.length]
+  lbApplyRate()
+}
+function lbApplyRate() {
+  const m = document.querySelector('.fp-lightbox video, .fp-lightbox audio')
+  if (m) m.playbackRate = lbRate.value
 }
 
 async function fpArchive(e, base) {
@@ -846,8 +911,19 @@ async function runMenu(it) {
   }
 }
 async function copyText(t) {
-  try { await navigator.clipboard.writeText(t); ElMessage.success('已复制路径') }
-  catch { ElMessage.warning('浏览器不允许剪贴板写入，请手动复制') }
+  try {
+    await navigator.clipboard.writeText(t); ElMessage.success('已复制到剪贴板')
+  } catch {
+    // http 非安全上下文没有 Clipboard API（dev.lan:5173 实测 navigator.clipboard=undefined）：
+    // 走 textarea+execCommand 降级，内网 http 部署也能复制
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0'
+      document.body.appendChild(ta); ta.select()
+      const ok = document.execCommand('copy'); ta.remove()
+      ok ? ElMessage.success('已复制到剪贴板') : ElMessage.warning('复制失败，请手动选择')
+    } catch { ElMessage.warning('浏览器不允许剪贴板写入，请手动复制') }
+  }
 }
 function onGlobalKey(ev) {
   if (fpPreview.value) {
@@ -1602,13 +1678,21 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
     </div>
 
     <!-- 媒体预览灯箱：图像单击即开（右键菜单也有「预览」），←/→ 切相邻媒体，Esc/点背景关 -->
-    <div v-if="fpPreview" class="fp-lightbox" @click.self="fpPreview = null">
+    <div v-if="fpPreview" class="fp-lightbox" @mousedown.self="lbBgDown = true" @mouseup.self="lbBgUp" @mouseleave="lbBgDown = false">
       <div class="fp-lb-bar">
         <span class="fp-lb-name" :title="fpPreview.entry.name">{{ fpPreview.entry.name }}</span>
         <span class="dim mono">{{ fmtSize(fpPreview.entry.size) }}<template v-if="fpLbPos"> · {{ fpLbPos }}</template></span>
         <span v-if="fpLbIsMd" class="fp-mdseg">
           <button :class="{ on: fpMdView }" @click="fpMdView = true">渲染</button>
           <button :class="{ on: !fpMdView }" @click="fpMdView = false">源码</button>
+        </span>
+        <span class="fp-lb-ops">
+          <button class="fp-q" :class="{ on: lbStarred }" :title="lbStarred ? '取消收藏' : '收藏（★）'" @click="lbStar">★</button>
+          <button class="fp-q" title="复制路径" @click="lbCopyPath">⧉</button>
+          <button v-if="fpPreview.kind === 'text'" class="fp-q" title="复制全文" @click="lbCopyAll">⎘</button>
+          <button v-if="fpPreview.kind === 'text'" class="fp-q" :class="{ on: !lbWrap }" title="软换行开/关（关=保持原行，横向滚动看长行）" @click="lbWrap = !lbWrap">↩</button>
+          <button v-if="fpPreview.kind === 'image'" class="fp-q" :class="{ on: !lbFit }" title="原始尺寸/适配（双击图片、滚轮缩放亦可）" @click="lbToggle1to1">1:1</button>
+          <button v-if="fpPreview.kind === 'video' || fpPreview.kind === 'audio'" class="fp-q" title="播放速度循环切换" @click="lbRateCycle">{{ lbRate }}x</button>
         </span>
         <span class="fp-lb-nav">
           <button class="fp-q" title="上一个（←）" @click="fpPreviewStep(-1)">‹</button>
@@ -1617,17 +1701,18 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <button class="fp-q" title="关闭（Esc）" @click="fpPreview = null">✕</button>
         </span>
       </div>
-      <div class="fp-lb-body">
+      <div class="fp-lb-body" @mousedown.self="lbBgDown = true" @mouseup.self="lbBgUp">
         <div v-if="fpPreview.tooBig" class="fp-lb-big">文件过大（{{ fmtSize(fpPreview.entry.size) }}），未加载预览 · 用右上 ⬇ 下载</div>
-        <img v-else-if="fpPreview.kind === 'image'" :src="fpPreview.url" :alt="fpPreview.entry.name" />
-        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay />
-        <audio v-else-if="fpPreview.kind === 'audio'" :src="fpPreview.url" controls autoplay />
+        <img v-else-if="fpPreview.kind === 'image'" :src="fpPreview.url" :alt="fpPreview.entry.name"
+             :style="lbImgStyle()" @wheel.prevent="lbWheel" @dblclick="lbToggle1to1"
+             @mousedown="lbDragStart" @mousemove="lbDragMove" @mouseup="lbDragEnd" @mouseleave="lbDragEnd" />
+        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay @loadedmetadata="lbApplyRate" />
+        <audio v-else-if="fpPreview.kind === 'audio'" :src="fpPreview.url" controls autoplay @loadedmetadata="lbApplyRate" />
         <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text">
           <div v-if="fpLbText && fpLbText.busy" class="dim">加载中…</div>
           <div v-else-if="fpLbText && fpLbText.error" class="fp-lb-big">加载失败：{{ fpLbText.error }} · 可用右上 ⬇ 下载</div>
           <div v-else-if="fpLbText && fpLbIsMd && fpMdView" class="fp-md fp-md-lb" v-html="fpLbMdHtml"></div>
-          <pre v-else-if="fpLbText" class="fp-lb-pre">{{ fpLbText.text }}<span v-if="fpLbText.truncated" class="dim">
-…（已截断至 200KB，全文用右上 ⬇ 下载）</span></pre>
+          <pre v-else-if="fpLbText" class="fp-lb-pre" :class="{ nowrap: !lbWrap }" v-html="fpLbHtml"></pre>
         </div>
       </div>
     </div>
@@ -1869,6 +1954,17 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
   text-overflow: ellipsis; max-width: 58vw; }
 .fp-lb-nav { margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .fp-lb-nav .fp-q { font-size: 16px; color: inherit; text-decoration: none; }
+.fp-lb-ops { display: inline-flex; gap: 4px; align-items: center; }
+.fp-lb-ops .fp-q { font-size: 13px; color: inherit; }
+.fp-lb-ops .fp-q.on { color: var(--lc-primary, #409eff); background: color-mix(in srgb, var(--lc-primary, #409eff) 15%, transparent); }
+.fp-lb-pre.nowrap { white-space: pre; word-break: normal; }
+.fp-lb-text:has(.fp-lb-pre.nowrap) { overflow-x: auto; }
+.fp-lb-pre :deep(.hl-key) { color: var(--lc-primary, #409eff); }
+.fp-lb-pre :deep(.hl-str) { color: var(--lc-success, #2eaa5e); }
+.fp-lb-pre :deep(.hl-num) { color: var(--lc-warning, #e6a23c); }
+.fp-lb-pre :deep(.hl-kw) { color: var(--lc-danger, #f56c6c); font-weight: 600; }
+.fp-lb-pre :deep(.hl-cmt) { color: var(--lc-text-muted, #888); font-style: italic; }
+.fp-lb-body img { user-select: none; }
 .fp-lb-body { flex: 1; display: flex; align-items: center; justify-content: center;
   min-height: 0; padding: 0 28px 28px; }
 .fp-lb-body img { max-width: 94%; max-height: 100%; object-fit: contain; border-radius: 6px;
