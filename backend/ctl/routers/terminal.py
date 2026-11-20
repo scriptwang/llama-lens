@@ -263,9 +263,21 @@ def _list_dir(client, path: str) -> list:
                 "gid": attr.st_gid,
             })
         entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
-        return entries
     finally:
         sftp.close()
+    # 软链指向哪：一条 find 批量取本层全部链接目标（%l），不逐条 lstat
+    if any((e["mode"] or 0) & 0o170000 == 0o120000 for e in entries):
+        try:
+            _code, out, _err = exec_cmd(client, f"find {shlex.quote(path)} -maxdepth 1 -type l -printf '%f\t%l\n' 2>/dev/null", timeout=10)
+            for line in (out or "").splitlines():
+                nm, _, tgt = line.partition("\t")
+                for e in entries:
+                    if e["name"] == nm:
+                        e["link_target"] = tgt
+                        break
+        except Exception:
+            pass  # 拿不到指向不影响列表（行内不显灰字）
+    return entries
 
 
 @router.get("/{host_id}/files")

@@ -1157,7 +1157,7 @@ function cnType(t) { return TYPE_CN[t] || t || '' }
 function isLinkOf(e) { return ((e.mode || 0) & 0o170000) === 0o120000 }
 
 function rowTitle(e) {
-  if (isLinkOf(e)) return `${e.name}：符号链接（点开跟随目标）；大小列的字节数是链接串本身，不是内容`
+  if (isLinkOf(e)) return `${e.name}：符号链接${e.link_target ? ' → ' + e.link_target : ''}（点开跟随目标）；大小列的字节数是链接串本身，不是内容`
   return `${e.name}（${e.is_dir ? '目录' : '文件'}，右键更多操作）`
 }
 
@@ -1265,6 +1265,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                  @contextmenu.stop.prevent="openMenu($event, e, col.path)">
               <el-icon class="fp-ico"><Folder v-if="e.is_dir" /><Link v-else-if="isLinkOf(e)" /><Document v-else /></el-icon>
               <span class="fp-name">{{ e.name }}</span>
+              <i v-if="e.link_target" class="fp-link-to" :title="e.link_target">→ {{ e.link_target }}</i>
               <span v-if="e.is_dir" class="fp-chev">›</span>
             </div>
             <div v-if="col.err" class="fp-empty">{{ col.err }}</div>
@@ -1311,6 +1312,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             <div v-if="fpSideEntry.entry.mtime"><i>修改</i><span class="mono">{{ fmtTime(fpSideEntry.entry.mtime) }}</span></div>
             <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
             <div v-if="fpSideEntry.entry.uid != null"><i>属主</i><span class="mono">{{ fpSideEntry.entry.uid }}/{{fpSideEntry.entry.gid }}</span></div>
+            <div v-if="fpSideEntry.entry.link_target"><i>指向</i><span class="mono" style="word-break:break-all">{{ fpSideEntry.entry.link_target }}</span></div>
           </div>
           <div class="fp-side-ops">
             <el-button v-if="!fpSideEntry.entry.is_dir" size="small" @click="fpDownload(fpSideEntry.entry, fpSideEntry.base)">下载</el-button>
@@ -1455,6 +1457,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
    半透明底 + 左侧实色条：既一眼定位，文字又保持本色 */
 .fp-row.sel { background: color-mix(in srgb, var(--lc-primary, #409eff) 24%, transparent);
   box-shadow: inset 2px 0 0 var(--lc-primary, #409eff); }
+.fp-link-to { font-style: normal; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--lc-text-muted, #888); font-size: 11px; margin-left: 6px; opacity: 0.85; }
 .fp-chev { margin-left: auto; color: var(--lc-text-muted, #999); font-size: 15px; line-height: 1; }
 .fp-col-note { font-size: 11px; padding: 5px 10px; }
 .fp-ico { color: var(--lc-text-muted, #999); }
