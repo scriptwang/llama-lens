@@ -624,26 +624,27 @@ const fpSideMdHtml = computed(() => {
   if (!t || t.busy || t.error || !t.text) return undefined
   return mdToHtml(t.text) + (t.truncated ? '<div class="dim">…（已截断至 200KB，全文用下载）</div>' : '')
 })
-function hlExtText(name, text, truncated) {
-  const ext = ((name || '').split('.').pop() || '').toLowerCase()
-  let body
-  if (ext === 'json') body = hlJson(escHtml(text))
-  else if (['py', 'sh', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env', 'rb'].includes(ext)) body = hlCode(escHtml(text), true)
-  else if (['js', 'ts', 'css', 'java', 'c', 'cpp', 'go', 'rs'].includes(ext)) body = hlCode(escHtml(text), false)
-  else body = escHtml(text)
-  return body + (truncated ? '\n<span class="dim">…（截断至 200KB，全文用下载）</span>' : '')
+function hlRowHtml(ext, line) {
+  if (ext === 'json') return hlJson(line)
+  if (['py', 'sh', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env', 'rb'].includes(ext)) return hlCode(line, true)
+  if (['js', 'ts', 'css', 'java', 'c', 'cpp', 'go', 'rs'].includes(ext)) return hlCode(line, false)
+  return line
 }
-const fpSideHtml = computed(() => {
+function hlRowsExt(name, text) {
+  const ext = ((name || '').split('.').pop() || '').toLowerCase()
+  return text.split('\n').map((l) => l ? hlRowHtml(ext, escHtml(l)) : '')   // 行高由行号撑住，空行不带占位空格（拖选复制干净）
+}
+const fpSideRows = computed(() => {
   const t = fpSideText.value
-  if (!t || t.busy || t.error || !t.text) return undefined   // undefined：Vue 不覆盖占位文本
-  return hlExtText(fpSideEntry.value?.entry?.name, t.text, t.truncated)
+  if (!t || t.busy || t.error || !t.text) return null
+  return hlRowsExt(fpSideEntry.value?.entry?.name, t.text)
 })
 // 灯箱文本同款高亮；md 渲染态由 fp-md 分支自理
-const fpLbHtml = computed(() => {
+const fpLbRows = computed(() => {
   const t = fpLbText.value
-  if (!t || t.busy || t.error || !t.text) return undefined
-  if (fpLbIsMd.value && fpMdView.value) return undefined
-  return hlExtText(fpPreview.value?.entry?.name, t.text, t.truncated)
+  if (!t || t.busy || t.error || !t.text) return null
+  if (fpLbIsMd.value && fpMdView.value) return null
+  return hlRowsExt(fpPreview.value?.entry?.name, t.text)
 })
 // 预览窗分隔条拖拽：mousedown 起点基准，move 实时改宽（clamp），up 落盘记忆
 let sideDrag = null
@@ -1716,7 +1717,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div class="fp-side-name" :title="fpSideEntry.entry.name">{{ fpSideEntry.entry.name }}</div>
           <div class="fp-side-meta dim mono">
             <template v-if="fpSideEntry.entry.is_dir">目录 · {{ fmtTime(fpSideEntry.entry.mtime) }}</template>
-            <template v-else>{{ fmtSize(fpSideEntry.entry.size) }} · {{ fmtTime(fpSideEntry.entry.mtime) }}</template>
+            <template v-else>{{ fmtSize(fpSideEntry.entry.size) }} · {{ fmtTime(fpSideEntry.entry.mtime) }}<template v-if="fpSideRows"> · {{ (fpSideText && fpSideText.truncated ? '≈' : '') + fpSideRows.length }} 行</template></template>
             <span v-if="isLinkOf(fpSideEntry.entry)"> · 符号链接（点开跟随）</span>
           </div>
           <div v-if="fpSideBig" class="dim">文件过大（{{ fmtSize(fpSideEntry.entry.size) }}），不自动加载 · 用下方下载</div>
@@ -1745,7 +1746,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                 </div>
               </nav>
               <div v-if="fpSideIsMd && fpMdView" class="fp-md" v-html="fpSideMdHtml"></div>
-              <pre v-else class="fp-side-pre" v-html="fpSideHtml"></pre>
+              <pre v-else class="fp-side-pre" :style="{ '--lww': (fpSideRows ? String(fpSideRows.length).length : 2) + 'ch' }"><span v-for="(row, i) in fpSideRows || []" :key="i" class="lrow"><span class="ln">{{ i + 1 }}</span><span class="lc" v-html="row || '<br>'"></span></span><span v-if="fpSideText && fpSideText.truncated" class="dim">…（截断至 200KB，全文用下载）</span></pre>
             </template>
           </div>
           <div v-else-if="fpSideEntry.entry.is_dir" class="dim">
@@ -1819,7 +1820,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       @mousedown.self="lbBgDown = true" @mouseup.self="lbBgUp" @mouseleave="lbBgDown = false">
       <div class="fp-lb-bar">
         <span class="fp-lb-name" :title="fpPreview.entry.name">{{ fpPreview.entry.name }}</span>
-        <span class="dim mono">{{ fmtSize(fpPreview.entry.size) }}<template v-if="fpLbPos"> · {{ fpLbPos }}</template></span>
+        <span class="dim mono">{{ fmtSize(fpPreview.entry.size) }}<template v-if="fpLbRows"> · {{ (fpLbText && fpLbText.truncated ? '≈' : '') + fpLbRows.length }} 行</template><template v-if="fpLbPos"> · {{ fpLbPos }}</template></span>
         <span v-if="fpLbIsMd" class="fp-mdseg">
           <button :class="{ on: fpMdView }" @click="fpMdView = true">渲染</button>
           <button :class="{ on: !fpMdView }" @click="fpMdView = false">源码</button>
@@ -1865,7 +1866,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
               </div>
             </nav>
             <div v-if="fpLbIsMd && fpMdView" class="fp-md fp-md-lb" v-html="fpLbMdHtml"></div>
-            <pre v-else class="fp-lb-pre" :class="{ nowrap: !lbWrap }" v-html="fpLbHtml"></pre>
+            <pre v-else class="fp-lb-pre" :class="{ nowrap: !lbWrap }" :style="{ '--lww': (fpLbRows ? String(fpLbRows.length).length : 2) + 'ch' }"><span v-for="(row, i) in fpLbRows || []" :key="i" class="lrow"><span class="ln">{{ i + 1 }}</span><span class="lc" v-html="row || '<br>'"></span></span><span v-if="fpLbText && fpLbText.truncated" class="dim">…（截断至 200KB，全文用下载）</span></pre>
           </template>
         </div>
       </div>
@@ -2128,6 +2129,13 @@ a.fcm-item { text-decoration: none; }
 .fp-side audio { width: 100%; }
 .fp-side-text { border: 1px solid var(--lc-border, #eee); border-radius: 6px; padding: 10px; max-height: 62vh; overflow: auto; }
 /* v-html 注入的节点不吃 scoped 选择器——必须 :deep()（实测颜色曾全被吞成默认色） */
+/* 行号列：flex 两列=换行不错位；ln sticky+user-select:none=横滚不跑、拖选复制不带行号 */
+.fp-lb-pre .lrow, .fp-side-pre .lrow { display: flex; }
+.fp-lb-pre .ln, .fp-side-pre .ln { flex: 0 0 calc(var(--lww, 3ch) + 12px); text-align: right; padding-right: 12px;
+  color: var(--lc-text-muted, #667); user-select: none; position: sticky; left: 0; }
+.fp-lb-pre .ln { background: #10131b; }
+.fp-side-pre .ln { background: var(--lc-bg, #1b1e28); }
+.fp-lb-pre .lc, .fp-side-pre .lc { flex: 1 1 auto; min-width: 0; }
 .fp-side-pre :deep(.hl-key) { color: var(--lc-primary, #409eff); }
 .fp-side-pre :deep(.hl-str) { color: var(--lc-success, #2eaa5e); }
 .fp-side-pre :deep(.hl-num) { color: var(--lc-warning, #e6a23c); }
