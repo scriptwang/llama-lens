@@ -204,6 +204,7 @@ function fpFlatSortBy(k) {
 }
 function dirOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? '' : rel.slice(0, i) + '/' }
 function baseOf(rel) { const i = rel.lastIndexOf('/'); return i < 0 ? rel : rel.slice(i + 1) }
+const tShort = (t) => (t || '').replace(/^\d{4}-/, '').replace(/(\d\d:\d\d):\d\d(\s*[+-]\d{4})?/, '$1')   // 预览窗双栏：时间去年份去秒（06-08 19:36），完整串进 hover
 function fpMarkGo(p, m) {
   // 收藏条目点击：文件（dir=0）必须进它【所在】目录并用 flatJump 选中它——
   // 直接把文件路径喂给 fpGoCols 会把最后一段当目录去列，后端回「目录不存在或不可读」
@@ -1475,8 +1476,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-else class="dim">此类型不提供内联预览</div>
           <div class="fp-side-info">
             <div><i>类型</i><span>{{ fpSideEntry.entry.is_dir ? '目录' : (isLinkOf(fpSideEntry.entry) ? '符号链接' : (sideKind || '文件')) }}</span></div>
-            <div v-if="!fpSideEntry.entry.is_dir"><i>大小</i><span class="mono">{{ fmtSize(fpSideEntry.entry.size) }}<template v-if="fpSideStat && fpSideStat.data && fpSideStat.data.size != null">（{{ fpSideStat.data.size.toLocaleString() }} B）</template></span></div>
-            <div v-if="fpSideEntry.entry.mtime"><i>修改</i><span class="mono">{{ fmtTime(fpSideEntry.entry.mtime) }}</span></div>
+            <div v-if="!fpSideEntry.entry.is_dir"><i>大小</i><span class="mono" :title="fpSideStat && fpSideStat.data && fpSideStat.data.size != null ? fpSideStat.data.size.toLocaleString() + ' B' : null">{{ fmtSize(fpSideEntry.entry.size) }}</span></div>
+            <div v-if="fpSideEntry.entry.mtime"><i>修改</i><span class="mono" :title="fmtTime(fpSideEntry.entry.mtime)">{{ tShort(fmtTime(fpSideEntry.entry.mtime)) }}</span></div>
             <template v-if="!(fpSideStat && fpSideStat.data)">
               <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
               <div v-if="fpSideEntry.entry.uid != null"><i>属主</i><span class="mono">{{ fpSideEntry.entry.uid }}/{{fpSideEntry.entry.gid }}</span></div>
@@ -1490,12 +1491,12 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             </span></div>
             <div v-if="fpSideEntry.entry.link_target"><i>指向</i><span class="mono" style="word-break:break-all">{{ fpSideEntry.entry.link_target }}</span></div>
             <template v-if="fpSideStat && fpSideStat.data">
-              <div v-if="fpSideStat.data.atime"><i>访问</i><span class="mono">{{ fpSideStat.data.atime }}</span></div>
-              <div v-if="fpSideStat.data.ctime"><i>变更</i><span class="mono">{{ fpSideStat.data.ctime }}</span></div>
-              <div v-if="fpSideStat.data.mode_symbolic"><i>权限</i><span class="mono">{{ fpSideStat.data.mode_symbolic }} ({{ fpSideStat.data.mode_octal }})</span></div>
+              <div v-if="fpSideStat.data.atime"><i>访问</i><span class="mono" :title="fpSideStat.data.atime">{{ tShort(fpSideStat.data.atime) }}</span></div>
+              <div v-if="fpSideStat.data.ctime"><i>变更</i><span class="mono" :title="fpSideStat.data.ctime">{{ tShort(fpSideStat.data.ctime) }}</span></div>
+              <div v-if="fpSideStat.data.mode_symbolic"><i>权限</i><span class="mono" :title="'八进制 ' + fpSideStat.data.mode_octal">{{ fpSideStat.data.mode_symbolic }}</span></div>
               <div v-if="fpSideStat.data.user || fpSideStat.data.group"><i>属主</i><span class="mono">{{ fpSideStat.data.user || fpSideStat.data.uid }} / {{ fpSideStat.data.group || fpSideStat.data.gid }}</span></div>
-              <div v-if="fpSideStat.data.inode"><i>inode</i><span class="mono">{{ fpSideStat.data.inode }}<template v-if="fpSideStat.data.nlink"> · 硬链 {{ fpSideStat.data.nlink }}</template></span></div>
-              <div><i>路径</i><span class="mono" style="word-break:break-all">{{ fpSideStat.data.path }}</span></div>
+              <div v-if="fpSideStat.data.inode"><i>inode</i><span class="mono" :title="fpSideStat.data.nlink ? '硬链 ' + fpSideStat.data.nlink : null">{{ fpSideStat.data.inode }}</span></div>
+              <div class="full"><i>路径</i><span class="mono" style="word-break:break-all">{{ fpSideStat.data.path }}</span></div>
             </template>
           </div>
           <div class="fp-side-ops">
@@ -1765,10 +1766,12 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-side-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .fp-side-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 8px; }
-.fp-side-info { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
+.fp-side-info { display: grid; grid-template-columns: auto minmax(0,1fr) auto minmax(0,1fr); column-gap: 12px; row-gap: 4px; align-items: baseline; font-size: 11.5px;
   border-top: 1px solid var(--lc-border, #eee); padding-top: 10px; }
-.fp-side-info > div { display: flex; gap: 8px; align-items: baseline; }
-.fp-side-info i { font-style: normal; color: var(--lc-text-muted, #888); flex: 0 0 44px; }
+.fp-side-info > div { display: contents; }
+.fp-side-info > div.full span { grid-column: 2 / -1; }
+.fp-side-info i { font-style: normal; color: var(--lc-text-muted, #888); }
+.fp-side-info span { min-width: 0; }
 .fp-side-info span { word-break: break-all; }
 
 /* 媒体预览灯箱（z 高于右键菜单 3000） */
