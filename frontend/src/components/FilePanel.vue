@@ -362,6 +362,7 @@ const fpMarkedByColor = computed(() => {
   for (const [p, m] of Object.entries(fpMarks.value)) if (m.color) (g[m.color] = g[m.color] || []).push(p)
   return g
 })
+const fpTagUsed = computed(() => TAG_ORDER.filter((c) => (fpMarkedByColor.value[c] || []).length > 0))
 const fpTagRows = computed(() => {   // 标签筛选浏览表的数据
   const f = fpTagFilter.value
   if (!f) return []
@@ -1327,8 +1328,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <el-select v-model="fpTagFilter" size="small" class="fp-tag-filter" placeholder="标签筛选" clearable
                  title="按标签/收藏浏览该主机全部被标记的路径（查服务器库，不扫盘）">
         <el-option label="★ 收藏" value="star" />
-        <el-option v-for="c in TAG_ORDER" :key="c" :value="c" :label="TAG_LABEL[c]">
-          <i class="fp-mk-dot" :style="{ background: TAG_COLORS[c] }" style="margin-right:6px" />{{ TAG_LABEL[c] }}
+        <el-option v-for="c in TAG_ORDER" :key="c" :value="c" :label="TAG_LABEL[c]" :disabled="!(fpMarkedByColor[c] || []).length">
+          <i class="fp-mk-dot" :style="{ background: TAG_COLORS[c] }" style="margin-right:6px" />{{ TAG_LABEL[c] }}<span class="dim">{{ fpMarkedByColor[c] ? ' · ' + fpMarkedByColor[c].length : '' }}</span>
         </el-option>
       </el-select>
     </div>
@@ -1372,11 +1373,12 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         </template>
         <div v-else class="fpm-empty">{{ fpMarkedStar.length ? '无匹配收藏' : '在文件上右键 → 收藏' }}</div>
         <div class="fp-sb-head pad">标签</div>
-        <div v-for="c in TAG_ORDER" :key="c" class="fpm-item tag" :class="{ zero: !fpMarkedByColor[c] }" @click="fpTagFilter = c">
+        <div v-for="c in fpTagUsed" :key="c" class="fpm-item tag" @click="fpTagFilter = c">
           <i class="fpm-tagdot lead" :style="{ background: TAG_COLORS[c] }" />
           <span class="fpm-nm">{{ TAG_LABEL[c] }}</span>
-          <span class="fpm-n">{{ fpMarkedByColor[c] ? fpMarkedByColor[c].length : '' }}</span>
+          <span class="fpm-n">{{ fpMarkedByColor[c].length }}</span>
         </div>
+        <div v-if="!fpTagUsed.length" class="fpm-empty">右键文件 → 选颜色，即出现于此</div>
       </div>
       <div v-else class="fp-sb-rail" title="展开收藏与标签侧栏" @click="fpSbOn = true; savePrefs()">
         <el-icon><Expand /></el-icon>
