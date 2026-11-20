@@ -998,6 +998,12 @@ function onGlobalKey(ev) {
     }
     else if (ev.key === 'ArrowLeft') fpPreviewStep(-1)
     else if (ev.key === 'ArrowRight') fpPreviewStep(1)
+    // Finder Quick Look 语义：↑↓ = 列表里换文件（文件内滚动交给滚轮）；视频/音频聚焦让位原生音量
+    else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      if (!/^(VIDEO|AUDIO|INPUT|TEXTAREA)$/.test((ev.target && ev.target.tagName) || '') && !(ev.target && ev.target.isContentEditable)) {
+        ev.preventDefault(); fpPreviewStep(ev.key === 'ArrowDown' ? 1 : -1)
+      }
+    }
     return
   }
   if (fpFlat.value) {
@@ -1772,8 +1778,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <button v-if="fpPreview.kind === 'video' || fpPreview.kind === 'audio'" class="fp-q" title="播放速度循环切换" @click="lbRateCycle">{{ lbRate }}x</button>
         </span>
         <span class="fp-lb-nav">
-          <button class="fp-q" title="上一个（←）" @click="fpPreviewStep(-1)">‹</button>
-          <button class="fp-q" title="下一个（→）" @click="fpPreviewStep(1)">›</button>
+          <button class="fp-q" title="上一个（← / ↑）" @click="fpPreviewStep(-1)">‹</button>
+          <button class="fp-q" title="下一个（→ / ↓）" @click="fpPreviewStep(1)">›</button>
           <a class="fp-q" title="下载原文件" :href="fpPreview.url" :download="fpPreview.entry.name">⬇</a>
           <button class="fp-q" title="关闭（Esc）" @click="fpPreview = null">✕</button>
         </span>
