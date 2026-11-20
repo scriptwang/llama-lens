@@ -384,8 +384,9 @@ function fpTagGoPath(p) {
   else { fpGoCols(row.dir); flatJump = { name: row.name } }
 }
 function fpTagGo(row) {
-  // 目录标记＝进目录；文件标记＝跳到所在列并选中（复用 flatJump 钩子）
-  fpTagFilter.value = ''
+  // 目录标记＝进目录；文件标记＝跳到所在列并选中（复用 flatJump 钩子）。
+  // 面板不清 fpTagFilter：标签浏览是常驻启动器，列树在旁边同步跟随（2026-11-20 用户：
+  // 「点了标签 目录树也没了」——旧实现 v-if 把整个列区换掉，树没了）。
   const m = markOf(row.path)
   const isDir = m && m.dir >= 0 ? m.dir === 1 : !row.name.includes('.')
   if (isDir) { fpGoCols(row.path) } else { fpGoCols(row.dir); flatJump = { name: row.name } }
@@ -1383,24 +1384,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <div v-else class="fp-sb-rail" title="展开收藏与标签侧栏" @click="fpSbOn = true; savePrefs()">
         <el-icon><Expand /></el-icon>
       </div>
-      <div v-if="fpTagFilter" class="fp-flat">
-        <div class="fp-flat-head">
-          <span class="fp-flat-title">标签浏览 · {{ fpTagFilterLabel }} · 该主机共 {{ fpTagRows.length }} 项</span>
-          <span class="fp-flat-sp" />
-          <el-button size="small" text @click="fpTagFilter = ''">退出筛选</el-button>
-        </div>
-        <div v-if="!fpTagRows.length" class="fp-col-note dim">该标签下还没有标记：右键任意文件/目录 → 选颜色</div>
-        <div class="fp-flat-list">
-          <div v-for="r in fpTagRows" :key="r.path" class="fp-flat-row" :title="r.note || r.path" @click="fpTagGo(r)">
-            <span class="fp-flat-nm"><i class="fp-flat-dir">{{ r.dir === '/' ? '/' : r.dir + '/' }}</i><b class="fp-flat-base">{{ r.name }}</b>
-              <i v-if="r.color" class="fp-mk-dot" :style="{ background: TAG_COLORS[r.color] }" />
-              <i v-if="r.starred" class="fp-star-mini">★</i>
-            </span>
-            <span class="fp-flat-time">{{ r.note ? r.note.slice(0, 30) : '' }}</span>
-          </div>
-        </div>
-      </div>
-      <div v-else-if="fpFlat" class="fp-flat">
+      <div v-if="fpFlat" class="fp-flat">
         <div class="fp-flat-head">
           <span class="fp-flat-title" :title="fpFlatData.path">穿透 · {{ fpFlatData.path }}</span>
           <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'rel' }" @click="fpFlatSortBy('rel')">名称{{ fpFlatSort === 'rel' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
@@ -1424,7 +1408,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           仅显示按{{ fpFlatSort === 'time' ? '修改时间' : fpFlatSort === 'size' ? '大小' : '名称' }}排序的前 {{ fpFlatData.limit }} 条；进入子目录再穿透可缩小范围
         </div>
       </div>
-      <div v-else class="fp-cols" ref="listEl">
+      <div v-if="!fpFlat" class="fp-cols" ref="listEl">
         <div v-for="(col, ci) in fpCols" :key="col.path" class="fp-col" :class="{ cur: ci === fpActiveCol }">
           <div class="fp-col-scroll">
             <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
@@ -1451,6 +1435,23 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       </div>
       <div v-if="fpSideOn" class="fp-resizer" @mousedown="sideDragStart" @dblclick="fpSideW = 300; savePrefs()"
            title="拖动调整预览窗宽度（双击复位）"></div>
+      <div v-if="fpTagFilter" class="fp-tagview">
+        <div class="fp-tv-head">
+          <b>标签浏览</b><span class="dim"> · {{ fpTagFilterLabel }} · 该主机共 {{ fpTagRows.length }} 项</span>
+          <span class="fp-flat-sp" />
+          <el-button size="small" text @click="fpTagFilter = ''">关闭</el-button>
+        </div>
+        <div v-if="!fpTagRows.length" class="fp-col-note dim">该标签下还没有标记：右键任意文件/目录 → 选颜色</div>
+        <div class="fp-flat-list">
+          <div v-for="r in fpTagRows" :key="r.path" class="fp-flat-row" :title="r.note || r.path" @click="fpTagGo(r)">
+            <span class="fp-flat-nm"><i class="fp-flat-dir">{{ r.dir === '/' ? '/' : r.dir + '/' }}</i><b class="fp-flat-base">{{ r.name }}</b>
+              <i v-if="r.color" class="fp-mk-dot" :style="{ background: TAG_COLORS[r.color] }" />
+              <i v-if="r.starred" class="fp-star-mini">★</i>
+            </span>
+            <span class="fp-flat-time">{{ r.note ? r.note.slice(0, 24) : '' }}</span>
+          </div>
+        </div>
+      </div>
       <div v-if="fpSideOn" class="fp-side" :style="{ flexBasis: fpSideW + 'px' }">
         <div v-if="!fpSideEntry" class="dim fp-side-empty">点选文件即在此预览<br />图片 / 视频 / 音频 / 文本就地显示，不再弹窗</div>
         <template v-else>
@@ -1684,6 +1685,9 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
 .fcm-star { font-style: normal; color: var(--lc-warning, #e6a23c); margin-right: 7px; }
 .fp-tag-filter { width: 110px; margin-left: 8px; }
+.fp-tagview { flex: 0 0 380px; min-width: 0; overflow-y: auto; border-left: 1px solid var(--lc-border, #2c3340); padding: 6px 12px 12px; }
+.fp-tv-head { display: flex; align-items: center; gap: 4px; font-size: 12px; padding: 4px 0 8px; position: sticky; top: 0; background: inherit; }
+.fp-tv-head b { font-weight: 600; }
 .fp-mk-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; flex: none; }
 .fcm-item { display: block; width: 100%; text-align: left; background: none; border: none; color: var(--lc-text, #ddd); font: inherit; font-size: 12px; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
 .fcm-item:hover:not(:disabled) { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
