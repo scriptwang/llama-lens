@@ -898,7 +898,10 @@ function onGlobalKey(ev) {
     if (col.sel) { ev.preventDefault(); fpActivate(ci, col.sel) }
   } else if (ev.key === ' ') {
     // 空格 = Finder Quick Look（全屏预览）；输入框焦点已在前面挡掉
-    if (col.sel && !col.sel.is_dir) { ev.preventDefault(); fpPreviewOf(col.sel, col.path) }
+    // 预览窗当前对象优先：高亮↔预览已同步故通常等价，此为活动列无选中时的兜底
+    const se = fpSideEntry.value
+    if (se && !se.entry.is_dir) { ev.preventDefault(); fpPreviewOf(se.entry, se.base) }
+    else if (col.sel && !col.sel.is_dir) { ev.preventDefault(); fpPreviewOf(col.sel, col.path) }
   }
 }
 
@@ -1554,6 +1557,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             </template>
           </div>
           <div class="fp-side-ops">
+            <el-button v-if="sideKind" size="small" @click="fpPreviewOf(fpSideEntry.entry, fpSideEntry.base)">⛶ 全屏</el-button>
             <el-button v-if="!fpSideEntry.entry.is_dir" size="small" @click="fpDownload(fpSideEntry.entry, fpSideEntry.base)">下载</el-button>
             <el-button v-if="fpSideEntry.entry.is_dir" size="small" @click="fpArchive(fpSideEntry.entry, fpSideEntry.base)">打包</el-button>
             <el-button size="small" @click="fpProps(fpSideEntry.entry, fpSideEntry.base)">完整属性</el-button>
