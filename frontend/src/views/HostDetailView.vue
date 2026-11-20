@@ -234,6 +234,8 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
+import { prefGet, prefSet, loadPrefs } from '../prefs'
+const LAST_TAB_KEY = 'llamalens.lastTab'
 import { useHostStream } from '../stream'
 import { totalSpeed as globalSpeed } from '../speed'
 import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs, cacheHitTag } from '../utils'
@@ -305,6 +307,24 @@ function switchTab(t) {
   if (t === tab.value) return
   router.replace({ query: t === 'monitor' ? {} : { tab: t } })
 }
+// 记住最后用的 Tab（只写 URL 显式指定的：手动切、深链、切主机带 tab 都算；
+// 配置回退出来的 monitor 不是用户意愿，不写）。下次进任何主机无 ?tab= 时落回它。
+watch(tab, (t) => { if (typeof route.query.tab === 'string' && route.query.tab) prefSet(LAST_TAB_KEY, t) }, { immediate: true })
+
+// 无 ?tab= 进入时应用记忆 Tab（prefs 可能晚到：visibleTabs 与 loadPrefs 两个触发口，各自幂等）
+let lastTabApplied = false
+function tryApplyLastTab() {
+  if (lastTabApplied) return
+  if (route.query.tab) { lastTabApplied = true; return }
+  if (!visibleTabs.value.length) return
+  const last = prefGet(LAST_TAB_KEY, '')
+  if (last && last !== 'monitor' && visibleTabs.value.some((x) => x.key === last)) {
+    lastTabApplied = true
+    router.replace({ query: { tab: last } })
+  }
+}
+watch(visibleTabs, tryApplyLastTab)
+loadPrefs().then(tryApplyLastTab)
 
 // ---------------- Tab 滚动位置记忆（2026-11-10 用户：切走再切回又在首页，趋势又要翻很久）----
 // 根因：监控 Tab 用 v-show 留在 DOM，但 display:none 让文档高度塌缩，浏览器顺手把 scrollY 夹回 0，

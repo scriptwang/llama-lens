@@ -109,7 +109,7 @@ import { ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import { ArrowDown } from '@element-plus/icons-vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import http from '../api/client'
 import { api } from '../api'
 import { tabTitle } from '../speed'
@@ -134,6 +134,7 @@ const diagVisible = ref(false)
 
 // ---------------- 主机切换器（顶栏主机名下拉，2026-11-16 用户：不用回门户再点进来） ----------------
 const router = useRouter()
+const route = useRoute()
 const switchHosts = ref([])
 let switchLoaded = false
 
@@ -145,7 +146,11 @@ async function onSwitchOpen(open) {
 }
 
 function switchHost(id) {
-  if (id && id !== props.hostId) router.push(`/host/${id}`)
+  // 带着当前 Tab 跳：文件页切主机，落地还是文件页（目标主机禁用该 Tab 时由页面回退兜底）
+  if (id && id !== props.hostId) {
+    const t = route.query.tab
+    router.push({ path: `/host/${id}`, query: t ? { tab: String(t) } : {} })
+  }
 }
 
 // 徽章阶梯与门户 HostCard/顶栏一致：不可达红 → 无引擎灰 → 引擎离线琥珀 → 在线绿
