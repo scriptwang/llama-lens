@@ -1298,24 +1298,23 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <el-button size="small" text class="fp-tb"><el-icon style="margin-right:3px"><Star /></el-icon>收藏与标签</el-button>
         <template #dropdown>
           <el-dropdown-menu class="fp-marks-menu">
-            <template v-if="!fpMarkedStar.length && !Object.keys(fpMarkedByColor).length"><el-dropdown-item disabled>暂无收藏或标签（右键文件/目录可打颜色标签）</el-dropdown-item></template>
+            <!-- Finder 侧栏复刻：收藏＝图标+纯名字（hover 才出 ✕）；标签＝七色各一行+计数，点击进筛选 -->
+            <li class="fpm-head">收藏</li>
             <template v-if="fpMarkedStar.length">
-              <li class="fp-marks-group">★ 收藏<span class="fp-marks-n">{{ fpMarkedStar.length }}</span></li>
-              <el-dropdown-item v-for="[p, m] in fpMarkedStar" :key="'s' + p" class="fav-item" @click="fpGoCols(p)">
-                <i class="fp-mk-dot" :style="m.color ? { background: TAG_COLORS[m.color] } : {}" />
-                <span class="fav-path" :title="m.note ? p + ' · ' + m.note : p">{{ p }}</span>
-                <el-icon class="fav-del" title="取消收藏" @click.stop="markToggleStar(p, 1)"><Close /></el-icon>
-              </el-dropdown-item>
+              <li v-for="[p, m] in fpMarkedStar" :key="'s' + p" class="fpm-item" :title="m.note ? p + ' · ' + m.note : p" @click="fpGoCols(p)">
+                <el-icon class="fpm-ico" :class="m.dir === 0 ? 'file' : 'fold'"><component :is="m.dir === 0 ? Document : Folder" /></el-icon>
+                <span class="fpm-nm">{{ p === '/' ? '/' : baseOf(p) }}</span>
+                <i v-if="m.color" class="fpm-tagdot" :style="{ background: TAG_COLORS[m.color] }" />
+                <el-icon class="fpm-x" title="取消收藏" @click.stop="markToggleStar(p, 1)"><Close /></el-icon>
+              </li>
             </template>
-            <template v-for="c in TAG_ORDER" :key="c">
-              <template v-if="fpMarkedByColor[c]">
-                <li class="fp-marks-group"><i class="fp-mk-dot" :style="{ background: TAG_COLORS[c] }" />{{ TAG_LABEL[c] }}<span class="fp-marks-n">{{ fpMarkedByColor[c].length }}</span></li>
-                <el-dropdown-item v-for="p in fpMarkedByColor[c]" :key="c + p" class="fav-item" @click="fpTagGoPath(p)">
-                  <span class="fav-path" :title="p">{{ p }}</span>
-                  <el-icon class="fav-del" title="去掉标签" @click.stop="markSetTag(p, '')"><Close /></el-icon>
-                </el-dropdown-item>
-              </template>
-            </template>
+            <li v-else class="fpm-empty">在文件上右键 → 收藏</li>
+            <li class="fpm-head pad">标签</li>
+            <li v-for="c in TAG_ORDER" :key="c" class="fpm-item tag" :class="{ zero: !fpMarkedByColor[c] }" @click="fpTagFilter = c">
+              <i class="fpm-tagdot lead" :style="{ background: TAG_COLORS[c] }" />
+              <span class="fpm-nm">{{ TAG_LABEL[c] }}</span>
+              <span class="fpm-n">{{ fpMarkedByColor[c] ? fpMarkedByColor[c].length : '' }}</span>
+            </li>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
@@ -1654,9 +1653,6 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-star { font-style: normal; color: var(--lc-warning, #e6a23c); margin-right: 7px; }
 .fp-tag-filter { width: 110px; margin-left: 8px; }
 .fp-mk-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; flex: none; }
-.fp-marks-group { list-style: none; padding: 6px 12px 2px; font-size: 11px; color: var(--lc-text-muted, #888);
-  display: flex; align-items: center; }
-.fp-marks-n { margin-left: 6px; opacity: 0.7; }
 .fp-marks-menu { max-height: 60vh; overflow: auto; }
 .fcm-item { display: block; width: 100%; text-align: left; background: none; border: none; color: var(--lc-text, #ddd); font: inherit; font-size: 12px; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
 .fcm-item:hover:not(:disabled) { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
@@ -1669,10 +1665,25 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-d-chmod { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .fp-d-mode { width: 92px; }
 .fp-d-busy { padding: 20px; text-align: center; color: var(--lc-text-muted, #888); }
-.fav-item { display: flex; align-items: center; gap: 6px; }
-.fav-path { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fav-del { opacity: .5; }
-.fav-del:hover { opacity: 1; }
+/* 收藏与标签面板：Finder 侧栏复刻 */
+.fp-marks-pop .fp-marks-menu { min-width: 264px; max-height: 60vh; overflow: auto; padding: 4px 0 8px; }
+.fp-marks-menu li { list-style: none; }
+.fpm-head { padding: 10px 14px 4px; font-size: 11px; font-weight: 600; letter-spacing: 2px; color: var(--lc-text-muted, #8b93a3); }
+.fpm-head.pad { margin-top: 6px; border-top: 1px solid var(--lc-border, #2c3340); }
+.fpm-item { display: flex; align-items: center; gap: 8px; margin: 1px 6px; padding: 5px 8px; border-radius: 6px; cursor: pointer; color: var(--lc-text, #dfe3ea); font-size: 13px; }
+.fpm-item:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
+.fpm-ico { font-size: 15px; flex: none; }
+.fpm-ico.fold { color: #7caddd; }
+.fpm-ico.file { color: var(--lc-text-muted, #98a1b0); }
+.fpm-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fpm-tagdot { width: 9px; height: 9px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1px rgba(0,0,0,.3); }
+.fpm-tagdot.lead { margin: 0 3px; }
+.fpm-x { flex: none; opacity: 0; font-size: 12px; color: var(--lc-text-muted, #8b93a3); border-radius: 4px; transition: opacity .12s; }
+.fpm-item:hover .fpm-x { opacity: 1; }
+.fpm-x:hover { color: #f56c6c; background: rgba(245,108,108,.12); }
+.fpm-n { flex: none; font-size: 12px; color: var(--lc-text-muted, #8b93a3); }
+.fpm-item.tag.zero { opacity: .5; }
+.fpm-empty { padding: 2px 14px 6px; font-size: 12px; color: var(--lc-text-muted, #7d8595); }
 
 /* 右侧预览窗（Finder Preview）：点文件就地显示，点图才放大进灯箱 */
 .fp-side { flex: 0 0 300px; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; } /* 宽度由 fpSideW（拖分隔条）控制 */
