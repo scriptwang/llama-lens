@@ -27,7 +27,8 @@ let colsSeq = 0                 // 列加载代号：旧响应不许污染重建
 const fpActiveCol = ref(0)
 const FP_COL_MAX = 500          // 单列渲染上限，超出提示用过滤，不堆几千行 DOM
 const fpSideEntry = ref(null)   // 预览窗选中项 { entry, base }
-const fpSideText = ref(null)    // 文本预览状态 { busy, url, text, truncated, error }
+const fpSideText = ref(null)
+const fpSideStat = ref(null)   // { busy, url, data }：预览窗属性行的数据源    // 文本预览状态 { busy, url, text, truncated, error }
 const fpUploading = ref(0)
 const fpUploadName = ref('')
 const fpUploadProgress = ref(0)
@@ -43,7 +44,7 @@ const fpSort = ref({ key: 'name', dir: 1 })
 const fpDirFirst = ref(true)
 const fpSideOn = ref(props.wide)   // 预览窗：整页 Tab 默认开，窄侧栏默认关
 const FP_SIDE_MIN = 220
-const FP_SIDE_MAX = 640
+const sideMax = () => Math.max(FP_SIDE_MIN + 160, window.innerWidth - 460)   // 上限随屏：只给列区留 460px 底（2026-11-20 用户：640 拉不宽）
 const fpSideW = ref(300)           // 预览窗宽度：拖分隔条可调，按浏览器记忆
 const duCache = reactive({})     // path -> size(bytes)，本次会话内缓存
 
@@ -58,7 +59,7 @@ function loadPrefs() {
     if (typeof p.dirFirst === 'boolean') fpDirFirst.value = p.dirFirst
     if (typeof p.showHidden === 'boolean') fpShowHidden.value = p.showHidden
     if (typeof p.sideOn === 'boolean') fpSideOn.value = p.sideOn
-    if (typeof p.sideW === 'number') fpSideW.value = Math.min(FP_SIDE_MAX, Math.max(FP_SIDE_MIN, p.sideW))
+    if (typeof p.sideW === 'number') fpSideW.value = Math.min(sideMax(), Math.max(FP_SIDE_MIN, p.sideW))
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
@@ -449,6 +450,12 @@ const fpSideBig = computed(() => {
 function fpShowSide(e, base) {
   fpSideEntry.value = { entry: e, base }
   fpSideText.value = null
+  // 属性就地铺开：异步 stat(follow=0) 补访问时间/属主名/inode 等列表没有的字段
+  const statUrl = fpJoin(base, e.name)
+  fpSideStat.value = { busy: true, url: statUrl }
+  http.get(`/hosts/${props.dbId}/files/stat`, { params: { path: statUrl, follow: 0 } })
+    .then((d) => { if (fpSideStat.value && fpSideStat.value.url === statUrl) fpSideStat.value = { busy: false, url: statUrl, data: d } })
+    .catch(() => { if (fpSideStat.value && fpSideStat.value.url === statUrl) fpSideStat.value = null })
   fpSideOn.value = true
   if (mediaKind(e) !== 'text' || (e.size || 0) > MEDIA_MAX.text) return
   // 整体替换 ref.value + url 对号：与灯箱同款教训（写裸对象不触发重渲染）
@@ -466,6 +473,36 @@ function fpShowSide(e, base) {
     })
 }
 function fmtMB(mb) { return fmtSize((mb || 0) * 1048576) }
+// 预览文本轻高亮：先转义再单遍正则打标；颜色全走 --lc-* 变量，主题切换自动跟随（2026-11-20 用户点单）
+function escHtml(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }
+function hlJson(s) {
+  return s.replace(/("(?:[^"\\]|\\.)*")(\s*:)?|\b(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|\b(true|false|null)\b/g,
+    (m, str, colon, num, kw) => {
+      if (str) return `<span class="${colon ? 'hl-key' : 'hl-str'}">${str}</span>${colon || ''}`
+      if (num) return `<span class="hl-num">${num}</span>`
+      return `<span class="hl-kw">${kw}</span>`
+    })
+}
+function hlCode(s, hashCmt) {
+  let out = s.replace(/("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')/g, '<span class="hl-str">$1</span>')
+  if (hashCmt) out = out.replace(/(^|[^"'\S ])(#[^\n]*)/gm, (m, pfx, cmt) => `${pfx}<span class="hl-cmt">${cmt}</span>`)
+  return out.replace(/\b(\d+(?:\.\d+)?)\b/g, (m, num, off, str) => {
+    const before = str.slice(Math.max(0, off - 30), off)
+    if (before.includes('class="hl-str"') && before.lastIndexOf('<span') > before.lastIndexOf('</span>')) return m
+    return `<span class="hl-num">${num}</span>`
+  })
+}
+const fpSideHtml = computed(() => {
+  const t = fpSideText.value
+  if (!t || t.busy || t.error || !t.text) return undefined   // undefined：Vue 不覆盖占位文本
+  const ext = ((fpSideEntry.value?.entry?.name || '').split('.').pop() || '').toLowerCase()
+  let body
+  if (ext === 'json') body = hlJson(escHtml(t.text))
+  else if (['py', 'sh', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env', 'rb'].includes(ext)) body = hlCode(escHtml(t.text), true)
+  else if (['js', 'ts', 'css', 'java', 'c', 'cpp', 'go', 'rs'].includes(ext)) body = hlCode(escHtml(t.text), false)
+  else body = escHtml(t.text)
+  return body + (t.truncated ? '\\n<span class="dim">…（截断至 200KB，全文用下载）</span>' : '')
+})
 // 预览窗分隔条拖拽：mousedown 起点基准，move 实时改宽（clamp），up 落盘记忆
 let sideDrag = null
 function sideDragStart(ev) {
@@ -478,7 +515,7 @@ function sideDragStart(ev) {
 function sideDragMove(ev) {
   if (!sideDrag) return
   const w = sideDrag.w + (sideDrag.x - ev.clientX)   // 往左拖 = 预览窗变大
-  fpSideW.value = Math.min(FP_SIDE_MAX, Math.max(FP_SIDE_MIN, w))
+  fpSideW.value = Math.min(sideMax(), Math.max(FP_SIDE_MIN, w))
 }
 function sideDragEnd() {
   if (!sideDrag) return
@@ -1298,8 +1335,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-else-if="sideKind === 'text'" class="fp-side-text">
             <div v-if="fpSideText && fpSideText.busy" class="dim">读取中…</div>
             <div v-else-if="fpSideText && fpSideText.error" class="dim">读取失败：{{ fpSideText.error }}</div>
-            <pre v-else-if="fpSideText" class="fp-side-pre">{{ fpSideText.text }}<span v-if="fpSideText.truncated" class="dim">
-…（截断至 200KB，全文用下载）</span></pre>
+            <pre v-else-if="fpSideText" class="fp-side-pre" v-html="fpSideHtml"></pre>
           </div>
           <div v-else-if="fpSideEntry.entry.is_dir" class="dim">
             <template v-if="duCache[fpJoin(fpSideEntry.base, fpSideEntry.entry.name)] != null">占用 {{ fmtMB(duCache[fpJoin(fpSideEntry.base, fpSideEntry.entry.name)]) }}</template>
@@ -1310,9 +1346,20 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
             <div><i>类型</i><span>{{ fpSideEntry.entry.is_dir ? '目录' : (isLinkOf(fpSideEntry.entry) ? '符号链接' : (sideKind || '文件')) }}</span></div>
             <div v-if="!fpSideEntry.entry.is_dir"><i>大小</i><span class="mono">{{ fmtSize(fpSideEntry.entry.size) }}</span></div>
             <div v-if="fpSideEntry.entry.mtime"><i>修改</i><span class="mono">{{ fmtTime(fpSideEntry.entry.mtime) }}</span></div>
-            <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
-            <div v-if="fpSideEntry.entry.uid != null"><i>属主</i><span class="mono">{{ fpSideEntry.entry.uid }}/{{fpSideEntry.entry.gid }}</span></div>
+            <template v-if="!(fpSideStat && fpSideStat.data)">
+              <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
+              <div v-if="fpSideEntry.entry.uid != null"><i>属主</i><span class="mono">{{ fpSideEntry.entry.uid }}/{{fpSideEntry.entry.gid }}</span></div>
+            </template>
             <div v-if="fpSideEntry.entry.link_target"><i>指向</i><span class="mono" style="word-break:break-all">{{ fpSideEntry.entry.link_target }}</span></div>
+            <template v-if="fpSideStat && fpSideStat.data">
+              <div v-if="!fpSideEntry.entry.is_dir"><i>字节</i><span class="mono">{{ (fpSideStat.data.size || 0).toLocaleString() }} B</span></div>
+              <div v-if="fpSideStat.data.atime"><i>访问</i><span class="mono">{{ fpSideStat.data.atime }}</span></div>
+              <div v-if="fpSideStat.data.ctime"><i>变更</i><span class="mono">{{ fpSideStat.data.ctime }}</span></div>
+              <div v-if="fpSideStat.data.mode_symbolic"><i>权限</i><span class="mono">{{ fpSideStat.data.mode_symbolic }} ({{ fpSideStat.data.mode_octal }})</span></div>
+              <div v-if="fpSideStat.data.user || fpSideStat.data.group"><i>属主</i><span class="mono">{{ fpSideStat.data.user || fpSideStat.data.uid }} / {{ fpSideStat.data.group || fpSideStat.data.gid }}</span></div>
+              <div v-if="fpSideStat.data.inode"><i>inode</i><span class="mono">{{ fpSideStat.data.inode }}<template v-if="fpSideStat.data.nlink"> · 硬链 {{ fpSideStat.data.nlink }}</template></span></div>
+              <div><i>路径</i><span class="mono" style="word-break:break-all">{{ fpSideStat.data.path }}</span></div>
+            </template>
           </div>
           <div class="fp-side-ops">
             <el-button v-if="!fpSideEntry.entry.is_dir" size="small" @click="fpDownload(fpSideEntry.entry, fpSideEntry.base)">下载</el-button>
@@ -1535,6 +1582,12 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-side video { width: 100%; max-height: min(64vh, 640px); border-radius: 6px; background: #000; } /* 竖屏视频不加 max-height 会按宽度等比撑到窗格外（2026-11-19 用户红框：展示不完整） */
 .fp-side audio { width: 100%; }
 .fp-side-text { border: 1px solid var(--lc-border, #eee); border-radius: 6px; padding: 10px; max-height: 62vh; overflow: auto; }
+/* v-html 注入的节点不吃 scoped 选择器——必须 :deep()（实测颜色曾全被吞成默认色） */
+.fp-side-pre :deep(.hl-key) { color: var(--lc-primary, #409eff); }
+.fp-side-pre :deep(.hl-str) { color: var(--lc-success, #2eaa5e); }
+.fp-side-pre :deep(.hl-num) { color: var(--lc-warning, #e6a23c); }
+.fp-side-pre :deep(.hl-kw) { color: var(--lc-danger, #f56c6c); font-weight: 600; }
+.fp-side-pre :deep(.hl-cmt) { color: var(--lc-text-muted, #888); font-style: italic; }
 .fp-side-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .fp-side-ops { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 8px; }
