@@ -13,6 +13,7 @@ import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import { Search, Star, Folder, Document, Close, Link, Fold, Expand } from '@element-plus/icons-vue'
 import http from '../api/client'
+import { mdToHtml, isMdName } from './mdlite.js'
 
 const props = defineProps({
   dbId: { type: [String, Number], default: '' },
@@ -28,6 +29,7 @@ const fpActiveCol = ref(0)
 const FP_COL_MAX = 500          // 单列渲染上限，超出提示用过滤，不堆几千行 DOM
 const fpSideEntry = ref(null)   // 预览窗选中项 { entry, base }
 const fpSideText = ref(null)
+const fpMdView = ref(true)   // markdown 预览：true=渲染 false=源码（prefs 记忆）
 const fpSideStat = ref(null)   // { busy, url, data }：预览窗属性行的数据源    // 文本预览状态 { busy, url, text, truncated, error }
 const fpUploading = ref(0)
 const fpUploadName = ref('')
@@ -59,6 +61,7 @@ function loadPrefs() {
     if (typeof p.sideOn === 'boolean') fpSideOn.value = p.sideOn
     if (typeof p.sideW === 'number') fpSideW.value = Math.min(sideMax(), Math.max(FP_SIDE_MIN, p.sideW))
     if (typeof p.sbOn === 'boolean') fpSbOn.value = p.sbOn
+    if (typeof p.mdView === 'boolean') fpMdView.value = p.mdView
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
@@ -66,9 +69,11 @@ function savePrefs() {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
       showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
+      mdView: fpMdView.value,
     }))
   } catch { /* 忽略 */ }
 }
+watch(fpMdView, savePrefs)
 
 // ---------------- 列表 ----------------
 function colShown(col, applyQuery) {
@@ -522,6 +527,12 @@ function fpPreviewOf(e, base) {
 }
 // ---------------- 预览窗（Finder Preview 侧栏）：点文件就地预览，点图放大进灯箱 ----------------
 const sideKind = computed(() => (fpSideEntry.value && !fpSideEntry.value.entry.is_dir) ? mediaKind(fpSideEntry.value.entry) : null)
+const fpLbIsMd = computed(() => fpPreview.value?.kind === 'text' && isMdName(fpPreview.value?.entry?.name))
+const fpLbMdHtml = computed(() => {
+  const t = fpLbText.value
+  if (!t || t.busy || t.error || !t.text) return undefined
+  return mdToHtml(t.text) + (t.truncated ? '<div class="dim">…（已截断至 200KB，全文用右上 ⬇ 下载）</div>' : '')
+})
 const sideUrl = computed(() => (fpSideEntry.value && sideKind.value) ? mediaUrl(fpSideEntry.value.entry, fpSideEntry.value.base) : '')
 const fpSideBig = computed(() => {
   const s = fpSideEntry.value
@@ -573,6 +584,12 @@ function hlCode(s, hashCmt) {
     return `<span class="hl-num">${num}</span>`
   })
 }
+const fpSideIsMd = computed(() => sideKind.value === 'text' && isMdName(fpSideEntry.value?.entry?.name))
+const fpSideMdHtml = computed(() => {
+  const t = fpSideText.value
+  if (!t || t.busy || t.error || !t.text) return undefined
+  return mdToHtml(t.text) + (t.truncated ? '<div class="dim">…（已截断至 200KB，全文用下载）</div>' : '')
+})
 const fpSideHtml = computed(() => {
   const t = fpSideText.value
   if (!t || t.busy || t.error || !t.text) return undefined   // undefined：Vue 不覆盖占位文本
@@ -1470,7 +1487,14 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-else-if="sideKind === 'text'" class="fp-side-text">
             <div v-if="fpSideText && fpSideText.busy" class="dim">读取中…</div>
             <div v-else-if="fpSideText && fpSideText.error" class="dim">读取失败：{{ fpSideText.error }}</div>
-            <pre v-else-if="fpSideText" class="fp-side-pre" v-html="fpSideHtml"></pre>
+            <template v-else-if="fpSideText">
+              <div v-if="fpSideIsMd" class="fp-mdseg">
+                <button :class="{ on: fpMdView }" @click="fpMdView = true">渲染</button>
+                <button :class="{ on: !fpMdView }" @click="fpMdView = false">源码</button>
+              </div>
+              <div v-if="fpSideIsMd && fpMdView" class="fp-md" v-html="fpSideMdHtml"></div>
+              <pre v-else class="fp-side-pre" v-html="fpSideHtml"></pre>
+            </template>
           </div>
           <div v-else-if="fpSideEntry.entry.is_dir" class="dim">
             <template v-if="duCache[fpJoin(fpSideEntry.base, fpSideEntry.entry.name)] != null">占用 {{ fmtMB(duCache[fpJoin(fpSideEntry.base, fpSideEntry.entry.name)]) }}</template>
@@ -1542,6 +1566,10 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <div class="fp-lb-bar">
         <span class="fp-lb-name" :title="fpPreview.entry.name">{{ fpPreview.entry.name }}</span>
         <span class="dim mono">{{ fmtSize(fpPreview.entry.size) }}<template v-if="fpLbPos"> · {{ fpLbPos }}</template></span>
+        <span v-if="fpLbIsMd" class="fp-mdseg">
+          <button :class="{ on: fpMdView }" @click="fpMdView = true">渲染</button>
+          <button :class="{ on: !fpMdView }" @click="fpMdView = false">源码</button>
+        </span>
         <span class="fp-lb-nav">
           <button class="fp-q" title="上一个（←）" @click="fpPreviewStep(-1)">‹</button>
           <button class="fp-q" title="下一个（→）" @click="fpPreviewStep(1)">›</button>
@@ -1557,6 +1585,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text">
           <div v-if="fpLbText && fpLbText.busy" class="dim">加载中…</div>
           <div v-else-if="fpLbText && fpLbText.error" class="fp-lb-big">加载失败：{{ fpLbText.error }} · 可用右上 ⬇ 下载</div>
+          <div v-else-if="fpLbText && fpLbIsMd && fpMdView" class="fp-md fp-md-lb" v-html="fpLbMdHtml"></div>
           <pre v-else-if="fpLbText" class="fp-lb-pre">{{ fpLbText.text }}<span v-if="fpLbText.truncated" class="dim">
 …（已截断至 200KB，全文用右上 ⬇ 下载）</span></pre>
         </div>
@@ -1799,4 +1828,30 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
   border: 1px solid #2a3040; border-radius: 6px; padding: 14px 16px; }
 .fp-lb-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12.5px;
   line-height: 1.55; color: #d5dce9; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* markdown 阅读模式：渲染/源码切换 + 渲染排版（v-html 内容需 :deep） */
+.fp-mdseg { display: inline-flex; gap: 4px; margin: 0 8px 6px 0; }
+.fp-mdseg button { font-size: 11px; padding: 2px 10px; border-radius: 5px; cursor: pointer;
+  border: 1px solid var(--lc-border, #33383f); background: none; color: var(--lc-text-muted, #8a93a3); }
+.fp-mdseg button.on { color: var(--lc-primary, #4d9fff); border-color: var(--lc-primary, #4d9fff); }
+:deep(.fp-md) { font-size: 13px; line-height: 1.7; color: var(--lc-text, #cfd4dd); word-break: break-word; }
+:deep(.fp-md .md-h) { font-weight: 600; margin: 12px 0 6px; }
+:deep(.fp-md .md-h1) { font-size: 17px; } :deep(.fp-md .md-h2) { font-size: 15px; }
+:deep(.fp-md .md-h3) { font-size: 14px; } :deep(.fp-md .md-h4), :deep(.fp-md .md-h5), :deep(.fp-md .md-h6) { font-size: 13px; }
+:deep(.fp-md p) { margin: 6px 0; }
+:deep(.fp-md ul), :deep(.fp-md ol) { margin: 6px 0; padding-left: 22px; }
+:deep(.fp-md li) { margin: 2px 0; }
+:deep(.fp-md blockquote) { margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--lc-primary, #4d9fff);
+  background: rgba(77, 159, 255, .07); border-radius: 0 4px 4px 0; color: var(--lc-text-muted, #a8b0bd); }
+:deep(.fp-md .md-blk) { background: #0d1017; border: 1px solid var(--lc-border, #2c3340); border-radius: 6px;
+  padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; }
+:deep(.fp-md .md-ic) { background: rgba(110, 160, 255, .14); padding: 1px 5px; border-radius: 4px;
+  font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+:deep(.fp-md .md-tbl) { border-collapse: collapse; margin: 8px 0; font-size: 12px; }
+:deep(.fp-md .md-tbl th), :deep(.fp-md .md-tbl td) { border: 1px solid var(--lc-border, #2c3340); padding: 4px 9px; }
+:deep(.fp-md .md-tbl th) { background: rgba(255, 255, 255, .05); }
+:deep(.fp-md hr) { border: none; border-top: 1px solid var(--lc-border, #3a4150); margin: 12px 0; }
+:deep(.fp-md a) { color: var(--lc-primary, #4d9fff); }
+.fp-md-lb { max-width: 860px; margin: 0 auto; padding: 26px 10px 70px; }
 </style>
