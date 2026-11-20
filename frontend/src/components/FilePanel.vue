@@ -306,7 +306,9 @@ const TAG_COLORS = { red: '#ff3b30', orange: '#ff9500', yellow: '#ffcc00', green
 const TAG_ORDER = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'gray']
 const TAG_LABEL = { red: '红色', orange: '橙色', yellow: '黄色', green: '绿色', blue: '蓝色', purple: '紫色', gray: '灰色' }
 const fpMarks = ref({})            // path -> {color, starred, note}
-const fpTagFilter = ref('')        // '' | 'star' | 颜色名：非空时列区换成标记浏览表
+const fpTagFilter = ref('')
+const fpTagQ = ref('')
+watch(fpTagFilter, () => { fpTagQ.value = '' })        // '' | 'star' | 颜色名：非空时列区换成标记浏览表
 async function loadMarks() {
   if (!props.dbId) { fpMarks.value = {}; return }
   try {
@@ -378,7 +380,8 @@ const fpTagRows = computed(() => {   // 标签筛选浏览表的数据
       rows.push({ path: p, dir: i <= 0 ? '/' : p.slice(0, i), name: p.slice(i + 1), color: m.color, starred: m.starred, note: m.note })
     }
   }
-  return rows.sort((a, b) => a.path.localeCompare(b.path))
+  const q = fpTagQ.value.trim().toLowerCase()
+  return (q ? rows.filter((r) => r.path.toLowerCase().includes(q)) : rows).sort((a, b) => a.path.localeCompare(b.path))
 })
 function fpTagGoPath(p) {
   const m = markOf(p)
@@ -389,9 +392,9 @@ function fpTagGoPath(p) {
   else { fpGoCols(row.dir); flatJump = { name: row.name } }
 }
 function fpTagGo(row) {
-  // 目录标记＝进目录；文件标记＝跳到所在列并选中（复用 flatJump 钩子）。
-  // 面板不清 fpTagFilter：标签浏览是常驻启动器，列树在旁边同步跟随（2026-11-20 用户：
-  // 「点了标签 目录树也没了」——旧实现 v-if 把整个列区换掉，树没了）。
+  // 标签浏览是主区域完整视图（Finder 语义）：点行＝跳到该条所在处（目录进目录，文件进父列
+  // 并选中），同时退出浏览回列树。列路径状态没销毁（v-if 藏不是 clear），Esc/关闭同回原位。
+  fpTagFilter.value = ''
   const m = markOf(row.path)
   const isDir = m && m.dir >= 0 ? m.dir === 1 : !row.name.includes('.')
   if (isDir) { fpGoCols(row.path) } else { fpGoCols(row.dir); flatJump = { name: row.name } }
@@ -847,7 +850,10 @@ function onGlobalKey(ev) {
     if (ev.key === 'Escape') { ev.stopPropagation(); fpToggleFlat() }
     return
   }
-  if (ev.key === 'Escape') { closeMenu(); if (detail.open) detail.open = false; return }
+  if (ev.key === 'Escape') {
+    if (fpTagFilter.value) { fpTagFilter.value = ''; return }
+    closeMenu(); if (detail.open) detail.open = false; return
+  }
   if (menu.open || detail.open || !props.active || !props.dbId) return
   const t = ev.target
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
@@ -1425,7 +1431,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           仅显示按{{ fpFlatSort === 'time' ? '修改时间' : fpFlatSort === 'size' ? '大小' : '名称' }}排序的前 {{ fpFlatData.limit }} 条；进入子目录再穿透可缩小范围
         </div>
       </div>
-      <div v-if="!fpFlat" class="fp-cols" ref="listEl">
+      <div v-if="!fpFlat && !fpTagFilter" class="fp-cols" ref="listEl">
         <div v-for="(col, ci) in fpCols" :key="col.path" class="fp-col" :class="{ cur: ci === fpActiveCol }">
           <div class="fp-col-scroll">
             <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
@@ -1455,16 +1461,19 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <div v-if="fpTagFilter" class="fp-tagview">
         <div class="fp-tv-head">
           <b>标签浏览</b><span class="dim"> · {{ fpTagFilterLabel }} · 该主机共 {{ fpTagRows.length }} 项</span>
+          <el-input v-model="fpTagQ" size="small" class="fp-tv-q" placeholder="标签内搜索…" clearable />
           <span class="fp-flat-sp" />
           <el-button size="small" text @click="fpTagFilter = ''">关闭</el-button>
         </div>
         <div v-if="!fpTagRows.length" class="fp-col-note dim">该标签下还没有标记：右键任意文件/目录 → 选颜色</div>
         <div class="fp-flat-list">
           <div v-for="r in fpTagRows" :key="r.path" class="fp-flat-row" :title="r.note || r.path" @click="fpTagGo(r)">
-            <span class="fp-flat-nm"><i class="fp-flat-dir">{{ r.dir === '/' ? '/' : r.dir + '/' }}</i><b class="fp-flat-base">{{ r.name }}</b>
+            <span class="fp-flat-nm">
               <i v-if="r.color" class="fp-mk-dot" :style="{ background: TAG_COLORS[r.color] }" />
+              <b class="fp-flat-base">{{ r.name }}</b>
               <i v-if="r.starred" class="fp-star-mini">★</i>
             </span>
+            <span class="fp-tv-loc dim mono" :title="r.dir">{{ r.dir }}</span>
             <span class="fp-flat-time">{{ r.note ? r.note.slice(0, 24) : '' }}</span>
           </div>
         </div>
@@ -1714,7 +1723,10 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
 .fcm-star { font-style: normal; color: var(--lc-warning, #e6a23c); margin-right: 7px; }
 .fp-tag-filter { width: 110px; margin-left: 8px; }
-.fp-tagview { flex: 0 0 380px; min-width: 0; overflow-y: auto; border-left: 1px solid var(--lc-border, #2c3340); padding: 6px 12px 12px; }
+.fp-tagview { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 6px 16px 12px; }
+.fp-tv-q { width: 200px; margin-left: 10px; }
+.fp-tv-loc { flex: 0 1 46%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; color: var(--lc-text-muted, #7d8595); text-align: right; }
 .fp-tv-head { display: flex; align-items: center; gap: 4px; font-size: 12px; padding: 4px 0 8px; position: sticky; top: 0; background: inherit; }
 .fp-tv-head b { font-weight: 600; }
 .fp-mk-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; flex: none; }
