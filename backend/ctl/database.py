@@ -105,6 +105,17 @@ CREATE TABLE IF NOT EXISTS services_cache (
   scanned_at INTEGER NOT NULL,
   payload    TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS file_marks (
+  host_id    INTEGER NOT NULL,
+  path       TEXT    NOT NULL,
+  color      TEXT    NOT NULL DEFAULT '',
+  starred    INTEGER NOT NULL DEFAULT 0,
+  dir        INTEGER NOT NULL DEFAULT -1,
+  note       TEXT    NOT NULL DEFAULT '',
+  updated_at TEXT    NOT NULL,
+  PRIMARY KEY (host_id, path)
+);
 CREATE INDEX IF NOT EXISTS idx_chat_host ON chat_sessions (host_id, user, updated_at);
 """
 
@@ -320,6 +331,10 @@ def _cleanup_orphan_chat_sessions(conn) -> int:
 
 def init_db() -> None:
     conn = get_conn()
+    # file_marks.dir：标记时记录「是目录吗」（1/0，-1 未知）。老库幂等补列
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(file_marks)").fetchall()]
+    if cols and "dir" not in cols:
+        conn.execute("ALTER TABLE file_marks ADD COLUMN dir INTEGER NOT NULL DEFAULT -1")
     with _lock:
         conn.executescript(SCHEMA)
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(hosts)").fetchall()]

@@ -19,6 +19,8 @@ from typing import Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+
+from .. import database as db
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -529,6 +531,54 @@ def file_du(host_id: int, path: str, user: str = Depends(get_current_user)):
             client.close()
         except Exception:
             pass
+
+
+# ---------------- 文件标记（Finder 式颜色标签 + 收藏，入库共享）----------------
+MARK_COLORS = {"", "red", "orange", "yellow", "green", "blue", "purple", "gray"}
+
+
+class MarkReq(BaseModel):
+    path: str
+    color: str = ""
+    starred: int = 0
+    note: str = ""
+    dir: int = -1
+
+
+@router.get("/{host_id}/marks")
+def marks_list(host_id: int, user: str = Depends(get_current_user)):
+    get_host_row(host_id)   # 主机必须存在
+    rows = db.get_conn().execute(
+        "SELECT path, color, starred, note, dir FROM file_marks WHERE host_id=?", (host_id,)).fetchall()
+    return ok({"marks": {r["path"]: {"color": r["color"], "starred": r["starred"], "note": r["note"], "dir": r["dir"]} for r in rows}})
+
+
+@router.put("/{host_id}/marks")
+def marks_put(host_id: int, req: MarkReq, user: str = Depends(get_current_user)):
+    get_host_row(host_id)
+    p = _norm_path(req.path)
+    if req.color not in MARK_COLORS:
+        raise ApiError(VALIDATION_FAILED, f"非法标签色：{req.color}")
+    color, starred, note = req.color, 1 if req.starred else 0, (req.note or "")[:200]
+    d = req.dir if req.dir in (0, 1) else -1
+    if not color and not starred and not note:
+        db.get_conn().execute("DELETE FROM file_marks WHERE host_id=? AND path=?", (host_id, p))
+    else:
+        db.get_conn().execute(
+            "INSERT INTO file_marks (host_id, path, color, starred, note, dir, updated_at) VALUES (?,?,?,?,?,?,datetime('now'))"
+            " ON CONFLICT(host_id, path) DO UPDATE SET color=?, starred=?, note=?,"
+            " dir=CASE WHEN excluded.dir>=0 THEN excluded.dir ELSE file_marks.dir END, updated_at=datetime('now')",
+            (host_id, p, color, starred, note, d, color, starred, note))
+    db.get_conn().commit()
+    return ok({"path": p, "color": color, "starred": starred, "note": note})
+
+
+@router.delete("/{host_id}/marks")
+def marks_delete(host_id: int, path: str, user: str = Depends(get_current_user)):
+    get_host_row(host_id)
+    db.get_conn().execute("DELETE FROM file_marks WHERE host_id=? AND path=?", (host_id, _norm_path(path)))
+    db.get_conn().commit()
+    return ok()
 
 
 @router.get("/{host_id}/files/flatten")

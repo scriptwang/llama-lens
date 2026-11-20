@@ -48,9 +48,7 @@ const sideMax = () => Math.max(FP_SIDE_MIN + 160, window.innerWidth - 460)   // 
 const fpSideW = ref(300)           // 预览窗宽度：拖分隔条可调，按浏览器记忆
 const duCache = reactive({})     // path -> size(bytes)，本次会话内缓存
 
-const FAVS_KEY = 'llama_favs'
-const fpFavs = ref([])
-const fpIsFav = computed(() => fpFavs.value.includes(fpPath.value || '/'))
+const FAVS_KEY = 'llama_favs'   // 旧版 localStorage 键：只做一次性迁移源
 
 function loadPrefs() {
   try {
@@ -221,7 +219,7 @@ watch([() => props.dbId, () => props.active], ([id, act]) => {
   if (id && act) fpGoCols(fpPath.value)
 }, { immediate: true })
 // 收藏是按主机存的：换主机必须重读，否则 A 主机的收藏会显示在 B 主机上
-watch(() => props.dbId, () => { fpLoadFavs() }, { immediate: true })
+watch(() => props.dbId, () => { loadMarks() }, { immediate: true })
 
 function clearOtherFileSel(keepIdx) {
   // 预览窗只装一个文件：其他列的「文件」选中必须清掉——否则两列青条打架，
@@ -288,33 +286,89 @@ function fpSetSort(key) {
 function fpToggleDirFirst() { fpDirFirst.value = !fpDirFirst.value; savePrefs() }
 function fpToggleHidden() { fpShowHidden.value = !fpShowHidden.value; savePrefs() }
 
-// ---------------- 收藏 ----------------
-function fpLoadFavs() {
+// ---------------- 标记体系（Finder 式：颜色标签+★收藏，存库共享）----------------
+const TAG_COLORS = { red: '#ff3b30', orange: '#ff9500', yellow: '#ffcc00', green: '#28cd41', blue: '#007aff', purple: '#af52de', gray: '#8e8e93' }
+const TAG_ORDER = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'gray']
+const TAG_LABEL = { red: '红色', orange: '橙色', yellow: '黄色', green: '绿色', blue: '蓝色', purple: '紫色', gray: '灰色' }
+const fpMarks = ref({})            // path -> {color, starred, note}
+const fpTagFilter = ref('')        // '' | 'star' | 颜色名：非空时列区换成标记浏览表
+async function loadMarks() {
+  if (!props.dbId) { fpMarks.value = {}; return }
   try {
-    const all = JSON.parse(localStorage.getItem(FAVS_KEY) || '{}')
-    fpFavs.value = Array.isArray(all[props.dbId]) ? all[props.dbId] : []
-  } catch { fpFavs.value = [] }
+    const d = await http.get(`/hosts/${props.dbId}/marks`)
+    fpMarks.value = d.marks || {}
+    migrateFavs()
+  } catch { fpMarks.value = {} }
 }
-function fpSaveFavs() {
+function migrateFavs() {
+  // 旧版收藏在 localStorage：首次连上且库里没标记时整体迁成 ★，迁完删旧键
   try {
-    const all = JSON.parse(localStorage.getItem(FAVS_KEY) || '{}')
-    all[props.dbId] = fpFavs.value
-    localStorage.setItem(FAVS_KEY, JSON.stringify(all))
-  } catch { /* 忽略存储失败 */ }
+    const all = JSON.parse(localStorage.getItem('llama_favs') || '{}')
+    const arr = Array.isArray(all[props.dbId]) ? all[props.dbId] : []
+    if (!arr.length) return
+    if (Object.keys(fpMarks.value).length) return   // 库里已有标记：不重复合入
+    arr.forEach((p) => markPut(p, { starred: 1, dir: 1 }))
+    delete all[props.dbId]
+    localStorage.setItem('llama_favs', JSON.stringify(all))
+    ElMessage.success(`已把本机旧收藏 ${arr.length} 条迁入服务器`)
+  } catch { /* 迁移失败不碍事 */ }
 }
-function fpToggleFav() {
-  const p = fpPath.value || '/'
-  const i = fpFavs.value.indexOf(p)
-  if (i >= 0) { fpFavs.value.splice(i, 1); ElMessage.success(`已取消收藏 ${p}`) }
-  else { fpFavs.value.unshift(p); ElMessage.success(`已收藏 ${p}`) }
-  fpSaveFavs()
+function markOf(path) { return fpMarks.value[path] }
+function markPut(path, patch) {
+  const cur = fpMarks.value[path] || { color: '', starred: 0, note: '', dir: -1 }
+  const next = { color: cur.color, starred: cur.starred, note: cur.note, dir: cur.dir, ...patch }
+  // 乐观更新：UI 立即变色；失败下轮主机切换重载自愈
+  if (next.color || next.starred || next.note) fpMarks.value[path] = next
+  else delete fpMarks.value[path]
+  http.put(`/hosts/${props.dbId}/marks`, { path, color: next.color, starred: next.starred, note: next.note, dir: next.dir }).catch(() => {})
 }
-function fpGoFav(p) { fpGoCols(p) }
-function fpRemoveFav(p) {
-  const i = fpFavs.value.indexOf(p)
-  if (i >= 0) fpFavs.value.splice(i, 1)
-  fpSaveFavs()
+function markToggleStar(path, dir) {
+  const cur = markOf(path)
+  markPut(path, { starred: cur && cur.starred ? 0 : 1, ...(dir == null ? {} : { dir: dir ? 1 : 0 }) })
 }
+function markSetTag(path, color, dir) {
+  // 点当前色＝去掉（Finder 勾选语义）
+  const cur = markOf(path)
+  markPut(path, { color: cur && cur.color === color ? '' : color, ...(dir == null ? {} : { dir: dir ? 1 : 0 }) })
+}
+const fpMarkedStar = computed(() => Object.entries(fpMarks.value).filter(([, m]) => m.starred).sort((a, b) => a[0].localeCompare(b[0])))
+const fpMarkedByColor = computed(() => {
+  const g = {}
+  for (const [p, m] of Object.entries(fpMarks.value)) if (m.color) (g[m.color] = g[m.color] || []).push(p)
+  return g
+})
+const fpTagRows = computed(() => {   // 标签筛选浏览表的数据
+  const f = fpTagFilter.value
+  if (!f) return []
+  const rows = []
+  for (const [p, m] of Object.entries(fpMarks.value)) {
+    if (f === 'star' ? m.starred : m.color === f) {
+      const i = p.lastIndexOf('/')
+      rows.push({ path: p, dir: i <= 0 ? '/' : p.slice(0, i), name: p.slice(i + 1), color: m.color, starred: m.starred, note: m.note })
+    }
+  }
+  return rows.sort((a, b) => a.path.localeCompare(b.path))
+})
+function fpTagGoPath(p) {
+  const m = markOf(p)
+  const i = p.lastIndexOf('/')
+  const row = { path: p, dir: i <= 0 ? '/' : p.slice(0, i), name: p.slice(i + 1) }
+  const isDir = m && m.dir >= 0 ? m.dir === 1 : !row.name.includes('.')
+  if (isDir) fpGoCols(p)
+  else { fpGoCols(row.dir); flatJump = { name: row.name } }
+}
+function fpTagGo(row) {
+  // 目录标记＝进目录；文件标记＝跳到所在列并选中（复用 flatJump 钩子）
+  fpTagFilter.value = ''
+  const m = markOf(row.path)
+  const isDir = m && m.dir >= 0 ? m.dir === 1 : !row.name.includes('.')
+  if (isDir) { fpGoCols(row.path) } else { fpGoCols(row.dir); flatJump = { name: row.name } }
+}
+const fpTagFilterLabel = computed(() => {
+  const f = fpTagFilter.value
+  if (!f) return ''
+  return f === 'star' ? '★ 收藏' : `${TAG_LABEL[f]}标签`
+})
 
 // ---------------- 上传 ----------------
 function pickFiles(target) {
@@ -663,7 +717,7 @@ async function fpApplyChmod() {
 
 // ---------------- 右键菜单 ----------------
 const menu = reactive({ open: false, x: 0, y: 0, entry: null, colPath: '/' })
-const MENU_H = 320
+const MENU_H = 560
 const menuItems = computed(() => {
   const e = menu.entry
   if (!e) {
@@ -691,6 +745,11 @@ const menuItems = computed(() => {
   items.push({ k: 'rename', label: '重命名 / 移动' })
   items.push({ k: 'props', label: '属性' })
   items.push({ k: 'copyPath', label: '复制路径' })
+  const mk = markOf(fpJoin(menu.colPath || fpPath.value, e.name))
+  items.push({ sep: true })
+  items.push({ k: 'star', label: mk && mk.starred ? '取消收藏' : '收藏', star: true })
+  for (const c of TAG_ORDER) items.push({ k: 'tag', color: c, label: (mk && mk.color === c ? '✓ ' : '') + TAG_LABEL[c], dot: c })
+  items.push({ k: 'tag', color: '', label: (mk && !mk.color ? '✓ ' : '') + '无标签' })
   items.push({ sep: true }, { k: 'delete', label: '删除', danger: true })
   return items
 })
@@ -724,6 +783,8 @@ async function runMenu(it) {
     case 'hidden': fpToggleHidden(); break
     case 'side': fpSideOn.value = !fpSideOn.value; savePrefs(); break
     case 'copyPath': await copyText(e ? fpJoin(base, e.name) : base); break
+    case 'star': if (e) markToggleStar(fpJoin(base, e.name), e.is_dir); break
+    case 'tag': if (e) markSetTag(fpJoin(base, e.name), it.color, e.is_dir); break
   }
 }
 async function copyText(t) {
@@ -1218,8 +1279,10 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
       <el-button size="small" @click="fpUp" title="上一级目录">上级</el-button>
       <el-button size="small" @click="fpGo(fpPath)" title="跳转到输入框里的路径（或按回车）">进入</el-button>
       <el-button size="small" @click="fpReloadLast" title="重新读取当前列">刷新</el-button>
-      <el-button size="small" :type="fpIsFav ? 'warning' : 'default'" :plain="!fpIsFav" @click="fpToggleFav"
-                 :title="fpIsFav ? '取消收藏当前目录' : '收藏当前目录'">
+      <el-button size="small" :type="markOf(fpPath.value || '/')?.starred ? 'warning' : 'default'"
+                 :plain="!markOf(fpPath.value || '/')?.starred"
+                 @click="markToggleStar(fpPath.value || '/', 1)"
+                 :title="(markOf(fpPath.value || '/')?.starred ? '取消收藏' : '收藏') + '当前目录（存服务器，跨设备共享）'">
         <el-icon><Star /></el-icon>
       </el-button>
     </div>
@@ -1230,15 +1293,28 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <button class="fp-crumb-seg" @click="fpGo(c.path)">{{ c.name }}</button>
       </template>
       <span class="fp-crumb-sp" />
-      <el-dropdown trigger="click">
-        <el-button size="small" text class="fp-tb"><el-icon style="margin-right:3px"><Star /></el-icon>收藏</el-button>
+      <el-dropdown trigger="click" popper-class="fp-marks-pop">
+        <el-button size="small" text class="fp-tb"><el-icon style="margin-right:3px"><Star /></el-icon>收藏与标签</el-button>
         <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item v-if="!fpFavs.length" disabled>暂无收藏目录</el-dropdown-item>
-            <el-dropdown-item v-for="p in fpFavs" :key="p" :command="p" class="fav-item" @click="fpGoFav(p)">
-              <span class="fav-path" :title="p">{{ p }}</span>
-              <el-icon class="fav-del" @click.stop="fpRemoveFav(p)"><Close /></el-icon>
-            </el-dropdown-item>
+          <el-dropdown-menu class="fp-marks-menu">
+            <template v-if="!fpMarkedStar.length && !Object.keys(fpMarkedByColor).length"><el-dropdown-item disabled>暂无收藏或标签（右键文件/目录可打颜色标签）</el-dropdown-item></template>
+            <template v-if="fpMarkedStar.length">
+              <li class="fp-marks-group">★ 收藏<span class="fp-marks-n">{{ fpMarkedStar.length }}</span></li>
+              <el-dropdown-item v-for="[p, m] in fpMarkedStar" :key="'s' + p" class="fav-item" @click="fpGoCols(p)">
+                <i class="fp-mk-dot" :style="m.color ? { background: TAG_COLORS[m.color] } : {}" />
+                <span class="fav-path" :title="m.note ? p + ' · ' + m.note : p">{{ p }}</span>
+                <el-icon class="fav-del" title="取消收藏" @click.stop="markToggleStar(p, 1)"><Close /></el-icon>
+              </el-dropdown-item>
+            </template>
+            <template v-for="c in TAG_ORDER" :key="c">
+              <template v-if="fpMarkedByColor[c]">
+                <li class="fp-marks-group"><i class="fp-mk-dot" :style="{ background: TAG_COLORS[c] }" />{{ TAG_LABEL[c] }}<span class="fp-marks-n">{{ fpMarkedByColor[c].length }}</span></li>
+                <el-dropdown-item v-for="p in fpMarkedByColor[c]" :key="c + p" class="fav-item" @click="fpTagGoPath(p)">
+                  <span class="fav-path" :title="p">{{ p }}</span>
+                  <el-icon class="fav-del" title="去掉标签" @click.stop="markSetTag(p, '')"><Close /></el-icon>
+                </el-dropdown-item>
+              </template>
+            </template>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
@@ -1249,6 +1325,13 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                  @click="fpToggleHidden">{{ fpShowHidden ? '含隐藏' : '隐藏文件' }}</el-button>
       <el-button size="small" text class="fp-tb" title="显示/隐藏右侧预览窗（空格 = 全屏预览）"
                  @click="fpSideOn = !fpSideOn; savePrefs()">{{ fpSideOn ? '隐藏预览' : '预览窗' }}</el-button>
+      <el-select v-model="fpTagFilter" size="small" class="fp-tag-filter" placeholder="标签筛选" clearable
+                 title="按标签/收藏浏览该主机全部被标记的路径（查服务器库，不扫盘）">
+        <el-option label="★ 收藏" value="star" />
+        <el-option v-for="c in TAG_ORDER" :key="c" :value="c" :label="TAG_LABEL[c]">
+          <i class="fp-mk-dot" :style="{ background: TAG_COLORS[c] }" style="margin-right:6px" />{{ TAG_LABEL[c] }}
+        </el-option>
+      </el-select>
     </div>
     <div class="fp-actions">
       <el-button size="small" type="primary" plain :loading="fpUploading > 0" @click="pickFiles()">
@@ -1268,7 +1351,24 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 
     <!-- Finder 列视图：点目录向右开列；单击文件右栏就地预览；双击/Enter 打开，空格全屏 -->
     <div class="fp-main">
-      <div v-if="fpFlat" class="fp-flat">
+      <div v-if="fpTagFilter" class="fp-flat">
+        <div class="fp-flat-head">
+          <span class="fp-flat-title">标签浏览 · {{ fpTagFilterLabel }} · 该主机共 {{ fpTagRows.length }} 项</span>
+          <span class="fp-flat-sp" />
+          <el-button size="small" text @click="fpTagFilter = ''">退出筛选</el-button>
+        </div>
+        <div v-if="!fpTagRows.length" class="fp-col-note dim">该标签下还没有标记：右键任意文件/目录 → 选颜色</div>
+        <div class="fp-flat-list">
+          <div v-for="r in fpTagRows" :key="r.path" class="fp-flat-row" :title="r.note || r.path" @click="fpTagGo(r)">
+            <span class="fp-flat-nm"><i class="fp-flat-dir">{{ r.dir === '/' ? '/' : r.dir + '/' }}</i><b class="fp-flat-base">{{ r.name }}</b>
+              <i v-if="r.color" class="fp-mk-dot" :style="{ background: TAG_COLORS[r.color] }" />
+              <i v-if="r.starred" class="fp-star-mini">★</i>
+            </span>
+            <span class="fp-flat-time">{{ r.note ? r.note.slice(0, 30) : '' }}</span>
+          </div>
+        </div>
+      </div>
+      <div v-else-if="fpFlat" class="fp-flat">
         <div class="fp-flat-head">
           <span class="fp-flat-title" :title="fpFlatData.path">穿透 · {{ fpFlatData.path }}</span>
           <button class="fp-flat-sort" :class="{ on: fpFlatSort === 'rel' }" @click="fpFlatSortBy('rel')">名称{{ fpFlatSort === 'rel' ? (fpFlatAsc ? ' ↑' : ' ↓') : '' }}</button>
@@ -1297,11 +1397,13 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div class="fp-col-scroll">
             <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
             <div v-for="e in colShown(col, ci === fpCols.length - 1).slice(col.win || 0, (col.win || 0) + FP_COL_MAX)" :key="e.name" class="fp-row"
-                 :class="{ dir: e.is_dir, link: isLinkOf(e), sel: col.sel && col.sel.name === e.name }"
+                 :class="{ dir: e.is_dir, link: isLinkOf(e), sel: col.sel && col.sel.name === e.name, ['t-' + (markOf(fpJoin(col.path, e.name))?.color || '')]: !!markOf(fpJoin(col.path, e.name))?.color }"
                  :title="rowTitle(e)" @click="fpPick(ci, e)" @dblclick="fpActivate(ci, e)"
                  @contextmenu.stop.prevent="openMenu($event, e, col.path)">
               <el-icon class="fp-ico"><Folder v-if="e.is_dir" /><Link v-else-if="isLinkOf(e)" /><Document v-else /></el-icon>
+              <i v-if="markOf(fpJoin(col.path, e.name))?.starred" class="fp-star-mini">★</i>
               <span class="fp-name">{{ e.name }}</span>
+              <i v-if="markOf(fpJoin(col.path, e.name))?.color" class="fp-dot" :style="{ background: TAG_COLORS[markOf(fpJoin(col.path, e.name)).color] }" />
               <i v-if="e.link_target" class="fp-link-to" :title="e.link_target">→ {{ e.link_target }}</i>
               <span v-if="e.is_dir" class="fp-chev">›</span>
             </div>
@@ -1350,6 +1452,13 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
               <div><i>权限</i><span class="mono">{{ modeText(fpSideEntry.entry) }}</span></div>
               <div v-if="fpSideEntry.entry.uid != null"><i>属主</i><span class="mono">{{ fpSideEntry.entry.uid }}/{{fpSideEntry.entry.gid }}</span></div>
             </template>
+            <div v-if="markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name))"><i>标签</i><span>
+              <i v-if="markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).color" class="fp-mk-dot"
+                 :style="{ background: TAG_COLORS[markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).color] }" />
+              {{ markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).color ? TAG_LABEL[markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).color] : '' }}
+              <template v-if="markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).starred">★ 收藏</template>
+              <template v-if="markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).note"> · {{ markOf(fpJoin(fpSideEntry.base, fpSideEntry.entry.name)).note }}</template>
+            </span></div>
             <div v-if="fpSideEntry.entry.link_target"><i>指向</i><span class="mono" style="word-break:break-all">{{ fpSideEntry.entry.link_target }}</span></div>
             <template v-if="fpSideStat && fpSideStat.data">
               <div v-if="!fpSideEntry.entry.is_dir"><i>字节</i><span class="mono">{{ (fpSideStat.data.size || 0).toLocaleString() }} B</span></div>
@@ -1389,9 +1498,11 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
     <!-- 右键菜单 -->
     <div v-if="menu.open" class="fcm" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @click.stop>
       <div class="fcm-title">{{ menu.entry ? menu.entry.name : (fpPath || '/') }}</div>
-      <button v-for="(it, i) in menuItems" :key="it.k || i"
+      <button v-for="(it, i) in menuItems" :key="it.k + (it.color || '') + i"
               :class="['fcm-item', { danger: it.danger, sep: it.sep }]"
-              :disabled="!!it.sep" @click="it.sep ? null : runMenu(it)">{{ it.label }}</button>
+              :disabled="!!it.sep" @click="it.sep ? null : runMenu(it)">
+        <i v-if="it.dot" class="fcm-dot" :style="{ background: TAG_COLORS[it.dot] }" />
+        <i v-else-if="it.star" class="fcm-star">★</i>{{ it.label }}</button>
     </div>
 
     <!-- 媒体预览灯箱：图像单击即开（右键菜单也有「预览」），←/→ 切相邻媒体，Esc/点背景关 -->
@@ -1531,6 +1642,22 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 
 .fcm { position: fixed; z-index: 3000; width: 248px; background: var(--lc-bg, #1b1e28); border: 1px solid var(--lc-border, #333); border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.35); padding: 4px; overflow: hidden; }
 .fcm-title { font-size: 11px; color: var(--lc-text-muted, #888); padding: 4px 8px 6px; border-bottom: 1px solid var(--lc-border, #333); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Finder 式标签：行名染色+行尾色点+★，调色盘同 Finder label */
+.fp-row.t-red .fp-name { color: #ff6961; } .fp-row.t-orange .fp-name { color: #ffab5e; }
+.fp-row.t-yellow .fp-name { color: #e3c64a; } .fp-row.t-green .fp-name { color: #5fd07a; }
+.fp-row.t-blue .fp-name { color: #5aa7ff; } .fp-row.t-purple .fp-name { color: #c77dff; }
+.fp-row.t-gray .fp-name { color: #a6a6ad; }
+.fmp.light-scope .fp-row.t-red .fp-name { color: #d22b21; }
+.fp-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; box-shadow: 0 0 0 1px rgba(0,0,0,.25); }
+.fp-star-mini { font-style: normal; color: var(--lc-warning, #e6a23c); font-size: 11px; margin-right: 2px; flex: none; }
+.fcm-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
+.fcm-star { font-style: normal; color: var(--lc-warning, #e6a23c); margin-right: 7px; }
+.fp-tag-filter { width: 110px; margin-left: 8px; }
+.fp-mk-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; flex: none; }
+.fp-marks-group { list-style: none; padding: 6px 12px 2px; font-size: 11px; color: var(--lc-text-muted, #888);
+  display: flex; align-items: center; }
+.fp-marks-n { margin-left: 6px; opacity: 0.7; }
+.fp-marks-menu { max-height: 60vh; overflow: auto; }
 .fcm-item { display: block; width: 100%; text-align: left; background: none; border: none; color: var(--lc-text, #ddd); font: inherit; font-size: 12px; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
 .fcm-item:hover:not(:disabled) { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
 .fcm-item.danger { color: #f56c6c; }
