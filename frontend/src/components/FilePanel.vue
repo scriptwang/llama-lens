@@ -218,8 +218,9 @@ function fpFlatOpen(row) {
 watch([() => props.dbId, () => props.active], ([id, act]) => {
   if (id && act) fpGoCols(fpPath.value)
 }, { immediate: true })
-// 收藏是按主机存的：换主机必须重读，否则 A 主机的收藏会显示在 B 主机上
-watch(() => props.dbId, () => { loadMarks() }, { immediate: true })
+// 收藏是按主机存的：换主机必须重读，否则 A 主机的收藏会显示在 B 主机上。
+// 注意：watch 必须注册在 fpMarks/loadMarks 定义之后——immediate 会同步调用，
+// 放前面踩 TDZ「Cannot access 'fpMarks' before initialization」（2026-11-20 实测，:8000/:5173 同时炸）。
 
 function clearOtherFileSel(keepIdx) {
   // 预览窗只装一个文件：其他列的「文件」选中必须清掉——否则两列青条打架，
@@ -313,6 +314,7 @@ function migrateFavs() {
     ElMessage.success(`已把本机旧收藏 ${arr.length} 条迁入服务器`)
   } catch { /* 迁移失败不碍事 */ }
 }
+watch(() => props.dbId, () => { loadMarks() }, { immediate: true })
 function markOf(path) { return fpMarks.value[path] }
 function markPut(path, patch) {
   const cur = fpMarks.value[path] || { color: '', starred: 0, note: '', dir: -1 }
@@ -1216,7 +1218,6 @@ const remeasure = () => {
 watch([() => fpShownLast.value.length, () => props.active, fpShowHidden], () => nextTick(measureList))
 onMounted(() => {
   loadPrefs()
-  fpLoadFavs()
   window.addEventListener('click', closeMenu)
   window.addEventListener('keydown', onGlobalKey)
   measureList()

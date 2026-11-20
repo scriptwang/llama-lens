@@ -48,8 +48,11 @@ export default defineConfig({
       // 缺 ws:true 时 Vite 不转发 Upgrade 握手，开发模式下终端永远停在"正在连接…"
       //（实测 2026-11-08：同一请求 :8000 返回 101 Switching Protocols，:5173 超时无响应）。
       // 监控页的 /ws/hosts/... 是另一条已带 ws:true 的规则，所以只有终端坏掉。
-      '/api': { target: 'http://localhost:8000', ws: true },
-      '/ws': { target: 'ws://localhost:8000', ws: true }
+      // target 写死 127.0.0.1：本机 hosts 里 localhost 同时解析 ::1 与 127.0.0.1，
+      // uvicorn --host 0.0.0.0 只听 IPv4，写死免歧义（防御性；2026-11-20 的 5173 白屏
+      // 根因实为 FilePanel TDZ 崩溃，与代理无关，勿再往 proxy 上找）。
+      '/api': { target: 'http://127.0.0.1:8000', ws: true },
+      '/ws': { target: 'ws://127.0.0.1:8000', ws: true }
     }
   },
   build: {
