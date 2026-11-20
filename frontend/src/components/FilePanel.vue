@@ -11,7 +11,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
-import { Search, Star, Folder, Document, Close, Link } from '@element-plus/icons-vue'
+import { Search, Star, Folder, Document, Close, Link, Fold, Expand } from '@element-plus/icons-vue'
 import http from '../api/client'
 
 const props = defineProps({
@@ -58,13 +58,14 @@ function loadPrefs() {
     if (typeof p.showHidden === 'boolean') fpShowHidden.value = p.showHidden
     if (typeof p.sideOn === 'boolean') fpSideOn.value = p.sideOn
     if (typeof p.sideW === 'number') fpSideW.value = Math.min(sideMax(), Math.max(FP_SIDE_MIN, p.sideW))
+    if (typeof p.sbOn === 'boolean') fpSbOn.value = p.sbOn
   } catch { /* 用默认 */ }
 }
 function savePrefs() {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify({
       sort: fpSort.value, dirFirst: fpDirFirst.value,
-      showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value,
+      showHidden: fpShowHidden.value, sideOn: fpSideOn.value, sideW: fpSideW.value, sbOn: fpSbOn.value,
     }))
   } catch { /* 忽略 */ }
 }
@@ -334,6 +335,20 @@ function markSetTag(path, color, dir) {
   markPut(path, { color: cur && cur.color === color ? '' : color, ...(dir == null ? {} : { dir: dir ? 1 : 0 }) })
 }
 const fpMarkedStar = computed(() => Object.entries(fpMarks.value).filter(([, m]) => m.starred).sort((a, b) => a[0].localeCompare(b[0])))
+// 左侧栏（Finder 式常驻）：收藏按所在目录分组 + 即时搜索；数据多了也能一眼定位
+const fpSbOn = ref(true)
+const fpSbQ = ref('')
+const fpSbGroups = computed(() => {
+  const q = fpSbQ.value.trim().toLowerCase()
+  const g = new Map()
+  for (const [p, m] of fpMarkedStar.value) {
+    if (q && !p.toLowerCase().includes(q)) continue
+    const par = p === '/' ? '/' : (p.slice(0, p.lastIndexOf('/')) || '/')
+    if (!g.has(par)) g.set(par, [])
+    g.get(par).push([p, m])
+  }
+  return [...g.entries()].sort((a, b) => a[0] === '/' ? -1 : b[0] === '/' ? 1 : a[0].localeCompare(b[0]))
+})
 const fpMarkedByColor = computed(() => {
   const g = {}
   for (const [p, m] of Object.entries(fpMarks.value)) if (m.color) (g[m.color] = g[m.color] || []).push(p)
@@ -1294,30 +1309,6 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <button class="fp-crumb-seg" @click="fpGo(c.path)">{{ c.name }}</button>
       </template>
       <span class="fp-crumb-sp" />
-      <el-dropdown trigger="click" popper-class="fp-marks-pop">
-        <el-button size="small" text class="fp-tb"><el-icon style="margin-right:3px"><Star /></el-icon>收藏与标签</el-button>
-        <template #dropdown>
-          <el-dropdown-menu class="fp-marks-menu">
-            <!-- Finder 侧栏复刻：收藏＝图标+纯名字（hover 才出 ✕）；标签＝七色各一行+计数，点击进筛选 -->
-            <li class="fpm-head">收藏</li>
-            <template v-if="fpMarkedStar.length">
-              <li v-for="[p, m] in fpMarkedStar" :key="'s' + p" class="fpm-item" :title="m.note ? p + ' · ' + m.note : p" @click="fpGoCols(p)">
-                <el-icon class="fpm-ico" :class="m.dir === 0 ? 'file' : 'fold'"><component :is="m.dir === 0 ? Document : Folder" /></el-icon>
-                <span class="fpm-nm">{{ p === '/' ? '/' : baseOf(p) }}</span>
-                <i v-if="m.color" class="fpm-tagdot" :style="{ background: TAG_COLORS[m.color] }" />
-                <el-icon class="fpm-x" title="取消收藏" @click.stop="markToggleStar(p, 1)"><Close /></el-icon>
-              </li>
-            </template>
-            <li v-else class="fpm-empty">在文件上右键 → 收藏</li>
-            <li class="fpm-head pad">标签</li>
-            <li v-for="c in TAG_ORDER" :key="c" class="fpm-item tag" :class="{ zero: !fpMarkedByColor[c] }" @click="fpTagFilter = c">
-              <i class="fpm-tagdot lead" :style="{ background: TAG_COLORS[c] }" />
-              <span class="fpm-nm">{{ TAG_LABEL[c] }}</span>
-              <span class="fpm-n">{{ fpMarkedByColor[c] ? fpMarkedByColor[c].length : '' }}</span>
-            </li>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
     </div>
     <div class="fp-search">
       <el-input v-model="fpQuery" size="small" clearable :prefix-icon="Search" placeholder="过滤当前列文件名…" />
@@ -1351,6 +1342,37 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 
     <!-- Finder 列视图：点目录向右开列；单击文件右栏就地预览；双击/Enter 打开，空格全屏 -->
     <div class="fp-main">
+      <!-- ============ 左侧栏：收藏与标签（Finder 常驻侧栏，可折叠记忆） ============ -->
+      <div v-if="fpSbOn" class="fp-sb" @contextmenu.prevent="openMenu($event, null)">
+        <div class="fp-sb-head">
+          <span>收藏与标签</span>
+          <el-icon class="fp-sb-fold" title="收起侧栏" @click="fpSbOn = false; savePrefs()"><Fold /></el-icon>
+        </div>
+        <el-input v-model="fpSbQ" size="small" class="fp-sb-q" clearable placeholder="搜索收藏…" :prefix-icon="Search" />
+        <template v-if="fpSbGroups.length">
+          <div v-for="[dir, its] in fpSbGroups" :key="dir" class="fp-sb-grp">
+            <div class="fp-sb-grp-h" :title="dir" @click="fpGoCols(dir)">
+              <el-icon class="fpm-ico fold"><Folder /></el-icon><span>{{ dir === '/' ? '/' : baseOf(dir) }}</span>
+            </div>
+            <div v-for="[p, m] in its" :key="p" class="fpm-item" :class="{ sub: p !== dir }" :title="m.note ? p + ' · ' + m.note : p" @click="fpGoCols(p)">
+              <el-icon class="fpm-ico" :class="m.dir === 0 ? 'file' : 'fold'"><component :is="m.dir === 0 ? Document : Folder" /></el-icon>
+              <span class="fpm-nm">{{ p === '/' ? '/' : baseOf(p) }}</span>
+              <i v-if="m.color" class="fpm-tagdot" :style="{ background: TAG_COLORS[m.color] }" />
+              <el-icon class="fpm-x" title="取消收藏" @click.stop="markToggleStar(p, m.dir)"><Close /></el-icon>
+            </div>
+          </div>
+        </template>
+        <div v-else class="fpm-empty">{{ fpMarkedStar.length ? '无匹配收藏' : '在文件上右键 → 收藏' }}</div>
+        <div class="fp-sb-head pad">标签</div>
+        <div v-for="c in TAG_ORDER" :key="c" class="fpm-item tag" :class="{ zero: !fpMarkedByColor[c] }" @click="fpTagFilter = c">
+          <i class="fpm-tagdot lead" :style="{ background: TAG_COLORS[c] }" />
+          <span class="fpm-nm">{{ TAG_LABEL[c] }}</span>
+          <span class="fpm-n">{{ fpMarkedByColor[c] ? fpMarkedByColor[c].length : '' }}</span>
+        </div>
+      </div>
+      <div v-else class="fp-sb-rail" title="展开收藏与标签侧栏" @click="fpSbOn = true; savePrefs()">
+        <el-icon><Expand /></el-icon>
+      </div>
       <div v-if="fpTagFilter" class="fp-flat">
         <div class="fp-flat-head">
           <span class="fp-flat-title">标签浏览 · {{ fpTagFilterLabel }} · 该主机共 {{ fpTagRows.length }} 项</span>
@@ -1653,7 +1675,6 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fcm-star { font-style: normal; color: var(--lc-warning, #e6a23c); margin-right: 7px; }
 .fp-tag-filter { width: 110px; margin-left: 8px; }
 .fp-mk-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; flex: none; }
-.fp-marks-menu { max-height: 60vh; overflow: auto; }
 .fcm-item { display: block; width: 100%; text-align: left; background: none; border: none; color: var(--lc-text, #ddd); font: inherit; font-size: 12px; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
 .fcm-item:hover:not(:disabled) { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
 .fcm-item.danger { color: #f56c6c; }
@@ -1665,12 +1686,20 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
 .fp-d-chmod { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .fp-d-mode { width: 92px; }
 .fp-d-busy { padding: 20px; text-align: center; color: var(--lc-text-muted, #888); }
-/* 收藏与标签面板：Finder 侧栏复刻 */
-.fp-marks-pop .fp-marks-menu { min-width: 264px; max-height: 60vh; overflow: auto; padding: 4px 0 8px; }
-.fp-marks-menu li { list-style: none; }
-.fpm-head { padding: 10px 14px 4px; font-size: 11px; font-weight: 600; letter-spacing: 2px; color: var(--lc-text-muted, #8b93a3); }
-.fpm-head.pad { margin-top: 6px; border-top: 1px solid var(--lc-border, #2c3340); }
-.fpm-item { display: flex; align-items: center; gap: 8px; margin: 1px 6px; padding: 5px 8px; border-radius: 6px; cursor: pointer; color: var(--lc-text, #dfe3ea); font-size: 13px; }
+/* 左侧栏：Finder 常驻侧栏（收藏树+搜索+标签），右上 dropdown 已废 */
+.fp-sb { flex: 0 0 216px; overflow-y: auto; padding: 4px 8px 14px; border-right: 1px solid var(--lc-border, #2c3340); display: flex; flex-direction: column; min-height: 0; }
+.fp-sb-head { display: flex; align-items: center; gap: 6px; padding: 8px 6px 4px; font-size: 11px; font-weight: 600; letter-spacing: 2px; color: var(--lc-text-muted, #8b93a3); }
+.fp-sb-head.pad { margin-top: 8px; border-top: 1px solid var(--lc-border, #2c3340); }
+.fp-sb-fold { margin-left: auto; cursor: pointer; opacity: .6; }
+.fp-sb-fold:hover { opacity: 1; color: var(--lc-primary, #409eff); }
+.fp-sb-q { margin: 2px 2px 6px; }
+.fp-sb-grp-h { display: flex; align-items: center; gap: 8px; margin: 3px 6px 0; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 11px; color: var(--lc-text-muted, #96a0b0); }
+.fp-sb-grp-h:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 10%, transparent); color: var(--lc-text, #cfd6e0); }
+.fp-sb .fpm-item.sub { padding-left: 20px; }
+.fp-sb-rail { flex: 0 0 30px; border-right: 1px solid var(--lc-border, #2c3340); display: flex; justify-content: center; padding-top: 12px; cursor: pointer; color: var(--lc-text-muted, #8b93a3); }
+.fp-sb-rail:hover { color: var(--lc-primary, #409eff); background: color-mix(in srgb, var(--lc-primary, #409eff) 8%, transparent); }
+.fpm-empty { padding: 4px 14px 6px; font-size: 12px; color: var(--lc-text-muted, #7d8595); }
+.fpm-item { display: flex; align-items: center; gap: 8px; margin: 1px 6px; padding: 5px 8px; border-radius: 6px; cursor: pointer; color: var(--lc-text, #dfe3ea); font-size: 12.5px; }
 .fpm-item:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 14%, transparent); }
 .fpm-ico { font-size: 15px; flex: none; }
 .fpm-ico.fold { color: #7caddd; }
