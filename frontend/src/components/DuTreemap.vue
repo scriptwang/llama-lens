@@ -57,6 +57,7 @@ const minKb = ref(0)
 const blocks = ref(0)
 let chart = null
 let ro = null
+let themeMo = null
 let ws = null
 let rafId = 0
 
@@ -111,8 +112,14 @@ function buildData() {
   }))
   // 无二级子目录的一级目录=叶子：用二级色区分「可钻」与「到底」；挂载点保持琥珀色
   for (const n of nodes) if (n.isDir && !n.children && !mnt.has(n.path)) n.itemStyle = { color: c2 }
+  // 文件色按大小做明度梯度（大=鲜、小=向目录色收敛）：满屏同色蓝=糊（2026-11-21 用户实拍「配色很丑」），
+  // 梯度既保「文件=蓝」语义又让大块一眼锁定；sqrt 让中档块也分得开
+  const hex2 = (h) => { const x = h.replace("#", ""); return [0, 2, 4].map((i) => parseInt(x.slice(i, i + 2), 16)) }
+  const mix = (a, b, t) => `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t)).join(",")})`
+  const cfA = hex2(cf), c2A = hex2(c2)
+  const fmax = Math.max(1, ...d.files.map((f) => f.kb))
   for (const f of d.files) {
-    if (f.kb >= minKb.value) nodes.push({ name: f.name, value: f.kb, path: f.path, isDir: false, itemStyle: { color: cf } })
+    if (f.kb >= minKb.value) nodes.push({ name: f.name, value: f.kb, path: f.path, isDir: false, itemStyle: { color: mix(c2A, cfA, 0.25 + 0.75 * Math.sqrt(f.kb / fmax)) } })
   }
   // 挂载点(网络盘/其他 fs)被 du -x 整体跳过、无容量行——合成占位小块：悬停说明、双击下钻实扫
   if (mnt.size) {
@@ -257,6 +264,9 @@ onMounted(async () => {
   // 挂载瞬间 flex 盒可能未定型（0 高）：treemap 布局一旦按错盒算过，resize 只换视口不重排——必须 resize+全量重放（2026-11-21 布局半截实锤）
   ro = new ResizeObserver(() => { try { if (chart) { chart.resize(); render() } } catch { /* 卸载竞态 */ } })
   ro.observe(el.value)
+  // echarts 吃的是 cssVar 快照色——切主题(html[data-theme])不会自动重取：必须监听并重放（2026-11-21 用户实拍「配色没跟着主题变」）
+  themeMo = new MutationObserver(() => { try { if (chart) render() } catch { /* 卸载竞态 */ } })
+  themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
   if (dataView.value) render()
 })
 onBeforeUnmount(() => {
