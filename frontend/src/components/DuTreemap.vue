@@ -33,6 +33,7 @@
         <div class="du-legend">
           <span><i class="du-sw du-sw-d"></i>目录（点块进入）</span>
           <span><i class="du-sw du-sw-f"></i>文件（点开预览）</span>
+          <span><i class="du-sw du-sw-m"></i>挂载点/网络盘（进入后才计容）</span>
         </div>
       </div>
       <div v-if="err" class="du-mask du-err">{{ err }}</div>
@@ -64,7 +65,7 @@ let rafId = 0
 let acc = null
 function newAcc(path) {
   return { path, root: null, partial: false, got: 0,
-    dirs: new Map(), subs: new Map(), files: [] }
+    dirs: new Map(), subs: new Map(), files: [], mnts: new Set() }
 }
 const dataView = ref(null)   // {kb, dirs, files, partial}——render/stats 的唯一视图源
 
@@ -74,7 +75,7 @@ function bake() {
   const dirs = [...a.dirs.values()].sort((x, y) => y.kb - x.kb)
   const kbTotal = a.root != null ? a.root
     : dirs.reduce((s, d) => s + d.kb, 0) + a.files.reduce((s, f) => s + f.kb, 0)
-  dataView.value = { kb: kbTotal, dirs, files: a.files, partial: a.partial && !scanning.value }
+  dataView.value = { kb: kbTotal, dirs, files: a.files, partial: a.partial && !scanning.value, mnts: a.mnts }
 }
 
 const segs = computed(() => cur.value.split('/').filter(Boolean))
@@ -99,17 +100,30 @@ function buildData() {
   const c1 = cssVar("--du-dir", "#1c2c3e")
   const c2 = cssVar("--du-dir2", "#24384e")
   const cf = cssVar("--du-file", "#2f8fb5")
+  const cm = cssVar("--du-mnt", "#8f7440")
+  const mnt = d.mnts || new Set()
   const nodes = d.dirs.map((x) => ({
     name: x.name, value: x.kb, path: x.path, isDir: true,
-    itemStyle: { color: c1 },
+    itemStyle: { color: mnt.has(x.path) ? cm : c1 },
     children: x.children.length
-      ? x.children.map((c) => ({ name: c.name, value: c.kb, path: c.path, isDir: true, itemStyle: { color: c2 } }))
+      ? x.children.map((c) => ({ name: c.name, value: c.kb, path: c.path, isDir: true, itemStyle: { color: mnt.has(c.path) ? cm : c2 } }))
       : undefined,
   }))
-  // 无二级子目录的一级目录=叶子：用二级色区分「可钻」与「到底」
-  for (const n of nodes) if (n.isDir && !n.children) n.itemStyle = { color: c2 }
+  // 无二级子目录的一级目录=叶子：用二级色区分「可钻」与「到底」；挂载点保持琥珀色
+  for (const n of nodes) if (n.isDir && !n.children && !mnt.has(n.path)) n.itemStyle = { color: c2 }
   for (const f of d.files) {
     if (f.kb >= minKb.value) nodes.push({ name: f.name, value: f.kb, path: f.path, isDir: false, itemStyle: { color: cf } })
+  }
+  // 挂载点(网络盘/其他 fs)被 du -x 整体跳过、无容量行——合成占位小块：悬停说明、双击下钻实扫
+  if (mnt.size) {
+    const parOf = (m) => m.replace(/\/[^/]*$/, '') || '/'
+    const present = new Set(d.dirs.map((x) => x.path))
+    const minK = d.dirs.length ? Math.min(...d.dirs.map((x) => x.kb)) : 4096
+    for (const m of mnt) {
+      if (parOf(m) !== cur.value || present.has(m)) continue
+      const ph = Math.max(64, Math.min(2048, Math.floor(minK / 8)))
+      nodes.push({ name: m.split('/').pop(), value: ph, path: m, isDir: true, isMnt: true, itemStyle: { color: cm } })
+    }
   }
   return nodes
 }
@@ -129,7 +143,9 @@ function render() {
   chart.setOption({
     animation: false,
     tooltip: {
-      formatter: (p) => `${p.data.isDir ? '目录' : '文件'}<br>${p.data.path || p.name}<br><b>${fmtBytes((p.data.value || 0) * 1024)}</b>`,
+      formatter: (p) => p.data.isMnt
+        ? `挂载点 · 本层不计容<br>${p.data.path}<br><b>双击块进入实扫</b>`
+        : `${p.data.isDir ? '目录' : '文件'}<br>${p.data.path || p.name}<br><b>${fmtBytes((p.data.value || 0) * 1024)}</b>`,
     },
     series: [{
       type: 'treemap',
@@ -142,7 +158,7 @@ function render() {
       upperLabel: { show: true, height: 18, color: txt, fontSize: 12, fontWeight: 600 },
       label: {
         color: txt, fontSize: 12,
-        formatter: (p) => p.data.isDir && p.data.children ? p.name : `${p.name}\n${fmtBytes((p.data.value || 0) * 1024)}`,
+        formatter: (p) => p.data.isMnt ? `${p.name}\n〔挂载点〕` : p.data.isDir && p.data.children ? p.name : `${p.name}\n${fmtBytes((p.data.value || 0) * 1024)}`,
       },
       itemStyle: { borderColor: gapC, borderWidth: 1, gapWidth: 1 },
       levels: [
@@ -163,7 +179,9 @@ function scheduleRender() {
 function onMsg(m) {
   const a = acc
   if (!a) return
-  if (m.ev === 'file') {
+  if (m.ev === 'mnt') {
+    for (const x of m.paths || []) a.mnts.add(x)
+  } else if (m.ev === 'file') {
     a.files.push({ name: m.name, path: m.path, kb: m.kb })
     a.files.sort((x, y) => y.kb - x.kb)
   } else if (m.ev === 'dir') {
@@ -272,8 +290,9 @@ watch(() => themeState.version, () => render())
 .du-top-k { flex: none; color: var(--lc-text-muted, #8b93a3); }
 .du-legend { margin-top: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--lc-text-muted, #8b93a3); }
 .du-sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
-.du-sw-d { background: var(--cyan, #00e5ff); }
-.du-sw-f { background: var(--amber, #ffc53d); }
+.du-sw-d { background: var(--du-dir2, #24384e); border: 1px solid var(--du-dir, #1c2c3e); }
+.du-sw-f { background: var(--du-file, #2f8fb5); }
+.du-sw-m { background: var(--du-mnt, #8f7440); }
 .du-mask { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--inset-bg-strong, rgba(0,0,0,.45)); color: var(--lc-text-muted, #999); font-size: 13px; border-radius: 8px; }
 .du-err { color: #f56c6c; }
 .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }

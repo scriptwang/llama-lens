@@ -585,9 +585,10 @@ def file_du_tree(host_id: int, path: str, timeout_s: int = 30, user: str = Depen
         # 单命令单跑：绝不用 || 串行回退（双跑会把总时长撑爆 paramiko 超时）
         q = shlex.quote(p)
         # 注意：du 的 -s 与 --max-depth/-d 互斥（GNU 直接报错），用 -k 不限深汇总行即可
-        du_cmd = ("{ timeout " + str(T) + " $(command -v stdbuf >/dev/null 2>&1 && echo stdbuf -oL) du -k --max-depth=2 -- " + q +
+        # -x 不跨文件系统：根级扫挂载点里的网络盘(CIFS/NFS 数百 GB)是 205s→6s 的元凶；挂载点双击下钻即可(起点已在该 fs 内，-x 照常扫)
+        du_cmd = ("{ timeout " + str(T) + " $(command -v stdbuf >/dev/null 2>&1 && echo stdbuf -oL) du -k -x --max-depth=2 -- " + q +
                   " 2>/tmp/.du_tree_err; _rc=$?; [ $_rc -ne 0 ] && [ $_rc -ne 124 ] &&"
-                  " { timeout " + str(T) + " du -k -d 2 " + q + " 2>/dev/null; _rc=$?; };"
+                  " { timeout " + str(T) + " du -k -x -d 2 " + q + " 2>/dev/null; _rc=$?; };"
                   " echo -n $'\\n__RC__'$_rc; }")
         _code, out, _err = exec_cmd(client, du_cmd, timeout=T + 15)
         rc = None
@@ -598,7 +599,7 @@ def file_du_tree(host_id: int, path: str, timeout_s: int = 30, user: str = Depen
             parts = ln.split(None, 1)
             if len(parts) != 2 or not parts[0].isdigit():
                 continue
-            d = parts[1].rstrip("/")
+            d = parts[1].rstrip("/") or "/"  # 根行 "/" rstrip 后为空串——不兜底会 IndexError
             if d != p:
                 entries.append((int(parts[0]), d))
         if rc not in ("0", "1", "124") and not entries:
@@ -714,11 +715,19 @@ async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int
                 q.put({"ev": "file", "name": fp.rsplit("/", 1)[1], "path": fp,
                        "kb": max(1, (int(parts[0]) + 1023) // 1024)})
             if stop.is_set(): return
+            # 1.5) 挂载点清单：du -x 根级不含挂载点(网络盘等)内容——前端需标出"可下钻"
+            try:
+                _c3, mout, _e3 = exec_cmd(client, "awk '$2 ~ /^\\// {print $2}' /proc/mounts | sort -u", timeout=8)
+                mps = [x.strip() for x in (mout or "").splitlines()
+                       if x.strip() and x.strip() != p and not re.match(r"^/(proc|sys|dev|run)(/|$)", x.strip())]
+                if mps: q.put({"ev": "mnt", "paths": mps[:200]})
+            except Exception:
+                pass
             # 2) du 流式：独立 channel 逐行读；timeout T 远端硬杀；GNU 失败换 busybox -d 2
             q2 = shlex.quote(p)
-            cmd = ("{ timeout " + str(T) + " $(command -v stdbuf >/dev/null 2>&1 && echo stdbuf -oL) du -k --max-depth=2 -- " + q2 +
+            cmd = ("{ timeout " + str(T) + " $(command -v stdbuf >/dev/null 2>&1 && echo stdbuf -oL) du -k -x --max-depth=2 -- " + q2 +
                    " 2>/dev/null; _rc=$?; [ $_rc -ne 0 ] && [ $_rc -ne 124 ] &&"
-                   " { timeout " + str(T) + " du -k -d 2 " + q2 + " 2>/dev/null; _rc=$?; }; exit $_rc; }")
+                   " { timeout " + str(T) + " du -k -x -d 2 " + q2 + " 2>/dev/null; _rc=$?; }; exit $_rc; }")
             chan = client.get_transport().open_session()
             chan.settimeout(1.0)
             chan.exec_command(cmd)
@@ -739,7 +748,7 @@ async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int
                     raw, buf = buf.split(b"\n", 1)
                     parts = raw.decode("utf-8", "replace").strip().split(None, 1)
                     if len(parts) != 2 or not parts[0].isdigit(): continue
-                    d = parts[1].rstrip("/"); kb = int(parts[0])
+                    d = parts[1].rstrip("/") or "/"; kb = int(parts[0])
                     if d == p:
                         q.put({"ev": "root", "kb": kb})
                     elif parent_of(d) == p:
