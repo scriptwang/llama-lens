@@ -46,11 +46,11 @@ import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { fmtBytes } from '../utils'
 import { themeState } from '../theme'
 
-const props = defineProps({ dbId: { type: [String, Number], default: '' }, initialPath: { type: String, default: '/' } })
-const emit = defineEmits(['close', 'preview'])
+const props = defineProps({ dbId: { type: [String, Number], default: '' }, path: { type: String, default: '/' } })
+const emit = defineEmits(['close', 'preview', 'nav'])
 
 const el = ref(null)
-const cur = ref(props.initialPath || '/')
+const cur = ref(props.path || '/')
 const scanning = ref(false)
 const err = ref('')
 const minKb = ref(0)
@@ -143,6 +143,7 @@ function render() {
   const dirC = cssVar("--du-dir", "#1c2c3e")
   const fileC = cssVar("--du-file", "#2f8fb5")
   const gapC = cssVar("--du-gap", "#0a0e17")
+  const lineC = cssVar("--du-line", "#31435a")
   const txt = cssVar("--text", "#e6f1ff")
   const dim = cssVar("--text-dim", "#8fa3c8")
   // treemap 的 merge 式增量 setOption 布局会坏（大块失踪/错位，2026-11-21 clear+重放实验对照实锤）：
@@ -167,9 +168,9 @@ function render() {
         color: txt, fontSize: 12,
         formatter: (p) => p.data.isMnt ? `${p.name}\n〔挂载点〕` : p.data.isDir && p.data.children ? p.name : `${p.name}\n${fmtBytes((p.data.value || 0) * 1024)}`,
       },
-      itemStyle: { borderColor: gapC, borderWidth: 1, gapWidth: 1 },
+      itemStyle: { borderColor: lineC, borderWidth: 1, gapWidth: 2 },
       levels: [
-        { itemStyle: { borderWidth: 0, gapWidth: 2 } },
+        { itemStyle: { borderWidth: 0, gapWidth: 3 } },
         { itemStyle: { borderWidth: 1, gapWidth: 1 }, upperLabel: { show: true, height: 16 } },
         { itemStyle: { borderWidth: 1, gapWidth: 1 } },
       ],
@@ -226,6 +227,7 @@ function start(path) {
   if (ws) { try { ws.close() } catch { /* 已断 */ } ws = null }
   acc = newAcc(path)
   cur.value = path
+  emit('nav', path)   // 联动：钻块/点面包屑=换目录，宿主文件列表同步跟进
   dataView.value = null
   blocks.value = 0
   scanning.value = true
@@ -275,6 +277,8 @@ onBeforeUnmount(() => {
   ro && ro.disconnect(); chart && chart.dispose(); chart = null
 })
 watch(minKb, () => render())
+// 联动：文件列表路径变了（输入框/列点击）→ 本视图换目录重扫；同值不重扫防回环
+watch(() => props.path, (p) => { if (p && p !== cur.value) start(p) })
 watch(() => themeState.version, () => render())
 </script>
 

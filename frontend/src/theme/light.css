@@ -33,6 +33,7 @@ html[data-theme='light'] {
   --du-file: #6fa3e0;
   --du-gap: #ffffff;
   --du-mnt: #d9b26a;
+  --du-line: #a9bdd4;
 }
 
 /* 浅色：去玻璃拟态，实底卡片 + 柔和投影 */

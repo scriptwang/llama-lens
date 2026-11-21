@@ -180,6 +180,10 @@ function fpReloadLast() { loadColInto(lastCol.value) }
 // ---------------- 穿透文件夹（flatten）----------------
 // 当前目录连子目录全部文件拉平一张表，默认最新在前——「看看当前目录下最新的文件是什么」一问到底。
 const fpDuOn = ref(false)
+function fpDuNav(p) {
+  // du 视图钻取→文件列表同步（同值跳过防回环）
+  if (p && p !== fpPath.value) { fpPath.value = p; fpGo(p) }
+}
 function duPreview(f) {
   // du 视图点文件：打开右侧属性/预览窗（列树不动）
   const dir = f.path.replace(/\/[^/]*$/, '/') || '/'
@@ -1686,7 +1690,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <el-icon><Expand /></el-icon>
       </div>
       <div class="fp-stage">
-      <DuTreemap v-if="fpDuOn" :db-id="props.dbId" :initial-path="fpPath" @close="fpDuOn = false" @preview="duPreview" />
+      <DuTreemap v-if="fpDuOn" :db-id="props.dbId" :path="fpPath" @close="fpDuOn = false" @preview="duPreview" @nav="fpDuNav" />
       <div v-if="fpFlat && !fpDuOn" class="fp-flat">
         <div class="fp-flat-head">
           <span class="fp-flat-title" :title="fpSearch ? fpSearch.root : fpFlatData.path">
