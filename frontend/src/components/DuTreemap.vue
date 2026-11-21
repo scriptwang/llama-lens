@@ -5,7 +5,7 @@
         <button class="du-seg" @click="go('/')">/</button>
         <template v-for="(seg, i) in segs" :key="i">
           <span class="du-sep">/</span>
-          <button class="du-seg" @click="go(segPaths[i])">{{ seg }}</button>
+          <button class="du-seg" :class="{ on: i === segs.length - 1 }" @click="go(segPaths[i])">{{ seg }}</button>
         </template>
       </div>
       <span class="du-stat dim">{{ statLine }}</span>
@@ -281,7 +281,13 @@ watch(() => themeState.version, () => render())
 <style scoped>
 .du-scope { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: 6px; }
 .du-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.du-crumb { display: flex; align-items: center; min-width: 0; overflow-x: auto; white-space: nowrap; }
+.du-crumb { display: flex; align-items: center; min-width: 0; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+.du-crumb::-webkit-scrollbar { height: 0; }
+/* 面包屑=文字链，不是徽章（2026-11-21 用户实拍灰底徽章条很丑——根因是 .du-seg 无样式，掉进全局 button 皮肤） */
+.du-seg { background: none; border: none; padding: 2px 4px; border-radius: 4px; color: var(--lc-text, #cfd8e3); font: inherit; font-size: 13px; cursor: pointer; }
+.du-seg:hover { color: var(--lc-primary, #409eff); background: rgba(128, 140, 160, 0.12); }
+.du-seg.on { color: var(--lc-primary, #409eff); font-weight: 600; cursor: default; }
+.du-sep { color: var(--lc-text-muted, #8b93a3); font-size: 12px; padding: 0 1px; }
 .du-stat { font-size: 12px; }
 .du-scan { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--lc-primary, #409eff); }
 .du-pulse { width: 26px; height: 3px; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--lc-primary, #409eff), transparent); animation: du-pulse 1.1s ease-in-out infinite; }
