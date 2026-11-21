@@ -27,10 +27,10 @@ html[data-theme='light'] {
   --card-inset-grad: linear-gradient(155deg, rgba(9, 105, 218, 0.05) 0%, #f6f8fa 60%);
   --host-card-grad: linear-gradient(160deg, rgba(9, 105, 218, 0.04) 0%, #f6f8fa 60%);
   --lb-mask: rgba(15, 23, 42, 0.5);
-  /* treemap 浅底：浅色彩块承深色文字，缝隙=白 */
-  --du-dir: #a3ddf2;
-  --du-dir2: #c6ecf8;
-  --du-file: #ffdd99;
+  /* treemap 浅底：目录近白的极浅灰蓝，文件沉稳蓝——大块一眼可辨 */
+  --du-dir: #dfe9f2;
+  --du-dir2: #c9daea;
+  --du-file: #6fa3e0;
   --du-gap: #ffffff;
 }
 

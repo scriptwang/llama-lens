@@ -9,8 +9,9 @@
         </template>
       </div>
       <span class="du-stat dim">{{ statLine }}</span>
-      <span v-if="scanning" class="du-scan">⟳ 扫描中… 已出 {{ blocks }} 块（边扫边画）</span>
-      <span v-if="partial && !scanning" class="du-warn" title="远端统计超过硬超时，只得到部分结果；可用更大超时重扫或进入子目录细看">⚠ 未扫完</span>
+      <span v-if="scanning" class="du-scan"><i class="du-pulse"></i>扫描中 · 已出 {{ blocks }} 块</span>
+      <span v-else-if="partial" class="du-warn" title="扫描被中断，结果不完整；可点 ↻ 重扫或进入子目录细看">⚠ 未扫完</span>
+      <span class="du-spring"></span>
       <select v-model="minKb" class="du-filter" title="只显示不小于该大小的文件（目录始终显示）">
         <option :value="0">全部文件</option>
         <option :value="1024">≥ 1 MB</option>
@@ -18,7 +19,6 @@
         <option :value="1048576">≥ 1 GB</option>
       </select>
       <button class="du-q" title="重扫当前目录" @click="start(cur)">↻</button>
-      <button class="du-q" title="提高本次扫描超时（慢挂载/巨目录），再点回落 30s" @click="bumpT">超时 {{ tS }}s</button>
       <button class="du-q du-x" title="关闭磁盘占用视图" @click="$emit('close')">✕</button>
     </div>
     <div class="du-body">
@@ -27,6 +27,7 @@
         <div class="du-side-h">最大文件<span v-if="scanning" class="dim">（先到先列）</span></div>
         <div v-if="!topFiles.length" class="dim du-side-empty">{{ scanning ? '等待文件行…' : '该层没有文件（或都被大小过滤了）' }}</div>
         <button v-for="f in topFiles" :key="f.path" class="du-top-row" :title="f.path + '（点开预览）'" @click="$emit('preview', f)">
+          <i class="du-top-bar" :style="{ width: barPct(f.kb) }"></i>
           <span class="du-top-n">{{ f.name }}</span><span class="du-top-k mono">{{ kb(f.kb) }}</span>
         </button>
         <div class="du-legend">
@@ -52,7 +53,7 @@ const cur = ref(props.initialPath || '/')
 const scanning = ref(false)
 const err = ref('')
 const minKb = ref(0)
-const tS = ref(30)
+const blocks = ref(0)
 let chart = null
 let ro = null
 let ws = null
@@ -79,7 +80,6 @@ function bake() {
 const segs = computed(() => cur.value.split('/').filter(Boolean))
 const segPaths = computed(() => segs.value.map((_, i) => '/' + segs.value.slice(0, i + 1).join('/')))
 const partial = computed(() => !!dataView.value?.partial)
-const blocks = computed(() => (acc ? acc.dirs.size + acc.subs.size + acc.files.length : 0))
 const statLine = computed(() => {
   const d = dataView.value
   if (!d) return ''
@@ -96,9 +96,9 @@ function cssVar(name, fb) {
 function buildData() {
   const d = dataView.value
   if (!d) return []
-  const c1 = cssVar("--du-dir", "#14637c")
-  const c2 = cssVar("--du-dir2", "#0f4c60")
-  const cf = cssVar("--du-file", "#8a5a12")
+  const c1 = cssVar("--du-dir", "#1c2c3e")
+  const c2 = cssVar("--du-dir2", "#24384e")
+  const cf = cssVar("--du-file", "#2f8fb5")
   const nodes = d.dirs.map((x) => ({
     name: x.name, value: x.kb, path: x.path, isDir: true,
     itemStyle: { color: c1 },
@@ -119,8 +119,8 @@ function render() {
   const nodes = buildData().filter((n) => (n.value || 0) > 0)
   if (!nodes.length) { chart.clear(); return }
   // treemap 不吃 series.color 调色板——色必须显式进每个节点 itemStyle，否则 echarts 默认灰阶≈无色（浅色主题整片白块，2026-11-21 用户实拍）
-  const dirC = cssVar("--du-dir", "#14637c")
-  const fileC = cssVar("--du-file", "#8a5a12")
+  const dirC = cssVar("--du-dir", "#1c2c3e")
+  const fileC = cssVar("--du-file", "#2f8fb5")
   const gapC = cssVar("--du-gap", "#0a0e17")
   const txt = cssVar("--text", "#e6f1ff")
   const dim = cssVar("--text-dim", "#8fa3c8")
@@ -139,7 +139,7 @@ function render() {
       breadcrumb: { show: false },
       width: '100%', height: '100%', top: 0, left: 0,
       squareRatio: 0.5 * (1 + Math.sqrt(5)),
-      upperLabel: { show: true, height: 18, color: dim, fontSize: 11 },
+      upperLabel: { show: true, height: 18, color: txt, fontSize: 12, fontWeight: 600 },
       label: {
         color: txt, fontSize: 12,
         formatter: (p) => p.data.isDir && p.data.children ? p.name : `${p.name}\n${fmtBytes((p.data.value || 0) * 1024)}`,
@@ -192,6 +192,7 @@ function onMsg(m) {
     return
   }
   a.got++
+  blocks.value = a.dirs.size + a.subs.size + a.files.length
   scheduleRender()
 }
 
@@ -201,10 +202,11 @@ function start(path) {
   acc = newAcc(path)
   cur.value = path
   dataView.value = null
+  blocks.value = 0
   scanning.value = true
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   ws = new WebSocket(`${proto}//${location.host}/api/hosts/${props.dbId}/files/du_stream` +
-    `?path=${encodeURIComponent(path)}&timeout_s=${tS.value}`)
+    `?path=${encodeURIComponent(path)}`)
   ws.onmessage = (e) => { try { onMsg(JSON.parse(e.data)) } catch { /* 坏帧忽略 */ } }
   ws.onclose = () => { scanning.value = false; bake() }
   ws.onerror = () => {
@@ -216,7 +218,10 @@ function start(path) {
 }
 
 function go(p) { if (p !== cur.value) start(p) }
-function bumpT() { tS.value = tS.value >= 120 ? 30 : (tS.value >= 30 ? 60 : tS.value + 15); start(cur.value) }
+function barPct(v) {
+  const mx = dataView.value?.files?.[0]?.kb || 1
+  return Math.max(4, Math.round((v / mx) * 100)) + '%'
+}
 
 onMounted(async () => {
   start(cur.value)               // 先发起 ws，echarts chunk 编译不挡扫描
@@ -249,15 +254,19 @@ watch(() => themeState.version, () => render())
 .du-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .du-crumb { display: flex; align-items: center; min-width: 0; overflow-x: auto; white-space: nowrap; }
 .du-stat { font-size: 12px; }
-.du-scan { font-size: 12px; color: var(--lc-primary, #409eff); }
+.du-scan { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--lc-primary, #409eff); }
+.du-pulse { width: 26px; height: 3px; border-radius: 2px; background: linear-gradient(90deg, transparent, var(--lc-primary, #409eff), transparent); animation: du-pulse 1.1s ease-in-out infinite; }
+@keyframes du-pulse { 0% { opacity: .25; transform: translateX(-6px); } 50% { opacity: 1; } 100% { opacity: .25; transform: translateX(6px); } }
+.du-spring { flex: 1; }
 .du-warn { font-size: 12px; color: #e6a23c; }
-.du-filter { font-size: 12px; background: var(--lc-ctrl-bg, transparent); color: var(--lc-text, #ddd); border: 1px solid var(--lc-border, #333); border-radius: 5px; padding: 2px 6px; }
+.du-filter { font-size: 12px; background: transparent; color: var(--lc-text, #ddd); border: none; border-bottom: 1px solid var(--lc-border, #333); border-radius: 0; padding: 2px 2px; }
 .du-body { position: relative; flex: 1; min-height: 0; display: flex; gap: 8px; }
 .du-canvas { flex: 1; min-width: 0; min-height: 0; }
 .du-side { flex: 0 0 250px; border: 1px solid var(--lc-border, #333); border-radius: 8px; background: var(--inset-bg, rgba(0,0,0,.25)); padding: 8px 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .du-side-h { font-size: 11px; letter-spacing: 1.5px; color: var(--lc-text-muted, #8b93a3); font-weight: 600; }
 .du-side-empty { font-size: 12px; padding: 6px 0; }
-.du-top-row { display: flex; justify-content: space-between; gap: 8px; background: none; border: none; border-radius: 5px; color: var(--lc-text, #ddd); font: inherit; font-size: 12px; padding: 4px 6px; cursor: pointer; text-align: left; }
+.du-top-row { position: relative; display: flex; justify-content: space-between; gap: 8px; background: none; border: none; border-radius: 5px; color: var(--lc-text, #ddd); font: inherit; font-size: 12px; padding: 4px 6px; cursor: pointer; text-align: left; overflow: hidden; }
+.du-top-bar { position: absolute; left: 0; top: 0; bottom: 0; background: var(--du-file, #1f6f8f); opacity: .14; border-radius: 5px 0 0 5px; }
 .du-top-row:hover { background: color-mix(in srgb, var(--lc-primary, #409eff) 12%, transparent); }
 .du-top-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .du-top-k { flex: none; color: var(--lc-text-muted, #8b93a3); }

@@ -656,7 +656,7 @@ def file_du_tree(host_id: int, path: str, timeout_s: int = 30, user: str = Depen
 
 # ---------------- 磁盘占用流式扫描（SpaceSniffer 式逐块生长）----------------
 @router.websocket("/{host_id}/files/du_stream")
-async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int = 30,
+async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int = 900,
                           token: Optional[str] = None):
     """du --max-depth=2 逐行流推：一行到达=该子树已完整，前端即时成块。
     事件：start → file× → dir×/sub×（du 后序：子先于父）→ root → done{partial}；失败 err。
@@ -675,7 +675,8 @@ async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int
     try:
         _ws_user(token)
         p = _norm_path(path)
-        T = max(1, min(int(timeout_s or 30), 120))
+        # 界面不暴露超时：扫到完为止（15 分钟仅为防僵尸 ssh 的后台安全网，非产品概念）
+        T = max(1, min(int(timeout_s or 900), 1800))
         row = get_host_row(host_id)
     except Exception as e:
         await send({"ev": "err", "msg": getattr(e, "msg", str(e))})
@@ -697,10 +698,11 @@ async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int
         chan = None
         try:
             # 1) 本级文件先行（多数秒内完成，文件块先落画布）
-            f_cmd = ("{ timeout " + str(min(T, 20)) + " find " + shlex.quote(p) +
+            f_cap = min(T, 120)
+            f_cmd = ("{ timeout " + str(f_cap) + " find " + shlex.quote(p) +
                      " -maxdepth 1 -type f ! -lname '*' -printf '%s\\t%p\\n' 2>/dev/null | sort -rn | head -n 500;"
                      " echo -n $'\\n__RC__'$?; }")
-            _c, fout, _e = exec_cmd(client, f_cmd, timeout=min(T, 20) + 10)
+            _c, fout, _e = exec_cmd(client, f_cmd, timeout=f_cap + 10)
             fpartial = False
             for ln in (fout or "").splitlines():
                 if ln.startswith("__RC__"):
