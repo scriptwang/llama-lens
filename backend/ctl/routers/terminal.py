@@ -1280,6 +1280,10 @@ class EditImageReq(BaseModel):
     saturation: float = 1.0
     gamma: float = 1.0
     quality: int = 90
+    straighten: float = 0.0        # 任意角纠偏（度，正=顺时针）
+    out_w: int = 0                 # 精确输出宽（0=不改；>0 时优先于 scale）
+    out_h: int = 0
+    lut: Optional[list] = None     # 曲线：[r,g,b] 三通道各 256 个 0-255 查找表
 
 _FMT_BY_EXT = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP", "bmp": "BMP"}
 _EDIT_MAX_BYTES = 64 * 1024 * 1024
@@ -1296,6 +1300,18 @@ def edit_image(host_id: int, req: EditImageReq, user: str = Depends(get_current_
     if dst_ext not in _FMT_BY_EXT:
         raise ApiError(VALIDATION_FAILED, "保存格式只支持 jpg/jpeg/png/webp/bmp（由目标文件名扩展名决定）")
     scale = min(4.0, max(0.05, float(req.scale or 1.0)))
+    straighten = max(-45.0, min(45.0, float(req.straighten or 0.0)))
+    out_w, out_h = int(req.out_w or 0), int(req.out_h or 0)
+    for v in (out_w, out_h):
+        if v > 12000:
+            raise ApiError(VALIDATION_FAILED, "输出边长最大 12000px")
+    lut = None
+    if req.lut is not None:
+        if (not isinstance(req.lut, list) or len(req.lut) != 3
+                or not all(isinstance(ch, list) and len(ch) == 256
+                           and all(isinstance(x, int) and 0 <= x <= 255 for x in ch) for ch in req.lut)):
+            raise ApiError(VALIDATION_FAILED, "lut 需为 [r,g,b] 三通道、每通道 256 个 0-255 整数")
+        lut = req.lut
     quality = min(95, max(1, int(req.quality or 90)))
     row = get_host_row(host_id)
     client = pool.checkout(host_to_conn_dict(row))
@@ -1325,13 +1341,24 @@ def edit_image(host_id: int, req: EditImageReq, user: str = Depends(get_current_
                 raise ApiError(VALIDATION_FAILED, "PIL 无法解码该图（格式不支持或文件损坏）")
             if getattr(im, "n_frames", 1) > 1:
                 raise ApiError(VALIDATION_FAILED, "动图不支持编辑（只会保留第一帧，属于骗人）")
+            if (straighten or lut) and im.mode == "P":
+                im = im.convert("RGBA")
             if req.rotate:
                 im = im.rotate(-req.rotate, expand=True)   # PIL 正角=逆时针；取负成顺时针
             if req.flop:
                 im = ImageOps.mirror(im)
             if req.flip:
                 im = ImageOps.flip(im)
-            if abs(scale - 1.0) > 1e-6:
+            if straighten:
+                fill = (255, 255, 255) if im.mode == "RGB" else (0, 0, 0, 0)
+                im = im.rotate(-straighten, expand=True, resample=Image.BICUBIC, fillcolor=fill)
+            if out_w or out_h:
+                ow = out_w or max(1, int(round(im.width * out_h / im.height)))
+                oh = out_h or max(1, int(round(im.height * out_w / im.width)))
+                if ow * oh > 60_000_000:
+                    raise ApiError(VALIDATION_FAILED, "输出像素超过 6000 万")
+                im = im.resize((ow, oh), Image.LANCZOS)
+            elif abs(scale - 1.0) > 1e-6:
                 im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.LANCZOS)
             for cls, v in ((ImageEnhance.Contrast, req.contrast), (ImageEnhance.Brightness, req.brightness),
                            (ImageEnhance.Color, req.saturation)):
@@ -1340,8 +1367,17 @@ def edit_image(host_id: int, req: EditImageReq, user: str = Depends(get_current_
                     im = cls(im).enhance(v)
             g = min(5.0, max(0.2, float(req.gamma or 1.0)))
             if abs(g - 1.0) > 1e-3:
-                lut = [min(255, int(round(255 * pow(i / 255.0, 1.0 / g)))) for i in range(256)]
-                im = im.point(lut * len(im.getbands()))
+                gl = [min(255, int(round(255 * pow(i / 255.0, 1.0 / g)))) for i in range(256)]
+                im = im.point(gl * len(im.getbands()))
+            if lut:
+                bands = im.getbands()
+                alpha = im.split()[-1] if "A" in bands else None
+                rgb = im.convert("RGB")
+                chs = [c.point(lut[k]) for k, c in enumerate(rgb.split())]
+                im = Image.merge("RGB", chs)
+                if alpha is not None:
+                    im = im.convert("RGBA")
+                    im.putalpha(alpha)
             out_fmt = _FMT_BY_EXT[dst_ext]
             has_alpha = "A" in im.getbands() or im.mode in ("P", "LA")
             if out_fmt == "JPEG" and has_alpha:
