@@ -96,14 +96,20 @@ function cssVar(name, fb) {
 function buildData() {
   const d = dataView.value
   if (!d) return []
+  const c1 = cssVar("--du-dir", "#14637c")
+  const c2 = cssVar("--du-dir2", "#0f4c60")
+  const cf = cssVar("--du-file", "#8a5a12")
   const nodes = d.dirs.map((x) => ({
     name: x.name, value: x.kb, path: x.path, isDir: true,
+    itemStyle: { color: c1 },
     children: x.children.length
-      ? x.children.map((c) => ({ name: c.name, value: c.kb, path: c.path, isDir: true }))
+      ? x.children.map((c) => ({ name: c.name, value: c.kb, path: c.path, isDir: true, itemStyle: { color: c2 } }))
       : undefined,
   }))
+  // 无二级子目录的一级目录=叶子：用二级色区分「可钻」与「到底」
+  for (const n of nodes) if (n.isDir && !n.children) n.itemStyle = { color: c2 }
   for (const f of d.files) {
-    if (f.kb >= minKb.value) nodes.push({ name: f.name, value: f.kb, path: f.path, isDir: false })
+    if (f.kb >= minKb.value) nodes.push({ name: f.name, value: f.kb, path: f.path, isDir: false, itemStyle: { color: cf } })
   }
   return nodes
 }
@@ -112,13 +118,16 @@ function render() {
   if (!chart) return
   const nodes = buildData().filter((n) => (n.value || 0) > 0)
   if (!nodes.length) { chart.clear(); return }
-  const dirC = cssVar('--cyan', '#00e5ff')
-  const fileC = cssVar('--amber', '#ffc53d')
-  const txt = cssVar('--text', '#e6f1ff')
-  const dim = cssVar('--text-dim', '#8fa3c8')
+  // treemap 不吃 series.color 调色板——色必须显式进每个节点 itemStyle，否则 echarts 默认灰阶≈无色（浅色主题整片白块，2026-11-21 用户实拍）
+  const dirC = cssVar("--du-dir", "#14637c")
+  const fileC = cssVar("--du-file", "#8a5a12")
+  const gapC = cssVar("--du-gap", "#0a0e17")
+  const txt = cssVar("--text", "#e6f1ff")
+  const dim = cssVar("--text-dim", "#8fa3c8")
+  // treemap 的 merge 式增量 setOption 布局会坏（大块失踪/错位，2026-11-21 clear+重放实验对照实锤）：
+  // 流式每帧 notMerge 全量重放、动画关——动态感来自「块逐个出现」，非补间动画（SpaceSniffer 同款）。
   chart.setOption({
-    color: [dirC, fileC],
-    animationDurationUpdate: 300,
+    animation: false,
     tooltip: {
       formatter: (p) => `${p.data.isDir ? '目录' : '文件'}<br>${p.data.path || p.name}<br><b>${fmtBytes((p.data.value || 0) * 1024)}</b>`,
     },
@@ -135,14 +144,14 @@ function render() {
         color: txt, fontSize: 12,
         formatter: (p) => p.data.isDir && p.data.children ? p.name : `${p.name}\n${fmtBytes((p.data.value || 0) * 1024)}`,
       },
-      itemStyle: { borderColor: cssVar('--bg', '#0a0e17'), borderWidth: 1, gapWidth: 1 },
+      itemStyle: { borderColor: gapC, borderWidth: 1, gapWidth: 1 },
       levels: [
         { itemStyle: { borderWidth: 0, gapWidth: 2 } },
         { itemStyle: { borderWidth: 1, gapWidth: 1 }, upperLabel: { show: true, height: 16 } },
-        { itemStyle: { borderWidth: 1, gapWidth: 1 }, color: fileC, colorMappingBy: 'value' },
+        { itemStyle: { borderWidth: 1, gapWidth: 1 } },
       ],
     }],
-  })
+  }, { notMerge: true })
 }
 
 function scheduleRender() {
@@ -221,7 +230,8 @@ onMounted(async () => {
     if (!d || !d.path) return
     if (d.isDir) start(d.path)
   })
-  ro = new ResizeObserver(() => { try { chart && chart.resize() } catch { /* 卸载竞态 */ } })
+  // 挂载瞬间 flex 盒可能未定型（0 高）：treemap 布局一旦按错盒算过，resize 只换视口不重排——必须 resize+全量重放（2026-11-21 布局半截实锤）
+  ro = new ResizeObserver(() => { try { if (chart) { chart.resize(); render() } } catch { /* 卸载竞态 */ } })
   ro.observe(el.value)
   if (dataView.value) render()
 })
