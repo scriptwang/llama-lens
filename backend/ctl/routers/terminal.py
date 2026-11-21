@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import queue
+import socket
 import re
 import shlex
 
@@ -648,6 +649,136 @@ def file_du_tree(host_id: int, path: str, timeout_s: int = 30, user: str = Depen
     finally:
         try:
             client.close()
+        except Exception:
+            pass
+
+
+
+# ---------------- 磁盘占用流式扫描（SpaceSniffer 式逐块生长）----------------
+@router.websocket("/{host_id}/files/du_stream")
+async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int = 30,
+                          token: Optional[str] = None):
+    """du --max-depth=2 逐行流推：一行到达=该子树已完整，前端即时成块。
+    事件：start → file× → dir×/sub×（du 后序：子先于父）→ root → done{partial}；失败 err。
+    与 HTTP du_tree 并存：HTTP 供 API/e2e 一次性取，ws 供界面实时生长。"""
+    token = token or ws.cookies.get("llmlens_session", "")   # 同源 ws 自动带 httpOnly cookie
+    await ws.accept()
+    stop = threading.Event()
+    q: "queue.Queue" = queue.Queue()
+
+    async def send(obj):
+        try:
+            await ws.send_text(json.dumps(obj, ensure_ascii=False))
+        except Exception:
+            stop.set()
+
+    try:
+        _ws_user(token)
+        p = _norm_path(path)
+        T = max(1, min(int(timeout_s or 30), 120))
+        row = get_host_row(host_id)
+    except Exception as e:
+        await send({"ev": "err", "msg": getattr(e, "msg", str(e))})
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        return
+
+    def parent_of(d):
+        return d.rsplit("/", 1)[0] or "/"
+
+    def scan():
+        # 工作线程：解析即入队；None 收摊。绝不阻塞事件循环。
+        try:
+            client = pool.create_client(host_to_conn_dict(row))
+        except Exception as e:
+            q.put({"ev": "err", "msg": getattr(e, "msg", str(e))}); q.put(None); return
+        chan = None
+        try:
+            # 1) 本级文件先行（多数秒内完成，文件块先落画布）
+            f_cmd = ("{ timeout " + str(min(T, 20)) + " find " + shlex.quote(p) +
+                     " -maxdepth 1 -type f ! -lname '*' -printf '%s\\t%p\\n' 2>/dev/null | sort -rn | head -n 500;"
+                     " echo -n $'\\n__RC__'$?; }")
+            _c, fout, _e = exec_cmd(client, f_cmd, timeout=min(T, 20) + 10)
+            fpartial = False
+            for ln in (fout or "").splitlines():
+                if ln.startswith("__RC__"):
+                    if ln[6:] == "124": fpartial = True
+                    continue
+                parts = ln.split("\t", 1)
+                if len(parts) != 2 or not parts[0].isdigit(): continue
+                fp = parts[1]
+                q.put({"ev": "file", "name": fp.rsplit("/", 1)[1], "path": fp,
+                       "kb": max(1, (int(parts[0]) + 1023) // 1024)})
+            if stop.is_set(): return
+            # 2) du 流式：独立 channel 逐行读；timeout T 远端硬杀；GNU 失败换 busybox -d 2
+            q2 = shlex.quote(p)
+            cmd = ("{ timeout " + str(T) + " $(command -v stdbuf >/dev/null 2>&1 && echo stdbuf -oL) du -k --max-depth=2 -- " + q2 +
+                   " 2>/dev/null; _rc=$?; [ $_rc -ne 0 ] && [ $_rc -ne 124 ] &&"
+                   " { timeout " + str(T) + " du -k -d 2 " + q2 + " 2>/dev/null; _rc=$?; }; exit $_rc; }")
+            chan = client.get_transport().open_session()
+            chan.settimeout(1.0)
+            chan.exec_command(cmd)
+            buf = b""; got = 0; hard = False
+            t0 = time.time()
+            while not stop.is_set():
+                if time.time() - t0 > T + 15:   # 对端兜底：远端 timeout 失效也不吊死连接
+                    hard = True; break
+                try:
+                    chunk = chan.recv(65536)
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+                if not chunk: break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    parts = raw.decode("utf-8", "replace").strip().split(None, 1)
+                    if len(parts) != 2 or not parts[0].isdigit(): continue
+                    d = parts[1].rstrip("/"); kb = int(parts[0])
+                    if d == p:
+                        q.put({"ev": "root", "kb": kb})
+                    elif parent_of(d) == p:
+                        q.put({"ev": "dir", "name": d.rsplit("/", 1)[1], "path": d, "kb": kb})
+                    else:
+                        q.put({"ev": "sub", "name": d.rsplit("/", 1)[1], "path": d, "kb": kb})
+                    got += 1
+            rc = None
+            try:
+                if chan.recv_exit_status is not None and chan.exit_status_ready():
+                    rc = chan.recv_exit_status()
+            except Exception:
+                pass
+            partial = hard or rc == 124 or (got == 0 and rc not in (0,)) or fpartial
+            q.put({"ev": "done", "rc": rc, "partial": bool(partial), "got": got})
+        finally:
+            try:
+                if chan: chan.close()
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+            q.put(None)
+
+    await send({"ev": "start", "path": p, "timeout_s": T})
+    th = threading.Thread(target=scan, daemon=True)
+    th.start()
+    try:
+        while True:
+            item = await asyncio.to_thread(q.get)
+            if item is None: break
+            await send(item)
+            if item.get("ev") == "err": break
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        stop.set()
+        try:
+            await ws.close()
         except Exception:
             pass
 
