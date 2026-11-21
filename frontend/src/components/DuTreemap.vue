@@ -4,7 +4,7 @@
       <div class="du-crumb">
         <button class="du-seg" @click="go('/')">/</button>
         <template v-for="(seg, i) in segs" :key="i">
-          <span class="du-sep">/</span>
+          <span v-if="i > 0" class="du-sep">/</span>
           <button class="du-seg" :class="{ on: i === segs.length - 1 }" @click="go(segPaths[i])">{{ seg }}</button>
         </template>
       </div>
