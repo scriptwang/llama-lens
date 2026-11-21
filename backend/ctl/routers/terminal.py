@@ -569,6 +569,89 @@ def file_du(host_id: int, path: str, user: str = Depends(get_current_user)):
             pass
 
 
+# ---------------- 磁盘占用（SpaceSniffer 式 treemap，懒下钻：只算当前层 + 子目录一层内嵌）----------------
+# 性能铁律同搜索：远端 timeout 硬杀不留僵尸；截断如实标 partial，绝不假装扫完。
+# 文件按该层封顶 500 条大者在前（找大文件的视图，小文件本来就不是主角）。
+
+@router.get("/{host_id}/files/du_tree")
+def file_du_tree(host_id: int, path: str, timeout_s: int = 30, user: str = Depends(get_current_user)):
+    p = _norm_path(path)
+    T = max(1, min(int(timeout_s or 30), 120))
+    row = get_host_row(host_id)
+    client = pool.create_client(host_to_conn_dict(row))
+    try:
+        # stdbuf -oL（GNU coreutils 有，busybox 缺→$_S 空=裸 du）：行缓冲让 timeout 硬杀前已扫出的行保住。
+        # 单命令单跑：绝不用 || 串行回退（双跑会把总时长撑爆 paramiko 超时）
+        q = shlex.quote(p)
+        # 注意：du 的 -s 与 --max-depth/-d 互斥（GNU 直接报错），用 -k 不限深汇总行即可
+        du_cmd = ("{ timeout " + str(T) + " $(command -v stdbuf >/dev/null 2>&1 && echo stdbuf -oL) du -k --max-depth=2 -- " + q +
+                  " 2>/tmp/.du_tree_err; _rc=$?; [ $_rc -ne 0 ] && [ $_rc -ne 124 ] &&"
+                  " { timeout " + str(T) + " du -k -d 2 " + q + " 2>/dev/null; _rc=$?; };"
+                  " echo -n $'\\n__RC__'$_rc; }")
+        _code, out, _err = exec_cmd(client, du_cmd, timeout=T + 15)
+        rc = None
+        entries = []
+        for ln in (out or "").splitlines():
+            if ln.startswith("__RC__"):
+                rc = ln[6:]; continue
+            parts = ln.split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            d = parts[1].rstrip("/")
+            if d != p:
+                entries.append((int(parts[0]), d))
+        if rc not in ("0", "1", "124") and not entries:
+            _c2, err_snip, _e2 = exec_cmd(client, "head -c 200 /tmp/.du_tree_err 2>/dev/null", timeout=10)
+            raise ApiError(VALIDATION_FAILED, f"统计失败（主机 du 不可用或目录不可读）：{p}" + (f" [{err_snip.strip()[:160]}]" if (err_snip or "").strip() else ""))
+        # rc=1 是 du 对不可读子目录的常规噪音；rc=124 是超时硬杀——都算部分结果，如实标注
+        partial = rc == "124" or (rc == "1" and not entries)
+
+        def parent_of(d):
+            q = d.rsplit("/", 1)[0]
+            return q or "/"
+
+        dirs = {}
+        root_kb = None
+        lines0 = [(kb, d) for kb, d in entries]
+        for kb, d in lines0:
+            if parent_of(d) == p:
+                dirs[d] = {"name": d.rsplit("/", 1)[1], "path": d, "kb": kb, "children": []}
+        for kb, d in lines0:
+            par = parent_of(d)
+            if par != p and par in dirs:
+                dirs[par]["children"].append({"name": d.rsplit("/", 1)[1], "path": d, "kb": kb})
+        # 根大小：du 正常结束时含根行；截断时由子项求和（如实标注，不冒充精确）
+        for kb, d in lines0:
+            if d == p:
+                root_kb = kb; break
+
+        f_cmd = ("{ timeout " + str(min(T, 20)) + " find " + shlex.quote(p) +
+                 " -maxdepth 1 -type f ! -lname '*' -printf '%s\\t%p\\n' 2>/dev/null | sort -rn | head -n 500;"
+                 " echo -n $'\\n__RC__'$?; }")
+        _fcode, fout, _ferr = exec_cmd(client, f_cmd, timeout=min(T, 20) + 15)
+        frc = None
+        files = []
+        for ln in (fout or "").splitlines():
+            if ln.startswith("__RC__"):
+                frc = ln[6:]; continue
+            parts = ln.split("\t", 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            fp = parts[1]
+            files.append({"name": fp.rsplit("/", 1)[1], "path": fp, "kb": max(1, (int(parts[0]) + 1023) // 1024)})
+        if frc == "124":
+            partial = True
+        if root_kb is None:
+            root_kb = sum(d["kb"] for d in dirs.values()) + sum(f["kb"] for f in files)
+        return ok({"path": p, "kb": root_kb, "dirs": sorted(dirs.values(), key=lambda x: -x["kb"]),
+                   "files": files, "partial": partial})
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 # ---------------- 文件标记（Finder 式颜色标签 + 收藏，入库共享）----------------
 MARK_COLORS = {"", "red", "orange", "yellow", "green", "blue", "purple", "gray"}
 

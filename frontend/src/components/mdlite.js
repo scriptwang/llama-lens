@@ -67,6 +67,7 @@ function mdToHtml(src) {
     const pbuf = []                             // 段落
     while (i < lines.length && lines[i].trim() &&
       !/^(#{1,6}\s|```|\s*>|\s*[-*+]\s|\s*\d+[.)]\s|\s*\|)/.test(lines[i])) { pbuf.push(lines[i]); i++ }
+    if (!pbuf.length) { out.push(`<p>${inline(l)}</p>`); i++; continue }  // 以 | 开头等非表格却不被任何分支认领的行：按普通行消耗，防空转死循环（2026-11-21 gcc 日志实测）
     out.push(`<p>${pbuf.map(inline).join('<br>')}</p>`)
   }
   return out.join('')

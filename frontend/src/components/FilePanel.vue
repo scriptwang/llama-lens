@@ -41,6 +41,7 @@ const fpQuery = ref('')
 const fpShowHidden = ref(false)
 
 // 排序 / 显示偏好：按浏览器记忆（个人视图设置，不入库）
+import DuTreemap from './DuTreemap.vue'
 import { prefGet as lsGet, prefSet as lsSet, loadPrefs as prefsBoot } from '../prefs'
 const PREF_KEY = 'llamalens.fpPrefs'
 const fpSort = ref({ key: 'name', dir: 1 })
@@ -178,6 +179,13 @@ function fpReloadLast() { loadColInto(lastCol.value) }
 
 // ---------------- 穿透文件夹（flatten）----------------
 // 当前目录连子目录全部文件拉平一张表，默认最新在前——「看看当前目录下最新的文件是什么」一问到底。
+const fpDuOn = ref(false)
+function duPreview(f) {
+  // du 视图点文件：打开右侧属性/预览窗（列树不动）
+  const dir = f.path.replace(/\/[^/]*$/, '/') || '/'
+  fpSideEntry.value = null
+  fpShowSide({ name: f.name, is_dir: false, size: f.kb * 1024 }, dir)
+}
 const fpFlat = ref(false)
 const fpFlatData = ref({ path: '', items: [], limit: 400 })
 const fpFlatBusy = ref(false)
@@ -593,6 +601,7 @@ function fpPreviewOf(e, base) {
 const sideKind = computed(() => (fpSideEntry.value && !fpSideEntry.value.entry.is_dir) ? mediaKind(fpSideEntry.value.entry) : null)
 const fpLbIsMd = computed(() => fpPreview.value?.kind === 'text' && isMdName(fpPreview.value?.entry?.name))
 const fpLbMdHtml = computed(() => {
+  if (!fpLbIsMd.value) return undefined    // watch 追踪 computed 会强制求值：守卫必须内置，不能只靠模板 v-if（2026-11-21 log 预览炸穿教训）
   const t = fpLbText.value
   if (!t || t.busy || t.error || !t.text) return undefined
   return mdToHtml(t.text) + (t.truncated ? '<div class="dim">…（已截断至 200KB，全文用右上 ⬇ 下载）</div>' : '')
@@ -655,6 +664,7 @@ function hlCode(s, hashCmt) {
 }
 const fpSideIsMd = computed(() => sideKind.value === 'text' && isMdName(fpSideEntry.value?.entry?.name))
 const fpSideMdHtml = computed(() => {
+  if (!fpSideIsMd.value) return undefined
   const t = fpSideText.value
   if (!t || t.busy || t.error || !t.text) return undefined
   return mdToHtml(t.text) + (t.truncated ? '<div class="dim">…（已截断至 200KB，全文用下载）</div>' : '')
@@ -1630,6 +1640,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                  title="把当前目录（含子目录）的全部文件拉平成一张表，默认按修改时间最新在前" @click="fpToggleFlat">穿透文件夹</el-button>
       <el-button size="small" title="在当前目录（含全部子目录）递归搜索文件名。远端 8s 硬超时、前 300 条封顶；扫不完会如实标注，可一键续搜 30s" @click="fpRunSearch(fpPath)">搜本目录</el-button>
       <el-button size="small" title="从 / 递归搜索文件名（含 /mnt/k 等网络挂载——实测 SMB 8 秒约 2.4 万条目，全盘大概率只出部分结果，会如实标注）" @click="fpRunSearch('/')">从根搜索</el-button>
+      <el-button size="small" title="从 / 递归搜索文件名（含 /mnt/k 等网络挂载——实测 SMB 8 秒约 2.4 万条目，全盘大概率只出部分结果，会如实标注）" @click="fpRunSearch('/')">从根搜索</el-button>
+      <el-button size="small" title="SpaceSniffer 式磁盘占用图：方块面积=大小，点块进目录，找大文件元凶" @click="fpDuOn = true">磁盘占用</el-button>
       <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
     </div>
     <div v-if="fpUploading > 0" class="fp-up-progress">
@@ -1674,7 +1686,8 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <el-icon><Expand /></el-icon>
       </div>
       <div class="fp-stage">
-      <div v-if="fpFlat" class="fp-flat">
+      <DuTreemap v-if="fpDuOn" :db-id="props.dbId" :initial-path="fpPath" @close="fpDuOn = false" @preview="duPreview" />
+      <div v-if="fpFlat && !fpDuOn" class="fp-flat">
         <div class="fp-flat-head">
           <span class="fp-flat-title" :title="fpSearch ? fpSearch.root : fpFlatData.path">
             {{ fpSearch ? '搜索「' + fpSearch.q + '」 · ' + (fpSearch.root === '/' ? '从根目录' : fpSearch.root) : '穿透 · ' + fpFlatData.path }}
@@ -1705,7 +1718,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           仅显示按{{ fpFlatSort === 'time' ? '修改时间' : fpFlatSort === 'size' ? '大小' : '名称' }}排序的前 {{ fpFlatData.limit }} 条；进入子目录再穿透可缩小范围
         </div>
       </div>
-      <div v-if="!fpFlat" class="fp-cols" ref="listEl">
+      <div v-if="!fpFlat && !fpDuOn" class="fp-cols" ref="listEl">
         <div v-for="(col, ci) in fpCols" :key="col.path" class="fp-col" :class="{ cur: ci === fpActiveCol }">
           <div class="fp-col-scroll">
             <div v-if="col.loading && !col.entries.length" class="fp-col-note dim">加载中…</div>
