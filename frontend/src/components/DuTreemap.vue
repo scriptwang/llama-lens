@@ -47,7 +47,7 @@ import { fmtBytes } from '../utils'
 import { themeState } from '../theme'
 
 const props = defineProps({ dbId: { type: [String, Number], default: '' }, initialPath: { type: String, default: '/' } })
-defineEmits(['close', 'preview'])
+const emit = defineEmits(['close', 'preview'])
 
 const el = ref(null)
 const cur = ref(props.initialPath || '/')
@@ -252,6 +252,7 @@ onMounted(async () => {
     const d = p?.data
     if (!d || !d.path) return
     if (d.isDir) start(d.path)
+    else emit('preview', { name: d.name, path: d.path, kb: d.value })   // 文件块=点文件：走 FilePanel 侧栏预览（文本/图/视频/音频同款）
   })
   // 挂载瞬间 flex 盒可能未定型（0 高）：treemap 布局一旦按错盒算过，resize 只换视口不重排——必须 resize+全量重放（2026-11-21 布局半截实锤）
   ro = new ResizeObserver(() => { try { if (chart) { chart.resize(); render() } } catch { /* 卸载竞态 */ } })
