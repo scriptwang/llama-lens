@@ -362,7 +362,7 @@ def switch_model(name: str, host_id: int, req: SwitchModelReq, request: Request,
         if code != 0:
             raise ApiError(DAEMON_RELOAD_FAILED, f"daemon-reload 失败：{err.strip()}")
         restarted, restart_error = False, ""
-        code, out, err = systemctl(client, host_id, "restart", name, timeout=30)
+        code, out, err = systemctl(client, host_id, "restart", name, timeout=90)
         if code == 0:
             restarted = True
         else:

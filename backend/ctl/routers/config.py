@@ -167,7 +167,7 @@ def save_config(name: str, host_id: int, req: ConfigSaveReq, request: Request, u
 
         result = {"backup": fragment + ".bak", "reloaded": True, "restarted": False, "restart_error": ""}
         if req.restart:
-            code, out, err = systemctl(client, host_id, "restart", name, timeout=30)
+            code, out, err = systemctl(client, host_id, "restart", name, timeout=90)
             if code == 0:
                 result["restarted"] = True
             else:

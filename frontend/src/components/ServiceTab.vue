@@ -159,6 +159,9 @@ const ctlMetrics = ref(null)
 const ctlMetricsError = ref('')
 const ctlScanning = ref(false)
 const ctlActionLoading = ref({})  // { [service.name]: 'start'|'stop'|'restart'|'refresh' }
+// 动作刚返回的 4s 内，冻结该服务的 1s 轮询覆盖：/services/state 优先吃监控快照（2s 一拍），
+// 必然回写动作前的旧状态——卡片「停止后又蹦回运行中」的根因。action 返回的 live 状态是权威。
+const ctlActionFreeze = {}
 const ctlConfigVisible = ref(false)
 const newServiceVisible = ref(false)
 const ctlDupVisible = ref(false)
@@ -195,6 +198,7 @@ async function ctlPollState() {
     const data = await http.get('/services/state', { params: { host_id: ctlDbId.value, names }, silent: true })
     if (!data) return
     for (const s of ctlServices.value) {
+      if ((ctlActionFreeze[s.name] || 0) > Date.now()) continue
       const st = data[s.name]
       if (st && st.active_state) {
         s.active_state = st.active_state
@@ -229,6 +233,7 @@ async function onCtlAction(service, action) {
     const item = ctlServices.value.find((s) => s.name === service.name)
     if (item && data) Object.assign(item, data)
     else ctlScan()
+    ctlActionFreeze[service.name] = Date.now() + 4000
     ctlPollMetrics()
   } catch (e) {
     // 动作失败：主机侧状态可能已变化（如启动失败 → failed），重扫同步，卡片显示「失败」

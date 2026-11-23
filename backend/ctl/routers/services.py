@@ -391,7 +391,10 @@ def service_action(name: str, action: str, host_id: int, request: Request, user:
         if action == "refresh":
             data = _state(client, name)
         else:
-            code, out, err = systemctl(client, host_id, ACTION_VERBS[action], name, timeout=30)
+            # stop/restart 会阻塞至旧进程全部退出：大模型服务优雅退出可超 30s，超时误报「停止失败」
+            # 而 systemd 的 stop job 仍在跑（几秒后实际已停）——给 90s；start 不阻塞，维持 30s
+            tmo = 90 if action in ("stop", "restart") else 30
+            code, out, err = systemctl(client, host_id, ACTION_VERBS[action], name, timeout=tmo)
             if code != 0:
                 raise ApiError(SSH_CMD_FAILED, f"{action} 失败：{(err or out).strip()}")
             data = _state(client, name)
