@@ -360,7 +360,13 @@ def switch_model(name: str, host_id: int, req: SwitchModelReq, request: Request,
 
         code, out, err = systemctl(client, host_id, "daemon-reload")
         if code != 0:
-            raise ApiError(DAEMON_RELOAD_FAILED, f"daemon-reload 失败：{err.strip()}")
+            # 与 save_config/create/delete 同模式回滚：新内容已落盘但 reload 失败 → 还原 .bak
+            try:
+                sftp_copy(client, fragment + ".bak", fragment)
+                exec_cmd(client, "systemctl daemon-reload 2>/dev/null")
+            except Exception:
+                pass
+            raise ApiError(DAEMON_RELOAD_FAILED, f"daemon-reload 失败，已从备份还原：{err.strip()}")
         restarted, restart_error = False, ""
         code, out, err = systemctl(client, host_id, "restart", name, timeout=90)
         if code == 0:

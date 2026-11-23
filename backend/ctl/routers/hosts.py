@@ -16,6 +16,7 @@ from .auth import get_current_user
 from ...notify import CHANNELS as NOTIFY_CHANNELS
 from ..schemas import DetectReq, HostConnectReq, HostUpdateReq
 from ..security import decrypt_secret, encrypt_secret
+from ..core.systemctl import forget as cmd_prefix_forget
 from ..ssh_pool import pool, run, exec_cmd
 from ..core.systemctl import cmd_prefix
 from ...engine.httpbase import base_url as _base_url
@@ -230,6 +231,7 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         host_id = existing["id"]
         action = "restart"
         pool.close_host(host_id)  # 凭证已变更：失效管理侧连接池缓存
+        cmd_prefix_forget(host_id)  # root 判定随用户名变，sudo 前缀缓存必须同清
     else:
         mid = req.mid or gen_mid(req.alias, req.host)
         cur = db.execute(
@@ -420,6 +422,7 @@ async def update_host(host_id: int, req: HostUpdateReq, request: Request, user: 
         params.append(req.browse_paths)
     # 连接信息（主机/端口/用户名/认证/凭证）；凭证仅当提供非空时更新（重新加密）
     conn_changed = False
+    mon_changed = False
     if req.host is not None and req.host.strip():
         fields.append("host = ?"); params.append(req.host.strip()); conn_changed = True
     if req.port is not None:
@@ -438,8 +441,7 @@ async def update_host(host_id: int, req: HostUpdateReq, request: Request, user: 
         fields.append("encrypted_pwd = ?"); params.append(encrypt_secret(req.password)); conn_changed = True
     if req.engine_api_key:
         fields.append("engine_api_key_enc = ?"); params.append(encrypt_secret(req.engine_api_key))
-        mon_changed = True
-    mon_changed = False
+        mon_changed = True   # 引擎密钥变化必须重启监控，否则新 key 直到下次重启才生效
     for f in MONITOR_FIELDS:
         v = getattr(req, f)
         if v is None:
@@ -456,6 +458,7 @@ async def update_host(host_id: int, req: HostUpdateReq, request: Request, user: 
         db.execute(f"UPDATE hosts SET {', '.join(fields)} WHERE id = ?", tuple(params))
     if conn_changed:
         pool.close_host(host_id)  # 连接信息变更：失效管理侧连接池缓存
+        cmd_prefix_forget(host_id)  # root 判定随用户名变，sudo 前缀缓存必须同清
         mon_changed = True        # 触发监控重启（主机/凭证可能变化）
     db.log_action(host_id, user, "update_host", "", "更新主机配置", request.client.host if request.client else "")
     if mon_changed:
@@ -554,6 +557,7 @@ async def delete_host(host_id: int, request: Request, user: str = Depends(get_cu
     mid = (row["mid"] or "").strip()
     await apply_monitor_async(request, "stop", row)
     pool.close_host(host_id)
+    cmd_prefix_forget(host_id)
     chat_removed = db.execute("DELETE FROM chat_sessions WHERE host_id = ?", (mid,)).rowcount if mid else 0
     power_removed = False
     power_store = getattr(request.app.state, "power_store", None)
