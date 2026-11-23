@@ -137,7 +137,7 @@
       </el-table-column>
     </el-table>
     <div v-if="filteredModels.length" class="mt-pager-row">
-      <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[50, 100, 200, 500]"
+      <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[10, 20, 50, 100, 200, 500]"
                      layout="total, sizes, prev, pager, next, jumper" :total="filteredModels.length"
                      size="small" background />
     </div>
@@ -243,7 +243,7 @@ const sortedModels = computed(() => {
   return [...list].sort((a, b) => (s.desc ? -1 : 1) * cmp(a, b))
 })
 const page = ref(1)
-const pageSize = ref(50)
+const pageSize = ref(10)
 const totalPages = computed(() => Math.max(1, Math.ceil(sortedModels.value.length / pageSize.value)))
 // 轮询刷新后行数变少可能越界：钳回最后一页，防空页
 watch(page, (v) => { if (v > totalPages.value) page.value = totalPages.value })
@@ -422,5 +422,5 @@ onBeforeUnmount(() => { if (pollTimer) clearTimeout(pollTimer) })
 }
 .mt-stat-cat { opacity: 0.85; }
 .mt-stat-sum { font-size: 12px; color: var(--text-dim, #888); margin-left: 8px; font-family: var(--font-mono, monospace); }
-.mt-pager-row { display: flex; justify-content: flex-end; margin-top: 10px; }
+.mt-pager-row { display: flex; justify-content: center; margin-top: 10px; }
 </style>
