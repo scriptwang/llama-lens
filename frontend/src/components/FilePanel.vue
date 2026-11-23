@@ -42,7 +42,6 @@ const fpShowHidden = ref(false)
 
 // 排序 / 显示偏好：按浏览器记忆（个人视图设置，不入库）
 import DuTreemap from './DuTreemap.vue'
-import CurveEditor from './CurveEditor.vue'
 import { prefGet as lsGet, prefSet as lsSet, loadPrefs as prefsBoot } from '../prefs'
 const PREF_KEY = 'llamalens.fpPrefs'
 const fpSort = ref({ key: 'name', dir: 1 })
@@ -758,8 +757,8 @@ function lbImgStyle() {
   if (lbAdj.flip) t.push('scaleY(-1)')
   const st = { cursor: lbFit.value ? 'zoom-in' : (lbDragOn ? 'grabbing' : 'grab') }
   if (t.length) st.transform = t.join(' ')
-  const f = lbEditFilter() + lbLutCss.value
-  if (f.trim()) st.filter = f.trim()
+  const f = lbEditFilter()
+  if (f) st.filter = f
   return st
 }
 let lbDragOn = false
@@ -795,8 +794,6 @@ function lbApplyRate() {
 const lbEdit = ref(false)
 const lbAdj = reactive({ rotate: 0, flop: false, flip: false, straighten: 0, scale: 1, outW: 0, outH: 0,
   contrast: 1, brightness: 1, saturation: 1, gamma: 1, quality: 90, fmt: 'png', overwrite: false })
-const lbCurve = ref(false)          // 曲线面板开合
-const lbCurveLut = ref(null)        // [r,g,b] 三通道 256 点；null=恒等
 const lbNat = reactive({ w: 0, h: 0 })   // 原图像素尺寸，尺寸框的基准
 function lbNatFromImg() {
   const im = document.querySelector('.fp-lightbox img')
@@ -810,37 +807,11 @@ function lbSizeSet(w, which) {      // PS 式：改一边另一边按原图比�
   else { lbAdj.outH = Math.max(1, Math.min(12000, Math.round(w) || 0)); lbAdj.outW = Math.round(lbAdj.outH * side) }
 }
 function lbSizeAuto() { lbAdj.outW = lbNat.w; lbAdj.outH = lbNat.h }
-function lbCurveChange(lut) { lbCurveLut.value = lut }
-function lbGammaLut() {
-  const g = Math.max(0.2, Math.min(5, lbAdj.gamma))
-  return Math.abs(g - 1) < 1e-3 ? null : Array.from({ length: 256 }, (_, i) => Math.min(255, Math.round(255 * Math.pow(i / 255, 1 / g))))
-}
-function lbPreviewLut() {           // 预览 = gamma 先、曲线后，与后端 PIL 次序一致
-  const gl = lbGammaLut(), cl = lbCurveLut.value
-  if (!gl && !cl) return null
-  const out = [[], [], []]
-  for (let c = 0; c < 3; c++) {
-    const base = gl || Array.from({ length: 256 }, (_, i) => i)
-    const cv2 = cl ? cl[c] : null
-    out[c] = base.map(v => cv2 ? cv2[v] : v)
-  }
-  return out
-}
-const lbLutCss = computed(() => (lbPreviewLut() ? ' url(#lb-lutf)' : ''))
-// SVG feFunc* 的 tableValues 是大小写敏感属性，Vue 模板绑不了（会 setAttribute 成 table-values）——手动喂
-function lbLutApply() {
-  const l = lbPreviewLut()
-  const fs = document.querySelectorAll('#lb-lutf feFuncR, #lb-lutf feFuncG, #lb-lutf feFuncB')
-  if (!l || fs.length !== 3) return
-  ;[0, 1, 2].forEach(i => fs[i].setAttribute('tableValues', l[i].join(' ')))
-}
-watch(() => [lbAdj.gamma, lbCurveLut.value], () => nextTick(lbLutApply))
 const lbOut = ref('')
 const lbBusy = ref(false)
 function lbEditReset() {
   Object.assign(lbAdj, { rotate: 0, flop: false, flip: false, straighten: 0, scale: 1, outW: 0, outH: 0,
     contrast: 1, brightness: 1, saturation: 1, gamma: 1, quality: 90, overwrite: false })
-  lbCurveLut.value = null; lbCurve.value = false
 }
 function lbEditDefaultOut() {
   const name = fpPreview.value?.entry?.name || 'image'
@@ -850,7 +821,7 @@ function lbEditDefaultOut() {
   lbAdj.fmt = ['jpg', 'jpeg', 'png', 'webp', 'bmp'].includes(ext) ? ext : 'png'
   lbOut.value = stem + '_edit.' + lbAdj.fmt
 }
-function lbEditOpen() { lbEdit.value = !lbEdit.value; if (lbEdit.value) { if (!lbOut.value) lbEditDefaultOut(); lbNatFromImg(); nextTick(lbLutApply) } }
+function lbEditOpen() { lbEdit.value = !lbEdit.value; if (lbEdit.value) { if (!lbOut.value) lbEditDefaultOut(); lbNatFromImg() } }
 function lbFmtChange() { const n = lbOut.value.trim(); const dot = n.lastIndexOf('.'); lbOut.value = (dot > 0 ? n.slice(0, dot) : n) + '.' + lbAdj.fmt }
 function lbEditFilter() {
   const f = []
@@ -869,7 +840,7 @@ async function lbEditSave() {
       overwrite: lbAdj.overwrite, rotate: lbAdj.rotate, flop: lbAdj.flop, flip: lbAdj.flip,
       straighten: lbAdj.straighten, contrast: lbAdj.contrast, brightness: lbAdj.brightness,
       saturation: lbAdj.saturation, gamma: lbAdj.gamma, quality: lbAdj.quality,
-      out_w: lbAdj.outW, out_h: lbAdj.outH, lut: lbCurveLut.value,
+      out_w: lbAdj.outW, out_h: lbAdj.outH,
     })
     const d = r.data?.data
     ElMessage.success('已保存 ' + (d ? fmtSize(d.size) + ' → ' + d.path : ''))
@@ -1944,7 +1915,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <button v-if="fpPreview.kind === 'text'" class="fp-q" title="复制全文" @click="lbCopyAll">⎘</button>
           <button v-if="fpPreview.kind === 'text'" class="fp-q" :class="{ on: !lbWrap }" title="软换行开/关（关=保持原行，横向滚动看长行）" @click="lbWrap = !lbWrap">↩</button>
           <button v-if="fpPreview.kind === 'image'" class="fp-q" :class="{ on: !lbFit }" title="原始尺寸/适配（双击图片、滚轮缩放亦可）" @click="lbToggle1to1">1:1</button>
-          <button v-if="fpPreview.kind === 'image'" class="fp-q" :class="{ on: lbEdit }" title="编辑：曲线/调色/纠偏/尺寸/格式——另存新文件，原图不动" @click="lbEditOpen">✂</button>
+          <button v-if="fpPreview.kind === 'image'" class="fp-q" :class="{ on: lbEdit }" title="编辑：纠偏/调色/尺寸/格式——另存新文件，原图不动" @click="lbEditOpen">✂</button>
           <button v-if="fpPreview.kind === 'video' || fpPreview.kind === 'audio'" class="fp-q" title="播放速度循环切换" @click="lbRateCycle">{{ lbRate }}x</button>
           <button v-if="fpPreview.kind === 'video'" class="fp-q" title="旋转视图 90°（不改文件；写盘旋转需转码）" @click="vidRotCycle">⟳</button>
         </span>
@@ -1989,13 +1960,12 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <button class="fp-q" :class="{ on: lbAdj.flop }" title="左右镜像" @click="lbAdj.flop = !lbAdj.flop">⇋</button>
           <button class="fp-q" :class="{ on: lbAdj.flip }" title="上下镜像" @click="lbAdj.flip = !lbAdj.flip">⇅</button>
           <button class="fp-q" title="全部调回原样" @click="lbEditReset(); lbFmtChange()">清零</button>
-          <button class="fp-q" :class="{ on: lbCurve }" title="曲线：RGB 主 + 分通道，所见即所得" @click="lbCurve = !lbCurve">曲线</button>
           <button class="fp-q" title="还原原图尺寸" @click="lbAdj.outW = lbAdj.outH = 0">原尺寸</button>
         </span>
         <label>对比度 <em>{{ lbAdj.contrast.toFixed(2) }}</em><input type="range" min="0" max="3" step="0.05" v-model.number="lbAdj.contrast"></label>
         <label>亮度 <em>{{ lbAdj.brightness.toFixed(2) }}</em><input type="range" min="0" max="3" step="0.05" v-model.number="lbAdj.brightness"></label>
         <label>饱和 <em>{{ lbAdj.saturation.toFixed(2) }}</em><input type="range" min="0" max="3" step="0.05" v-model.number="lbAdj.saturation"></label>
-        <label>灰伽 <em>{{ lbAdj.gamma.toFixed(2) }}</em><input type="range" min="0.2" max="3" step="0.05" v-model.number="lbAdj.gamma" title="中间调曲线（预览不显示，保存后生效）"></label>
+        <label>灰伽 <em>{{ lbAdj.gamma.toFixed(2) }}</em><input type="range" min="0.2" max="3" step="0.05" v-model.number="lbAdj.gamma" title="中间调提亮/压暗（预览不显示，保存后生效）"></label>
         <label>纠偏 <em>{{ lbAdj.straighten.toFixed(1) }}°</em><input type="range" min="-15" max="15" step="0.1" v-model.number="lbAdj.straighten"></label>
         <label class="fp-lb-edit-size"><em>尺寸 {{ lbNat.w }}×{{ lbNat.h }}</em>
           <span class="fp-lb-edit-sz"><input type="number" min="1" max="12000" v-model.number="lbAdj.outW" @change="lbSizeSet(lbAdj.outW, 'w')" placeholder="宽">
@@ -2010,24 +1980,14 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <input class="fp-lb-edit-out mono" v-model="lbOut" spellcheck="false" placeholder="另存为（新文件）">
         <label class="fp-lb-edit-ow"><input type="checkbox" v-model="lbAdj.overwrite">存在则覆盖</label>
         <button class="fp-q edit-save" :disabled="lbBusy || !lbOut.trim()" @click="lbEditSave">{{ lbBusy ? '保存中…' : '保存' }}</button>
-        <div v-if="lbCurve" class="fp-lb-curve"><CurveEditor @change="lbCurveChange" /></div>
       </div>
-      <svg width="0" height="0" style="position:absolute" aria-hidden="true">
-        <filter id="lb-lutf" color-interpolation-filters="sRGB">
-          <feComponentTransfer>
-            <feFuncR type="table" tableValues="0 1" />
-            <feFuncG type="table" tableValues="0 1" />
-            <feFuncB type="table" tableValues="0 1" />
-          </feComponentTransfer>
-        </filter>
-      </svg>
       <div v-if="lbMenu.open" class="fcm fcm-lb" :style="{ left: lbMenu.x + 'px', top: lbMenu.y + 'px' }" @click.stop @mousedown.stop>
         <div class="fcm-title">{{ fpPreview.entry.name }}</div>
         <button v-if="lbMenu.sel" class="fcm-item" @click="lbMenuCopySel">复制选中</button>
         <button v-if="fpPreview.kind === 'text'" class="fcm-item" :disabled="!!fpPreview.tooBig" @click="closeLbMenu(); lbCopyAll()">复制全文</button>
         <button class="fcm-item sep" disabled></button>
         <button v-if="fpPreview.kind === 'image' && !fpPreview.tooBig" class="fcm-item"
-                @click="closeLbMenu(); if (!lbEdit) lbEditOpen(); else lbEdit.value = true">编辑（调色/曲线/尺寸/格式）</button>
+                @click="closeLbMenu(); if (!lbEdit) lbEditOpen(); else lbEdit.value = true">编辑（调色/尺寸/格式）</button>
         <button class="fcm-item" @click="closeLbMenu(); lbCopyPath()">复制路径</button>
         <a class="fcm-item" :href="fpPreview.url" :download="fpPreview.entry.name" @click="closeLbMenu()">下载</a>
       </div>
@@ -2192,9 +2152,6 @@ a.fcm-item { text-decoration: none; }
 .fp-lb-edit input[type="number"] { width: 66px; background: var(--lc-ctrl-bg, #0d1017); border: 1px solid var(--lc-border, #2a3040);
   border-radius: 5px; color: var(--lc-text, #ddd); padding: 3px 6px; font-size: 12px; }
 .fp-lb-edit-sz { display: inline-flex; align-items: center; gap: 4px; }
-.fp-lb-curve { position: absolute; right: 12px; bottom: calc(100% + 8px); padding: 10px 12px;
-  background: var(--lc-panel, rgba(16,20,28,.97)); border: 1px solid var(--lc-border, #2a3040); border-radius: 9px;
-  box-shadow: 0 10px 34px rgba(0,0,0,.5); z-index: 5; }
 .fp-lb-edit .edit-save { padding: 5px 14px; border: 1px solid var(--lc-primary, #4d9fff); border-radius: 5px; color: var(--lc-primary, #4d9fff); cursor: pointer; white-space: nowrap; }
 .fp-lb-edit .fp-q { white-space: nowrap; width: auto; min-width: 26px; padding: 0 7px; }
 .fp-lb-edit .edit-save:disabled { opacity: .5; cursor: default; }
