@@ -788,6 +788,14 @@ function lbApplyRate() {
   const m = document.querySelector('.fp-lightbox video, .fp-lightbox audio')
   if (m) m.playbackRate = lbRate.value
 }
+// 灯箱媒体就绪：带声音自动播放。浏览器自动播放策略可能拒绝有声 play（无 MEI 的新域）——
+// 被拒时降级为静音续播（controls 在，用户一键取消静音），而不是干脆不播。
+function lbMediaReady(e) {
+  const m = e.target
+  m.playbackRate = lbRate.value
+  const pr = m.play()
+  if (pr && pr.catch) pr.catch(() => { m.muted = true; m.play().catch(() => { /* 用户手动播 */ }) })
+}
 // ---------------- 图片编辑（保存为新文件，原图永不动）----------------
 // 能力对齐 Finder 预览基本操作：旋转/镜像/缩放/对比度/亮度/饱和度/gamma(曲线近似)/格式转换/质量压缩。
 // 预览用 CSS filter/transform 近似（gamma 不映射，诚实标注）；保存走后端 PIL，所见=80% 所得。
@@ -1807,7 +1815,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
           <div v-else-if="sideKind === 'image'" class="fp-side-imgwrap" title="点击放大" @click="fpPreviewOf(fpSideEntry.entry, fpSideEntry.base)">
             <img :src="sideUrl" :alt="fpSideEntry.entry.name" />
           </div>
-          <video v-else-if="sideKind === 'video'" :src="sideUrl" controls muted />
+          <video v-else-if="sideKind === 'video'" :src="sideUrl" controls />
           <audio v-else-if="sideKind === 'audio'" :src="sideUrl" controls />
           <div v-else-if="sideKind === 'text'" class="fp-side-text" @scroll.passive="sideTocScroll">
             <div v-if="fpSideText && fpSideText.busy" class="dim">读取中…</div>
@@ -1931,7 +1939,7 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
         <img v-else-if="fpPreview.kind === 'image'" :src="fpPreview.url" :alt="fpPreview.entry.name"
              :style="lbImgStyle()" @load="lbNatFromImg" @wheel.prevent="lbWheel" @dblclick="lbToggle1to1"
              @mousedown="lbDragStart" @mousemove="lbDragMove" @mouseup="lbDragEnd" @mouseleave="lbDragEnd" />
-        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls muted autoplay @loadedmetadata="lbApplyRate"
+        <video v-else-if="fpPreview.kind === 'video'" :src="fpPreview.url" controls autoplay @loadedmetadata="lbMediaReady"
              :style="vidRot ? { transform: `rotate(${vidRot}deg)` } : null" />
         <audio v-else-if="fpPreview.kind === 'audio'" :src="fpPreview.url" controls autoplay @loadedmetadata="lbApplyRate" />
         <div v-else-if="fpPreview.kind === 'text'" class="fp-lb-text" :class="{ 'md-flex': !!fpLbText && fpLbIsMd && fpMdView }" @scroll.passive="lbTocScroll">
