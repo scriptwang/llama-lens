@@ -295,7 +295,7 @@ def rename_service(req: ServiceRenameReq, name: str, host_id: int, request: Requ
         content = orig_content.replace(name, new_name) if name in orig_content else orig_content
         was_active = _state(client, name).get("active_state") == "active"
         if was_active:
-            code, out, err = systemctl(client, host_id, "stop", name, timeout=30)
+            code, out, err = systemctl(client, host_id, "stop", name, timeout=90)   # 大模型服务优雅退出可超 30s
             if code != 0:
                 raise ApiError(SSH_CMD_FAILED, f"停止服务失败，无法改名：{(err or out).strip()}")
         try:
@@ -349,7 +349,7 @@ def delete_service(name: str, host_id: int, request: Request, user: str = Depend
                            "该服务文件在发行版目录（%s），不允许删除；请通过包管理移除" % fragment)
         was_active = _state(client, name).get("active_state") == "active"
         if was_active:
-            code, out, err = systemctl(client, host_id, "stop", name, timeout=30)
+            code, out, err = systemctl(client, host_id, "stop", name, timeout=90)   # 同上：慢退出误报会挡掉改名/删除
             if code != 0:
                 raise ApiError(SSH_CMD_FAILED, f"停止服务失败，无法删除：{(err or out).strip()}")
         orig_content = sftp_read(client, fragment)

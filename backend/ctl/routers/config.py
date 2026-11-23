@@ -163,7 +163,13 @@ def save_config(name: str, host_id: int, req: ConfigSaveReq, request: Request, u
 
         code, out, err = systemctl(client, host_id, "daemon-reload")
         if code != 0:
-            raise ApiError(DAEMON_RELOAD_FAILED, f"daemon-reload 失败：{err.strip()}")
+            # 与 create/delete 同模式回滚：新内容已写入但 reload 失败 → 还原 .bak 再 reload
+            try:
+                sftp_copy(client, fragment + ".bak", fragment)
+                exec_cmd(client, "systemctl daemon-reload 2>/dev/null")
+            except Exception:
+                pass
+            raise ApiError(DAEMON_RELOAD_FAILED, f"daemon-reload 失败，已从备份还原：{err.strip()}")
 
         result = {"backup": fragment + ".bak", "reloaded": True, "restarted": False, "restart_error": ""}
         if req.restart:

@@ -179,7 +179,8 @@ async function ctlScan() {
   try {
     ctlServices.value = await http.get('/services', { params: { host_id: ctlDbId.value } })
   } catch (e) {
-    ctlServices.value = []
+    // 保留最后已知列表：清空会让 ctlPollState 因列表空而早退，一次网络抖动后页面永久空
+    // （后端的 services_cache 本就返回旧数据——语义一致）
   } finally {
     ctlScanning.value = false
   }
