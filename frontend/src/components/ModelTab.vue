@@ -65,12 +65,26 @@
       <el-button size="small" plain @click="resetFilters">重置</el-button>
     </div>
 
+    <div v-if="models.length" class="mt-stats">
+      <span class="mt-stat" :class="{ on: !applied.kind }" @click="pickKind('')" title="清除类型筛选">全部 {{ stats.total }}</span>
+      <span class="mt-stat" :class="{ on: applied.kind === 'gguf' }" @click="pickKind('gguf')"
+            :title="`GGUF 单文件，共 ${fmtBig(stats.gguf.size)}`">GGUF {{ stats.gguf.n }}</span>
+      <span class="mt-stat" :class="{ on: applied.kind === 'hf' }" @click="pickKind('hf')"
+            :title="`HuggingFace 目录，共 ${fmtBig(stats.hf.size)}`">HF 目录 {{ stats.hf.n }}</span>
+      <span class="mt-stat" :class="{ on: applied.kind === 'weights' }" @click="pickKind('weights')"
+            :title="`散权重，共 ${fmtBig(stats.weights.size)}`">散权重 {{ stats.weights.n }}</span>
+      <span v-for="c in stats.topCats" :key="c.name" class="mt-stat mt-stat-cat"
+            :class="{ on: applied.kind === 'cat:' + c.name }" @click="pickKind('cat:' + c.name)"
+            :title="`类别 ${c.name}，共 ${fmtBig(c.size)}`">{{ c.name }} {{ c.n }}</span>
+      <span class="mt-stat-sum">总占用 {{ fmtBig(stats.totalSize) }}<template v-if="filteredModels.length !== models.length"> · 筛选后 {{ filteredModels.length }} 项 {{ fmtBig(filteredSize) }}</template></span>
+    </div>
+
     <el-empty v-if="!loading && !models.length" :description="emptyText" :image-size="60" />
     <el-empty v-else-if="!filteredModels.length" description="没有符合搜索条件的模型" :image-size="60">
       <el-button type="primary" plain size="small" @click="resetFilters">清空搜索</el-button>
     </el-empty>
-    <el-table v-else :data="filteredModels" v-loading="loading" size="small" stripe>
-      <el-table-column label="模型" min-width="260" sortable :sort-method="(a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { sensitivity: 'base' })">
+    <el-table v-else :data="pagedModels" v-loading="loading" size="small" stripe @sort-change="onSort">
+      <el-table-column label="模型" min-width="260" prop="name" sortable="custom">
         <template #default="{ row }">
           <div class="mt-name mt-jump" title="在文件页中定位" @click="jump(row)">{{ row.name }}
             <el-tag v-if="row.auxiliary" size="small" type="info" effect="plain" class="mt-aux"
@@ -79,25 +93,25 @@
           <div class="mt-path mt-jump" title="在文件页中定位" @click="jump(row)">{{ row.path }}</div>
         </template>
       </el-table-column>
-      <el-table-column label="类型" width="170" sortable :sort-method="(a, b) => kindLabel(a).localeCompare(kindLabel(b))">
+      <el-table-column label="类型" width="170" prop="kind" sortable="custom">
         <template #default="{ row }">
           <el-tag size="small" effect="plain"
                   :type="row.kind === 'hf' ? 'warning' : row.kind === 'weights' ? 'info' : 'success'">{{ kindLabel(row) }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="大小" width="90" align="right" sortable :sort-method="(a, b) => a.size - b.size">
+      <el-table-column label="大小" width="90" align="right" prop="size" sortable="custom">
         <template #default="{ row }">{{ fmtBytes(row.size) }}</template>
       </el-table-column>
-      <el-table-column label="修改时间" width="100" align="right" sortable :sort-method="(a, b) => (a.mtime || 0) - (b.mtime || 0)">
+      <el-table-column label="修改时间" width="100" align="right" prop="mtime" sortable="custom">
         <template #default="{ row }">{{ fmtDate(row.mtime) }}</template>
       </el-table-column>
-      <el-table-column label="量化" width="110" sortable :sort-method="(a, b) => (a.quant || 'zzz').localeCompare(b.quant || 'zzz')">
+      <el-table-column label="量化" width="110" prop="quant" sortable="custom">
         <template #default="{ row }">
           <el-tag v-if="row.quant" size="small" effect="plain">{{ row.quant }}</el-tag>
           <span v-else class="mt-muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="mmproj" min-width="180" sortable :sort-method="(a, b) => (a.mmproj_name || 'zzz').localeCompare(b.mmproj_name || 'zzz', 'zh-Hans-CN', { sensitivity: 'base' })">
+      <el-table-column label="mmproj" min-width="180" prop="mmproj" sortable="custom">
         <template #default="{ row }">
           <template v-if="row.mmproj">
             <div class="mt-name">{{ row.mmproj_name }}</div>
@@ -106,13 +120,13 @@
           <span v-else class="mt-muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="占用服务" min-width="150" sortable :sort-method="(a, b) => ((a.used_by && a.used_by.length) || 0) - ((b.used_by && b.used_by.length) || 0)">
+      <el-table-column label="占用服务" min-width="150" prop="used" sortable="custom">
         <template #default="{ row }">
           <el-tag v-for="s in row.used_by" :key="s" size="small" type="success" effect="plain" class="mt-svc-tag">{{ s }}</el-tag>
           <span v-if="!row.used_by.length" class="mt-muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="适配预估" min-width="220" sortable :sort-method="(a, b) => fitOrder(a.fit && a.fit.level) - fitOrder(b.fit && b.fit.level)">
+      <el-table-column label="适配预估" min-width="220" prop="fit" sortable="custom">
         <template #default="{ row }">
           <span v-if="row.kind === 'weights'" class="mt-muted">—</span>
           <template v-else>
@@ -122,11 +136,16 @@
         </template>
       </el-table-column>
     </el-table>
+    <div v-if="filteredModels.length" class="mt-pager-row">
+      <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[50, 100, 200, 500]"
+                     layout="total, sizes, prev, pager, next, jumper" :total="filteredModels.length"
+                     size="small" background />
+    </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import http from '../api/client'
 import { api } from '../api'
 
@@ -189,10 +208,81 @@ const filteredModels = computed(() => {
 })
 function applySearch() {
   applied.value = { ...draft.value }
+  page.value = 1
 }
 function resetFilters() {
   draft.value = emptyFilter()
   applied.value = emptyFilter()
+  page.value = 1
+}
+
+// ── 受控排序 + 分页 ──
+// 教训：el-table 原生 sortable 只排「传进去的行」；分页后表里只有当页数据，
+// 跨页排序必坏——故排序上移到 computed（全量排完再切页），表头用 sortable="custom"。
+const sortState = ref(null)   // { key, desc }
+const COMPARATORS = {
+  name: (a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { sensitivity: 'base' }),
+  kind: (a, b) => kindLabel(a).localeCompare(kindLabel(b)),
+  size: (a, b) => a.size - b.size,
+  mtime: (a, b) => (a.mtime || 0) - (b.mtime || 0),
+  quant: (a, b) => (a.quant || 'zzz').localeCompare(b.quant || 'zzz'),
+  mmproj: (a, b) => (a.mmproj_name || 'zzz').localeCompare(b.mmproj_name || 'zzz', 'zh-Hans-CN', { sensitivity: 'base' }),
+  used: (a, b) => ((a.used_by && a.used_by.length) || 0) - ((b.used_by && b.used_by.length) || 0),
+  fit: (a, b) => fitOrder(a.fit && a.fit.level) - fitOrder(b.fit && b.fit.level),
+}
+function onSort({ prop, order }) {
+  sortState.value = prop && order ? { key: prop, desc: order === 'descending' } : null
+  page.value = 1
+}
+const sortedModels = computed(() => {
+  const list = filteredModels.value
+  const s = sortState.value
+  if (!s) return list
+  const cmp = COMPARATORS[s.key]
+  if (!cmp) return list
+  return [...list].sort((a, b) => (s.desc ? -1 : 1) * cmp(a, b))
+})
+const page = ref(1)
+const pageSize = ref(50)
+const totalPages = computed(() => Math.max(1, Math.ceil(sortedModels.value.length / pageSize.value)))
+// 轮询刷新后行数变少可能越界：钳回最后一页，防空页
+watch(page, (v) => { if (v > totalPages.value) page.value = totalPages.value })
+const pagedModels = computed(() => {
+  const start = (Math.min(page.value, totalPages.value) - 1) * pageSize.value
+  return sortedModels.value.slice(start, start + pageSize.value)
+})
+
+// ── 统计条：按快照全量算（全景不随筛选变），chips 点击=切类型筛选 ──
+const stats = computed(() => {
+  const g = { n: 0, size: 0 }, h = { n: 0, size: 0 }, w = { n: 0, size: 0 }
+  const cats = new Map()
+  let totalSize = 0
+  for (const m of models.value) {
+    totalSize += m.size || 0
+    const b = m.kind === 'gguf' ? g : m.kind === 'hf' ? h : w
+    b.n += 1; b.size += m.size || 0
+    if (m.kind === 'weights' && m.category) {
+      const c = cats.get(m.category) || { n: 0, size: 0 }
+      c.n += 1; c.size += m.size || 0
+      cats.set(m.category, c)
+    }
+  }
+  const topCats = [...cats.entries()]
+    .sort((a, b) => b[1].n - a[1].n || a[0].localeCompare(b[0]))
+    .slice(0, 8).map(e => ({ name: e[0], n: e[1].n, size: e[1].size }))
+  return { total: models.value.length, gguf: g, hf: h, weights: w, topCats, totalSize }
+})
+const filteredSize = computed(() => filteredModels.value.reduce((s, m) => s + (m.size || 0), 0))
+function pickKind(k) {
+  const next = applied.value.kind === k ? '' : k   // 再点一次=取消
+  draft.value = { ...draft.value, kind: next }
+  applied.value = { ...draft.value }
+  page.value = 1
+}
+function fmtBig(bytes) {
+  if (bytes == null) return '—'
+  if (bytes >= 1024 ** 4) return (bytes / 1024 ** 4).toFixed(2) + ' TiB'
+  return (bytes / 1024 ** 3).toFixed(1) + ' GiB'
 }
 const memory = ref(null)
 const loading = ref(false)
@@ -312,4 +402,25 @@ onBeforeUnmount(() => { if (pollTimer) clearTimeout(pollTimer) })
 .mt-scan-skip { margin-left: 6px; cursor: help; opacity: 0.75; }
 .mt-svc-tag { margin-right: 4px; }
 .mt-fit-note { font-size: 11px; color: var(--text-dim, #888); margin-top: 3px; }
+.mt-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+.mt-stat {
+  font-size: 12px;
+  padding: 2px 9px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--inset-bg, rgba(255, 255, 255, 0.05));
+  color: var(--text-dim, #999);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.mt-stat:hover { color: var(--lc-primary, #409eff); }
+.mt-stat.on {
+  color: var(--lc-primary, #409eff);
+  border-color: var(--lc-primary, #409eff);
+  background: rgba(64, 158, 255, 0.12);
+}
+.mt-stat-cat { opacity: 0.85; }
+.mt-stat-sum { font-size: 12px; color: var(--text-dim, #888); margin-left: 8px; font-family: var(--font-mono, monospace); }
+.mt-pager-row { display: flex; justify-content: flex-end; margin-top: 10px; }
 </style>
