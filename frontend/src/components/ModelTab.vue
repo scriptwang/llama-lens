@@ -109,59 +109,16 @@
           </template>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="110" fixed="right">
-        <template #default="{ row }">
-          <!-- 附属件（mmproj/vocab/…）不能当主模型：后端也会拒，这里提前把按钮关掉并说明 -->
-          <el-tooltip v-if="row.auxiliary" :content="`附属文件（命中 ${row.auxiliary}），只能作为 --mmproj 等参数使用，不能当主模型切换`" placement="top">
-            <el-button size="small" plain disabled>切换</el-button>
-          </el-tooltip>
-          <el-tooltip v-else-if="row.kind === 'weights'" content="散权重（ComfyUI checkpoint/lora/vae 等）不由服务命令行的 -m/--model 引用，由服务自身目录/界面加载，本页不提供切换" placement="top">
-            <el-button size="small" plain disabled>切换</el-button>
-          </el-tooltip>
-          <el-button v-else size="small" type="primary" plain @click="openSwitch(row)">
-            <el-icon style="margin-right:4px"><SwitchButton /></el-icon>切换
-          </el-button>
-        </template>
-      </el-table-column>
     </el-table>
-
-    <!-- 切换模型对话框 -->
-    <el-dialog v-model="switchVisible" title="切换模型" width="560px" :close-on-click-modal="false">
-      <el-form label-width="90px" size="small">
-        <el-form-item label="目标服务" required>
-          <el-select v-model="switchForm.service" placeholder="选择要切换的服务" style="width:100%">
-            <el-option v-for="s in services" :key="s.name" :label="s.name" :value="s.name" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="当前模型">
-          <span class="mt-path">{{ currentModel || '（未解析到 -m 参数）' }}</span>
-        </el-form-item>
-        <el-form-item label="新模型" required>
-          <el-input v-model="switchForm.model" readonly />
-        </el-form-item>
-        <el-form-item label="mmproj">
-          <el-input v-model="switchForm.mmproj" placeholder="留空则移除 --mmproj 参数" clearable />
-        </el-form-item>
-        <el-alert v-if="switchUnsupported" type="error" :closable="false" show-icon
-          title="该服务的命令行里没有 -m/--model（NInfer / sglang 用位置参数或其它写法），自动切换只支持 llama.cpp 风格，已禁用。" />
-        <el-alert v-else type="warning" :closable="false" show-icon
-          title="切换将备份原配置、修改 ExecStart 的 -m/--mmproj 并重启服务，期间推理中断。" />
-      </el-form>
-      <template #footer>
-        <el-button size="small" @click="switchVisible = false">取消</el-button>
-        <el-button size="small" type="primary" :disabled="switchUnsupported" :loading="switchLoading" @click="doSwitch">确认切换</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
 import http from '../api/client'
 import { api } from '../api'
 
-// 模型 Tab（P0-2）：模型清单 + 显存适配预估 + 一键切换。
+
 // 与 ServiceTab 同构：hostId=mid（路由用），内部解析 db_id 调管理 API。
 const props = defineProps({
   hostId: { type: String, required: true },
@@ -175,6 +132,7 @@ const props = defineProps({
 })
 
 const ctlDbId = ref(0)
+// 模型 Tab（P0-2）：纯查看视图——清单 + 显存适配预估；切换模型去服务页改 ExecStart。
 const models = ref([])
 
 // 空态文案按引擎能力区分：清单型引擎（llama.cpp / NInfer）扫不到 .gguf 是「浏览路径不对」，
@@ -221,13 +179,8 @@ function resetFilters() {
   draft.value = emptyFilter()
   applied.value = emptyFilter()
 }
-const services = ref([])
 const memory = ref(null)
 const loading = ref(false)
-
-const switchVisible = ref(false)
-const switchLoading = ref(false)
-const switchForm = ref({ service: '', model: '', mmproj: '' })
 
 function fmtGib(mb) {
   if (mb == null) return '—'
@@ -265,61 +218,15 @@ function fitOrder(level) {
   return { ok: 0, tight: 1, no: 2, unknown: 3 }[level] ?? 4
 }
 
-// 从服务 ExecStart 提取当前 -m 值（简单解析，供对话框展示）
-function currentModelOf(service) {
-  const es = service.execstart || ''
-  const m = es.match(/(?:^|\s)(?:-m|--model)\s+('([^']+)'|"([^"]+)"|(\S+))/)
-  if (!m) return ''
-  return m[2] ?? m[3] ?? m[4] ?? ''
-}
-const currentModel = computed(() => {
-  const s = services.value.find((x) => x.name === switchForm.value.service)
-  return s ? currentModelOf(s) : ''
-})
-// 命令行里没有 -m/--model 的服务（NInfer 位置参数、sglang 其它写法）：
-// 后端会拒绝切换（否则会往命令行尾巴上追加无效参数，把正在服务的主机改死）
-const switchUnsupported = computed(() => !!switchForm.value.service && !currentModel.value)
-
 async function loadModels() {
   if (!ctlDbId.value) return
   loading.value = true
   try {
     const data = await http.get(`/hosts/${ctlDbId.value}/models`)
     models.value = data.models || []
-    services.value = data.services || []
     memory.value = data.memory
   } catch (e) { /* client 已提示 */ } finally {
     loading.value = false
-  }
-}
-
-function openSwitch(row) {
-  switchForm.value = {
-    service: (row.used_by && row.used_by[0]) || (services.value[0] ? services.value[0].name : ''),
-    model: row.path,
-    mmproj: row.mmproj || '',
-  }
-  switchVisible.value = true
-}
-
-async function doSwitch() {
-  if (!switchForm.value.service) {
-    ElMessage.warning('请选择目标服务')
-    return
-  }
-  switchLoading.value = true
-  try {
-    const res = await http.post(
-      `/services/${encodeURIComponent(switchForm.value.service)}/switch-model`,
-      { model_path: switchForm.value.model, mmproj_path: switchForm.value.mmproj },
-      { params: { host_id: ctlDbId.value } },
-    )
-    switchVisible.value = false
-    if (res.restart_error) ElMessage.warning(`配置已切换，但重启失败：${res.restart_error}`)
-    else ElMessage.success(`已切换到 ${switchForm.value.model} 并重启服务`)
-    loadModels()
-  } catch (e) { /* client 已提示 */ } finally {
-    switchLoading.value = false
   }
 }
 
