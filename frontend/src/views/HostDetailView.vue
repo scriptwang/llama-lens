@@ -305,6 +305,7 @@ const currentTab = computed(() =>
     : (visibleTabs.value[0] ? visibleTabs.value[0].key : 'monitor'))
 function switchTab(t) {
   if (t === tab.value) return
+  prefSet(LAST_TAB_KEY, t)   // 手动点监控也是用户意愿：不写就会让上一次的非 monitor 记忆复活（2026-11-23 用户：点监控再切主机又变终端）
   router.replace({ query: t === 'monitor' ? {} : { tab: t } })
 }
 // 记住最后用的 Tab（只写 URL 显式指定的：手动切、深链、切主机带 tab 都算；
