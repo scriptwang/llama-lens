@@ -26,7 +26,7 @@ from .. import database as db
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
-from ..errors import ApiError, FILE_NOT_FOUND, VALIDATION_FAILED, ok
+from ..errors import ApiError, FILE_NOT_FOUND, SSH_UNREACHABLE, VALIDATION_FAILED, ok
 from ..routers.auth import get_current_user
 from ..routers.hosts import get_host_row, host_to_conn_dict
 from ..security import decode_token
@@ -1176,6 +1176,75 @@ def _remote_ffmpeg_frame(client, path):
         except Exception:
             pass
 
+_THUMB_CONN = {}            # host_id -> [client, last_used]：缩略图专用长连接（浏览器每屏并发十几个小图，
+_THUMB_CONN_LOCK = threading.Lock()   # 每图一次 SSH 握手 = 每图白付 ~0.9s，且给 NAS sshd 制造连接风暴）
+_THUMB_CONN_IDLE = 120.0
+_THUMB_IMG_FFMPEG_OK = {}   # host_id -> 远端 ffmpeg 能否出图片缩略（探测一次；None=未测，False=不可用走本机 PIL）
+
+def _thumb_client(row: dict):
+    now = time.time()
+    with _THUMB_CONN_LOCK:
+        for hid in [k for k, (_, lu) in _THUMB_CONN.items() if now - lu > _THUMB_CONN_IDLE]:
+            c = _THUMB_CONN.pop(hid)[0]
+            try:
+                c.close()
+            except Exception:
+                pass
+        ent = _THUMB_CONN.get(row["id"])
+        if ent:
+            c = ent[0]
+            try:
+                t = c.get_transport()
+                if t and t.is_active():
+                    ent[1] = now
+                    return c
+            except Exception:
+                pass
+            try:
+                c.close()
+            except Exception:
+                pass
+            del _THUMB_CONN[row["id"]]
+    c = pool.create_client(row)   # 建连放锁外：并发首屏不互相排队
+    with _THUMB_CONN_LOCK:
+        prev = _THUMB_CONN.get(row["id"])
+        if prev:                    # 竞态：别人已建好，用他的，关掉我的
+            try:
+                c.close()
+            except Exception:
+                pass
+            prev[1] = now
+            return prev[0]
+        _THUMB_CONN[row["id"]] = [c, now]
+    return c
+
+def _remote_ffmpeg_image(client, path):
+    """远端缩略图片：NAS 本地解码缩放，只回传 ~KB 级 jpeg；12MB PNG 不再整文件过 SSH。"""
+    q = shlex.quote(path)
+    cmd = ("ffmpeg -nostdin -loglevel error -i " + q +
+           " -vf scale=128:128:force_original_aspect_ratio=decrease,format=rgb24 "
+           "-frames:v 1 -f image2pipe -c:v mjpeg -q:v 6 pipe:1")
+    transport = client.get_transport()
+    channel = transport.open_session()
+    channel.settimeout(20)
+    try:
+        channel.exec_command(cmd)
+        buf = b""
+        while len(buf) < 2 * 1024 * 1024:
+            chunk = channel.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        code = channel.recv_exit_status()
+        return buf if code == 0 and len(buf) > 200 else None
+    except Exception:
+        return None
+    finally:
+        try:
+            channel.close()
+        except Exception:
+            pass
+
 def _local_ffmpeg_frame(head):
     # 兜底：本机 ffmpeg 从管道吃 mp4 头段（faststart 友好；moov 在尾则失败，诚实降级）
     import subprocess as sp
@@ -1189,15 +1258,31 @@ def _local_ffmpeg_frame(head):
         return None
 
 @router.get("/{host_id}/files/thumb")
-def get_thumb(host_id: int, path: str, token: Optional[str] = None, user: str = Depends(get_current_user)):
+def get_thumb(host_id: int, path: str, v: int = 0, token: Optional[str] = None,
+              user: str = Depends(get_current_user)):
+    """缩略图（128px JPEG，磁盘缓存 7 天）。性能路径：
+    1) v=mtime（来自目录列表）→ 直接拼缓存键，命中则**零 SSH** 返回（重访目录秒开）；
+    2) miss 借长连接 stat 校验真实 mtime（防伪造 v 生成垃圾键）→ 图片先远端 ffmpeg 缩放
+       （NAS 本地解码，只回传 KB 级；12MB PNG 不再整文件过 SSH），失败退本机 PIL；视频沿用远端抽帧。"""
     import hashlib
     p = _norm_path(path)
     ext = p.rsplit(".", 1)[-1].lower() if "." in p else ""
     kind = "img" if ext in _THUMB_IMG else ("vid" if ext in _THUMB_VID else None)
     if not kind:
         raise ApiError(VALIDATION_FAILED, "该类型无缩略图")
+    if kind == "img" and v > 0:
+        key = f"{host_id}_{hashlib.md5(p.encode()).hexdigest()}_{v}.jpg"
+        cpath = os.path.join(_THUMB_DIR, key)
+        if os.path.isfile(cpath):
+            try:
+                with open(cpath, "rb") as f:
+                    blob = f.read()
+                return Response(content=blob, media_type="image/jpeg",
+                                headers={"Cache-Control": "public, max-age=604800", "X-Thumb": "hit"})
+            except OSError:
+                pass
     row = get_host_row(host_id)
-    client = pool.create_client(host_to_conn_dict(row))
+    client = _thumb_client(host_to_conn_dict(row))   # 长连接复用；不 close（idle 120s 由 _thumb_client 回收）
     try:
         sftp = client.open_sftp()
         try:
@@ -1210,34 +1295,41 @@ def get_thumb(host_id: int, path: str, token: Optional[str] = None, user: str = 
             fsize, mtime = st.st_size or 0, int(st.st_mtime or 0)
             if kind == "img" and fsize > _THUMB_IMG_MAX:
                 raise ApiError(VALIDATION_FAILED, f"图片超过 {_THUMB_IMG_MAX // 1048576}MB，不出缩略图")
-            key = f"{host_id}_{hashlib.md5(p.encode()).hexdigest()}_{mtime}_{fsize}.jpg"
-            cpath = os.path.join(_THUMB_DIR, key)
-            if os.path.isfile(cpath):
+            # 缓存键 = mtime（前端 v 同源）；size 不进键：mtime 变必然键变
+            key_hint = f"{host_id}_{hashlib.md5(p.encode()).hexdigest()}_{mtime}.jpg"
+            cpath = os.path.join(_THUMB_DIR, key_hint)
+            if os.path.isfile(cpath):   # stat 校验后二次查缓存（并发 miss 竞态 + hint 缺失场景）
                 with open(cpath, "rb") as f:
                     blob = f.read()
                 return Response(content=blob, media_type="image/jpeg",
                                 headers={"Cache-Control": "public, max-age=604800", "X-Thumb": "hit"})
             blob = None
             if kind == "img":
-                from PIL import Image
-                with sftp.open(p, "rb") as f:
-                    data = f.read()
-                try:
-                    im = Image.open(io.BytesIO(data))
-                    im.load()
-                except Exception:
-                    raise ApiError(VALIDATION_FAILED, "PIL 无法解码，无缩略图")
-                im.thumbnail((128, 128))
-                if "A" in im.getbands() or im.mode in ("P", "LA"):
-                    base = Image.new("RGB", im.size, (20, 23, 31))   # 与暗色 UI 同底
-                    rgba = im.convert("RGBA")
-                    base.paste(rgba, mask=rgba.split()[-1])
-                    im = base
-                else:
-                    im = im.convert("RGB")
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=80)
-                blob = buf.getvalue()
+                if _THUMB_IMG_FFMPEG_OK.get(row["id"], True):
+                    blob = _remote_ffmpeg_image(client, p)
+                    if blob is None:
+                        _THUMB_IMG_FFMPEG_OK[row["id"]] = False   # 该主机远端不可用，后续直接本机路径
+                if blob is None:
+                    from PIL import Image
+                    with sftp.open(p, "rb") as f:
+                        data = f.read()
+                    try:
+                        im = Image.open(io.BytesIO(data))
+                        im.load()
+                    except Exception:
+                        raise ApiError(VALIDATION_FAILED, "PIL 无法解码，无缩略图")
+                    im.thumbnail((128, 128))
+                    if "A" in im.getbands() or im.mode in ("P", "LA"):
+                        base = Image.new("RGB", im.size, (20, 23, 31))   # 与暗色 UI 同底
+                        rgba = im.convert("RGBA")
+                        base.paste(rgba, mask=rgba.split()[-1])
+                        im = base
+                    else:
+                        im = im.convert("RGB")
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=80)
+                    blob = buf.getvalue()
+                _THUMB_IMG_FFMPEG_OK.setdefault(row["id"], True)
             else:
                 blob = _remote_ffmpeg_frame(client, p)
                 if blob is None and fsize and fsize <= 400 * 1024 * 1024:
@@ -1249,7 +1341,6 @@ def get_thumb(host_id: int, path: str, token: Optional[str] = None, user: str = 
         finally:
             sftp.close()
         try:
-            os.makedirs(_THUMB_DIR, exist_ok=True)
             tmp = cpath + ".tmp"
             with open(tmp, "wb") as f:
                 f.write(blob)
@@ -1259,10 +1350,18 @@ def get_thumb(host_id: int, path: str, token: Optional[str] = None, user: str = 
             pass   # 缓存写失败不影响返回
         return Response(content=blob, media_type="image/jpeg",
                         headers={"Cache-Control": "public, max-age=604800", "X-Thumb": "miss"})
-    finally:
-        client.close()
-
-
+    except ApiError:
+        raise
+    except Exception as e:
+        # 长连接中途坏掉（NAS 重启/网络抖动）：关掉，下次自动重建
+        with _THUMB_CONN_LOCK:
+            ent = _THUMB_CONN.pop(row["id"], None)
+        if ent:
+            try:
+                ent[0].close()
+            except Exception:
+                pass
+        raise ApiError(SSH_UNREACHABLE, f"缩略图连接异常：{e}")
 # ---------------- 图片编辑（保存为新文件，原图不动） ----------------
 # 字节经 SFTP 取回，本机 PIL 处理后写回：不依赖目标主机装工具。
 # 能力=Finder 预览基本操作：旋转/镜像/缩放/对比度/亮度/饱和度/gamma(曲线近似)/格式转换(=按保存扩展名)/质量(=压缩)。
