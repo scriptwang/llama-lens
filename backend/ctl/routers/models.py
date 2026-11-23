@@ -1,7 +1,10 @@
-"""P0-2 模型管理：模型清单（扫描 .gguf）+ 显存适配预估 + 一键切换模型。
+"""P0-2 模型管理：模型清单（读 models_cache 快照）+ 显存适配预估 + 一键切换模型。
 
-- GET  /api/hosts/{host_id}/models            扫描主机浏览路径下的 .gguf（远端 find，-xdev 不跨挂载点）
-- POST /api/services/{name}/switch-model      改目标服务 ExecStart 的 -m/--mmproj + daemon-reload + 重启
+- GET  /api/hosts/{host_id}/models       读后台扫描落库的快照（毫秒级）+ 现算 used_by/显存预估/scan 状态
+- POST /api/hosts/{host_id}/models/rescan 触发后台重扫（队列合并）
+- POST /api/services/{name}/switch-model  改目标服务 ExecStart 的 -m/--mmproj + daemon-reload + 重启
+
+扫描本体（挂载枚举/后缀白名单/magic 抽样/HF 目录信号/一致性）在 ctl/modelscan.py。
 """
 import re
 import shlex
@@ -9,6 +12,7 @@ import shlex
 from fastapi import APIRouter, Depends, Request
 
 from .. import database as db
+from .. import modelscan
 from ..core import scanner
 from ..core.execstart import ParseError, build_execstart, parse_execstart
 from ..core.systemctl import systemctl
@@ -42,123 +46,8 @@ MAX_MODELS = 500   # 单次扫描模型数上限
 SCAN_TIMEOUT = 60  # find 超时（秒）
 
 
-def _dedupe_roots(roots: list) -> list:
-    """去重 + 去掉被其他根包含的子路径（/share 与 /share/AI 只保留 /share）"""
-    out = []
-    for r in roots:
-        r = r.strip()
-        if not r:
-            continue
-        if len(r) > 1 and r.endswith("/"):
-            r = r.rstrip("/")
-        if r not in out and not any(o != r and (r == o or r.startswith(o + "/")) for o in out):
-            out.append(r)
-    return out or ["/"]
-
-
-def _scan_gguf(client, roots: list) -> list:
-    """远端 find 扫描 .gguf（-xdev 不跨挂载点，自动排除 /proc /sys /dev 等伪文件系统）"""
-    found = {}
-    for root in roots:
-        cmd = (
-            f"find {shlex.quote(root)} -xdev -maxdepth {MAX_DEPTH} -type f -name '*.gguf' "
-            f"-printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n {MAX_MODELS}"
-        )
-        code, out, _ = exec_cmd(client, cmd, timeout=SCAN_TIMEOUT)
-        if code not in (0, 1):  # find 权限错误返回非 0，但已扫到的部分仍可用
-            continue
-        for line in out.splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
-                continue
-            size_s, mtime_s, path = parts
-            path = path.strip()
-            if not path or path in found:
-                continue
-            try:
-                size = int(size_s.strip())
-                mtime = int(float(mtime_s.strip()))
-            except ValueError:
-                continue
-            found[path] = {
-                "path": path,
-                "name": path.rsplit("/", 1)[-1],
-                "dir": path.rsplit("/", 1)[0] or "/",
-                "size": size,
-                "mtime": mtime,
-                "quant": "",
-                "mmproj": "",
-                "mmproj_name": "",
-                "kind": "gguf",
-                "category": "",
-            }
-    models = list(found.values())
-    _pair_mmproj(models)
-    for m in models:
-        q = QUANT_RE.findall(m["name"])
-        m["quant"] = q[-1].upper() if q else ""
-    models.sort(key=lambda m: m["path"].lower())
-    return models
-
-
 # 附属件文件名特征：这些不是可加载主模型（把它们塞进 -m 会让服务起不来）
 _AUX_RE = re.compile(r"(mmproj|projector|vocab|tokenizer|chat_template|imatrix)", re.I)
-
-
-def _scan_weight_files(client, roots: list, hf_dirs: set) -> list:
-    """散文件权重（ComfyUI 的 checkpoint/lora/vae/controlnet/…，以及训练产物）：
-    *.safetensors/*.ckpt/*.pt/*.pth/*.onnx 单个文件就是模型，没有 config.json 可依赖。
-
-    - HF 目录内部的权重不单独列（目录已按整体聚合，重复列会双计体积）
-    - category：路径里 models 段的下一段（ComfyUI 惯例 checkpoint/lora/vae/…），没有则空
-    """
-    out = []
-    for root in roots:
-        cmd = (
-            "find " + shlex.quote(root) + " -xdev -maxdepth " + str(MAX_DEPTH) + " -type f "
-            "\\( -name '*.safetensors' -o -name '*.ckpt' -o -name '*.pt' -o -name '*.pth' -o -name '*.onnx' \\) "
-            "-not -path '*/.cache/*' -not -path '*/.git/*' "
-            "-printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n " + str(MAX_MODELS)
-        )
-        code, res, _ = exec_cmd(client, cmd, timeout=SCAN_TIMEOUT)
-        if code not in (0, 1):
-            continue
-        for line in (res or "").splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
-                continue
-            path = parts[2].strip()
-            if not path:
-                continue
-            parent = path.rsplit("/", 1)[0] or "/"
-            if any(parent == hd or parent.startswith(hd + "/") for hd in hf_dirs):
-                continue   # HF 目录已聚合
-            try:
-                size = int(parts[0].strip())
-                mtime = int(float(parts[1].strip()))
-            except ValueError:
-                continue
-            if size < 2 * 1024 * 1024:
-                continue   # <2MB 的 .pt/.pth 几乎全是 Python path 配置/测试夹具（distutils-precedence.pth 实案）
-            segs = path.split("/")
-            cat = ""
-            for i, seg in enumerate(segs):
-                if seg.lower() == "models" and i + 1 < len(segs) - 1:
-                    cat = segs[i + 1]
-                    break
-            out.append({
-                "path": path,
-                "name": path.rsplit("/", 1)[-1],
-                "dir": parent,
-                "size": size,
-                "mtime": mtime,
-                "quant": "",
-                "mmproj": "",
-                "mmproj_name": "",
-                "kind": "weights",
-                "category": cat,
-            })
-    return out
 
 
 def auxiliary_hit(path: str) -> str:
@@ -184,62 +73,6 @@ def set_model_arg(args: list, model: str) -> bool:
             a["value"] = model
             hit = True
     return hit
-
-
-def _scan_hf_dirs(client, roots: list) -> dict:
-    """扫 HF 格式模型目录（vLLM/SGLang/NInfer 等用）：目录含 config.json + 权重文件（*.safetensors/*.bin）。
-
-    - 目录本身含 *.gguf 的跳过：那是 GGUF 仓库，单文件清单里已逐个展示，目录再列就是重复
-    - 量化：config.json 的 quantization_config.quant_method（awq/gptq/fp8…）原样带上
-    - 嵌套 config.json（子 checkpoint）去冗：只留最外层
-    - 每个候选目录的详情合并成一条 shell 脚本，一次 SSH 往返
-    返回 {dir: {size_mb, mtime, quant}}"""
-    out = {}
-    for root in roots:
-        code, res, _ = exec_cmd(
-            client,
-            "find " + shlex.quote(root) + " -xdev -maxdepth " + str(MAX_DEPTH) +
-            " -type f -name config.json -not -path '*/.cache/*' -not -path '*/.git/*'"
-            " -printf '%h\n' 2>/dev/null | sort -u | head -n " + str(MAX_MODELS),
-            timeout=SCAN_TIMEOUT)
-        dirs = sorted({d.strip() for d in (res or "").splitlines() if d.strip().startswith("/")})
-        # 去冗：父目录已入选则丢子目录（checkpoint 嵌套）
-        kept = []
-        for d in dirs:
-            if not any(d == k or d.startswith(k + "/") for k in kept):
-                kept.append(d)
-        for chunk_start in range(0, len(kept), 80):   # 分批防 SSH 命令超长
-            chunk = kept[chunk_start:chunk_start + 80]
-            lines = []
-            for d in chunk:
-                q = shlex.quote(d)
-                lines.append(
-                    'd=' + q + '; '
-                    'if ls "$d"/*.gguf >/dev/null 2>&1; then :; '                            # GGUF 仓库：单文件已列
-                    'elif [ -n "$(ls "$d"/*.safetensors "$d"/*.bin 2>/dev/null)" ]; then '   # 必须有权重
-                    'sz=$(du -sk "$d" 2>/dev/null | cut -f1); '
-                    'mt=$(stat -c %Y "$d" 2>/dev/null); '
-                    "qt=$(awk -F'\"' '{for(i=1;i<=NF;i++) if($i==\"quant_method\"){print $(i+2); exit}}' "
-                    "\"$d/config.json\" 2>/dev/null | head -n1); "
-                    'echo "$d|$sz|$mt|$qt"; fi')
-            code, det, _err = exec_cmd(client, "\n".join(lines), timeout=SCAN_TIMEOUT)
-            for ln in (det or "").splitlines():
-                parts = ln.strip().split("|")
-                if len(parts) != 4:
-                    continue
-                d, sz, mt, qt = parts
-                try:
-                    size_kb = int(sz or 0)
-                except ValueError:
-                    size_kb = 0
-                if size_kb <= 0:
-                    continue
-                try:
-                    mtime = int(mt or 0)
-                except ValueError:
-                    mtime = 0
-                out[d] = {"size": size_kb * 1024, "mtime": mtime, "quant": (qt or "").upper()}
-    return out
 
 
 def _pair_mmproj(models: list) -> None:
@@ -416,21 +249,26 @@ def _service_model_map(services: list) -> tuple:
 
 @router.get("/{host_id}/models")
 def list_models(host_id: int, request: Request, min_mb: int = 0, user: str = Depends(get_current_user)):
-    """模型清单：GGUF 单文件 + HF 目录（vLLM/SGLang/NInfer）+ 散权重（ComfyUI checkpoint/lora/vae…），
-    附占用关系与适配预估。min_mb 过滤小文件（如 vocab）"""
+    """模型清单：读 models_cache 快照（后台扫描落库，毫秒级返回）。
+    used_by/显存预估是动态的——查询时现算；快照缺失自动触发首扫，前端据 scan.running 轮询。"""
     row = get_host_row(host_id)
+    snap = modelscan.read_snapshot(host_id)
+    if snap is None:
+        modelscan.request_scan(host_id, modelscan.PRIO_EVENT)
+        models = []
+        scan = {"never_scanned": True, "running": True, "partial": 0, "skipped": [], "scanned_at": 0}
+    else:
+        models = [dict(m) for m in snap["models"]]
+        scan = {"never_scanned": False, "running": modelscan.is_running(host_id),
+                "partial": snap["partial"], "skipped": snap["skipped"], "scanned_at": snap["scanned_at"]}
+    for m in models:
+        m.setdefault("dir", m["path"].rsplit("/", 1)[0] or "/")
+        m.setdefault("mmproj", "")
+        m.setdefault("mmproj_name", "")
+    # mmproj 配对在读取时对 gguf 子集现算：快照只存事实，配对是视图语义
+    _pair_mmproj([m for m in models if m.get("kind") == "gguf"])
     client = pool.checkout(host_to_conn_dict(row))
     try:
-        roots = _dedupe_roots((row["browse_paths"] or "").split(","))
-        models = _scan_gguf(client, roots)
-        hf = _scan_hf_dirs(client, roots)
-        for d, info in hf.items():
-            models.append({
-                "path": d, "name": d.rsplit("/", 1)[-1], "dir": d.rsplit("/", 1)[0] or "/",
-                "size": info["size"], "mtime": info["mtime"], "quant": info["quant"],
-                "mmproj": "", "mmproj_name": "", "kind": "hf", "category": "",
-            })
-        models.extend(_scan_weight_files(client, roots, set(hf.keys())))
         services = scanner.scan_services(client, get_rules_value())
         memory = _memory_from_registry(request, row) or _probe_memory(client)
         svc_in_use, svc_mm, svc_paths = _service_model_map(services)
@@ -453,7 +291,17 @@ def list_models(host_id: int, request: Request, min_mb: int = 0, user: str = Dep
         else:
             m["mmproj_used_by"] = mm_in_use.get(m["mmproj"], []) if m["mmproj"] else []
         m["fit"] = _fit(m["size"], memory)
-    return ok({"models": models, "services": services, "memory": memory})
+    return ok({"models": models, "services": services, "memory": memory, "scan": scan})
+
+
+@router.post("/{host_id}/models/rescan")
+def rescan_models(host_id: int, request: Request, user: str = Depends(get_current_user)):
+    """手动触发后台重扫（队列合并：排队中不重复排；扫描中则扫完自动补一轮）"""
+    get_host_row(host_id)
+    status = modelscan.request_scan(host_id)
+    db.log_action(host_id, user, "models_rescan", "-", status,
+                  request.client.host if request.client else "")
+    return ok({"status": status})
 
 
 @svc_router.post("/{name}/switch-model")

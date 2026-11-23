@@ -116,6 +116,14 @@ CREATE TABLE IF NOT EXISTS file_marks (
   updated_at TEXT    NOT NULL,
   PRIMARY KEY (host_id, path)
 );
+
+CREATE TABLE IF NOT EXISTS models_cache (
+  host_id    INTEGER PRIMARY KEY,
+  scanned_at INTEGER NOT NULL,
+  partial    INTEGER NOT NULL DEFAULT 0,
+  skipped    TEXT    NOT NULL DEFAULT '',
+  payload    TEXT    NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_chat_host ON chat_sessions (host_id, user, updated_at);
 """
 

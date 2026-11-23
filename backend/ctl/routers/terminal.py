@@ -23,6 +23,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 
 from .. import database as db
+from .. import modelscan
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -322,6 +323,7 @@ async def upload_file(host_id: int, path: str = Form("/"), file: UploadFile = Fi
                 if written > MAX_UPLOAD_BYTES:
                     raise ApiError(VALIDATION_FAILED, "文件超过 2GB 上传上限")
                 f.write(chunk)
+        modelscan.on_fs_change(host_id, dst)   # 上传的模型文件立即可见（后缀不匹配则内部忽略）
         return ok({"path": dst, "size": written})
     except IOError:
         raise ApiError(FILE_NOT_FOUND, f"目标目录不存在或不可写：{p}")
@@ -472,6 +474,7 @@ def delete_file(host_id: int, path: str, user: str = Depends(get_current_user)):
         finally:
             sftp.close()
         _cascade_marks_drop(host_id, p)
+        modelscan.on_fs_change(host_id, p, is_dir=statmod.S_ISDIR(attr.st_mode))
         return ok({"path": p})
     finally:
         pool.checkin(client)
@@ -1093,6 +1096,7 @@ def rename_file(host_id: int, req: RenameReq, user: str = Depends(get_current_us
         finally:
             sftp.close()
         _cascade_marks_move(host_id, src, dst)
+        modelscan.on_fs_change(host_id, "", is_dir=True)   # 改名/移动影响面保守重扫（队列合并）
         return ok({"src": src, "dst": dst})
     finally:
         pool.checkin(client)

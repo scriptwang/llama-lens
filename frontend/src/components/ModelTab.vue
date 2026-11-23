@@ -14,6 +14,18 @@
       </span>
       <span v-else class="mt-mem mt-mem-none">无内存数据（监控未启用且探测失败）</span>
       <span class="toolbar-spacer" />
+      <span v-if="scan" class="mt-scan-meta" :class="{ busy: scan.running }">
+        <template v-if="scan.running">扫描中…</template>
+        <template v-else-if="scan.scanned_at">上次扫描 {{ fmtScanTime(scan.scanned_at) }}</template>
+        <template v-else>未扫描</template>
+        <el-tooltip v-if="scan.partial" content="扫描被行数上限或超时截断，清单可能不全——可在主机管理收窄路径或清理后重扫" placement="top">
+          <span class="mt-scan-warn">⚠ 部分</span>
+        </el-tooltip>
+        <el-tooltip v-if="scan.skipped && scan.skipped.length" :content="`已跳过网络挂载（只扫本地盘）：${scan.skipped.join('、')}`" placement="top">
+          <span class="mt-scan-skip">{{ scan.skipped.length }} 挂载已跳过</span>
+        </el-tooltip>
+      </span>
+      <el-button size="small" plain :disabled="scan && scan.running" @click="rescanNow">重扫</el-button>
       <el-button type="primary" size="small" :loading="loading" @click="loadModels">
         <el-icon style="margin-right:4px"><Refresh /></el-icon>刷新
       </el-button>
@@ -114,7 +126,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import http from '../api/client'
 import { api } from '../api'
 
@@ -137,17 +149,15 @@ function jump(row) {
 }
 
 const ctlDbId = ref(0)
-// 模型 Tab（P0-2）：纯查看视图——清单 + 显存适配预估；切换模型去服务页改 ExecStart。
+// 模型 Tab（P0-2）：纯查看视图——清单读后台扫描落库的快照 + 显存适配预估；切换模型去服务页改 ExecStart。
 const models = ref([])
+const scan = ref(null)          // 后端 scan 状态：scanned_at/running/partial/skipped
+let pollTimer = null
 
-// 空态文案按引擎能力区分：清单型引擎（llama.cpp / NInfer）扫不到 .gguf 是「浏览路径不对」，
-// 值得提示去改路径；pack/config 型引擎（Strata / Basalt / SGLang / vLLM）本来就扫不到、
-// 也不在本页切换，提示改路径等于把人往死胡同里指。
 const emptyText = computed(() => {
-  if (props.inventory) return '浏览路径下未扫描到模型（.gguf / HF 目录 / 散权重均无；可在【主机管理】调整浏览路径）'
-  const engName = props.engineDisplay || '该引擎'
-  const cur = props.currentModel ? `；当前加载：${props.currentModel}` : ''
-  return `${engName} 的模型由服务自身的 pack / config 启动参数决定，本页只列浏览路径扫到的模型清单${cur}`
+  if (scan.value && scan.value.running) return '后台正在扫描本机模型，稍后自动刷新…（只扫本地盘挂载，网络挂载按配置跳过）'
+  if (scan.value && scan.value.never_scanned) return '尚未完成首次扫描'
+  return '本地盘挂载下未扫描到模型（网络挂载不扫描；可点【重扫】或检查主机是否挂错了盘）'
 })
 // 搜索：draft=输入框草稿，applied=点“搜索”后生效（回车同效）
 const emptyFilter = () => ({ name: '', path: '', kind: '', minGb: 0, maxGb: 0, days: 0 })
@@ -229,10 +239,36 @@ async function loadModels() {
   try {
     const data = await http.get(`/hosts/${ctlDbId.value}/models`)
     models.value = data.models || []
+    scan.value = data.scan || null
     memory.value = data.memory
+    // 后台在扫：3s 后自动再来一次（上限 ~2min，防永续轮询）
+    if (scan.value && scan.value.running) {
+      if (pollTimer) clearTimeout(pollTimer)
+      if ((pollCount += 1) <= 40) pollTimer = setTimeout(() => loadModels(), 3000)
+    } else if (pollTimer) {
+      clearTimeout(pollTimer); pollTimer = null; pollCount = 0
+    }
   } catch (e) { /* client 已提示 */ } finally {
     loading.value = false
   }
+}
+let pollCount = 0
+
+function fmtScanTime(ts) {
+  const d = new Date(ts * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+async function rescanNow() {
+  // 乐观置 running：GET /models 要 ~1s（SSH 现算 used_by），
+  // 不抢先标记则点击后 1 秒内指示不亮，用户以为没反应。
+  scan.value = { ...(scan.value || {}), running: true }
+  try {
+    await http.post(`/hosts/${ctlDbId.value}/models/rescan`)
+    pollCount = 0
+    loadModels()
+  } catch (e) { /* client 已提示 */ loadModels() }
 }
 
 onMounted(async () => {
@@ -243,6 +279,7 @@ onMounted(async () => {
   } catch (e) { /* 忽略，loadModels 会静默失败 */ }
   loadModels()
 })
+onBeforeUnmount(() => { if (pollTimer) clearTimeout(pollTimer) })
 </script>
 
 <style scoped>
@@ -268,6 +305,11 @@ onMounted(async () => {
   word-break: break-all;
 }
 .mt-muted { color: var(--text-dim, #888); }
+.mt-scan-meta { font-size: 12px; color: var(--text-dim, #888); white-space: nowrap; }
+.mt-scan-meta.busy { color: var(--lc-primary, #409eff); animation: mt-breathe 1.6s ease-in-out infinite; }
+@keyframes mt-breathe { 50% { opacity: 0.45; } }
+.mt-scan-warn { color: #e6a23c; margin-left: 6px; cursor: help; }
+.mt-scan-skip { margin-left: 6px; cursor: help; opacity: 0.75; }
 .mt-svc-tag { margin-right: 4px; }
 .mt-fit-note { font-size: 11px; color: var(--text-dim, #888); margin-top: 3px; }
 </style>

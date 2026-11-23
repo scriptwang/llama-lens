@@ -36,6 +36,9 @@ def init_ctl() -> None:
             "INSERT INTO settings (key, value) VALUES ('scan_rules', ?)",
             (json.dumps(DEFAULT_RULES, ensure_ascii=False),),
         )
+    # 模型索引：启动错峰预热 + 周期重扫（后台 daemon，不阻塞启动）
+    from . import modelscan
+    modelscan.warmup_and_periodic()
 
 
 def shutdown_ctl() -> None:
