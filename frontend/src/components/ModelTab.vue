@@ -30,6 +30,12 @@
         <span class="mt-dash">—</span>
         <el-input-number v-model="draft.maxGb" size="small" :min="0" :max="4096" :step="1" :precision="1" controls-position="right" placeholder="最大" class="mt-num" />
       </div>
+      <el-select v-model="draft.kind" size="small" class="mt-days">
+        <el-option label="全部格式" value="" />
+        <el-option label="GGUF" value="gguf" />
+        <el-option label="HF 目录" value="hf" />
+        <el-option label="散权重（ComfyUI）" value="weights" />
+      </el-select>
       <el-select v-model="draft.days" size="small" class="mt-days">
         <el-option label="全部时间" :value="0" />
         <el-option label="1 天内修改" :value="1" />
@@ -52,6 +58,8 @@
       <el-table-column label="模型" min-width="260" sortable :sort-method="(a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { sensitivity: 'base' })">
         <template #default="{ row }">
           <div class="mt-name">{{ row.name }}
+            <el-tag size="small" effect="plain" class="mt-aux"
+                    :type="row.kind === 'hf' ? 'warning' : row.kind === 'weights' ? 'info' : 'success'">{{ kindLabel(row) }}</el-tag>
             <el-tag v-if="row.auxiliary" size="small" type="info" effect="plain" class="mt-aux"
                     :title="`附属文件（命中 ${row.auxiliary}）：可作为 --mmproj 等参数，不能作为主模型`">附属</el-tag>
           </div>
@@ -87,14 +95,20 @@
       </el-table-column>
       <el-table-column label="适配预估" min-width="220" sortable :sort-method="(a, b) => fitOrder(a.fit && a.fit.level) - fitOrder(b.fit && b.fit.level)">
         <template #default="{ row }">
-          <el-tag :type="fitType(row.fit.level)" size="small">{{ fitLabel(row.fit.level) }}</el-tag>
-          <div class="mt-fit-note">{{ row.fit.note }}</div>
+          <span v-if="row.kind === 'weights'" class="mt-muted">—</span>
+          <template v-else>
+            <el-tag :type="fitType(row.fit.level)" size="small">{{ fitLabel(row.fit.level) }}</el-tag>
+            <div class="mt-fit-note">{{ row.fit.note }}</div>
+          </template>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="110" fixed="right">
         <template #default="{ row }">
           <!-- 附属件（mmproj/vocab/…）不能当主模型：后端也会拒，这里提前把按钮关掉并说明 -->
           <el-tooltip v-if="row.auxiliary" :content="`附属文件（命中 ${row.auxiliary}），只能作为 --mmproj 等参数使用，不能当主模型切换`" placement="top">
+            <el-button size="small" plain disabled>切换</el-button>
+          </el-tooltip>
+          <el-tooltip v-else-if="row.kind === 'weights'" content="散权重（ComfyUI checkpoint/lora/vae 等）不由服务命令行的 -m/--model 引用，由服务自身目录/界面加载，本页不提供切换" placement="top">
             <el-button size="small" plain disabled>切换</el-button>
           </el-tooltip>
           <el-button v-else size="small" type="primary" plain @click="openSwitch(row)">
@@ -160,13 +174,13 @@ const models = ref([])
 // 值得提示去改路径；pack/config 型引擎（Strata / Basalt / SGLang / vLLM）本来就扫不到、
 // 也不在本页切换，提示改路径等于把人往死胡同里指。
 const emptyText = computed(() => {
-  if (props.inventory) return '浏览路径下未扫描到 .gguf 模型文件（可在【主机管理】调整浏览路径）'
+  if (props.inventory) return '浏览路径下未扫描到模型（.gguf / HF 目录 / 散权重均无；可在【主机管理】调整浏览路径）'
   const engName = props.engineDisplay || '该引擎'
   const cur = props.currentModel ? `；当前加载：${props.currentModel}` : ''
-  return `${engName} 的模型由服务自身的 pack / config 启动参数决定，浏览路径扫描只列 .gguf 文件，本页不提供切换${cur}`
+  return `${engName} 的模型由服务自身的 pack / config 启动参数决定，本页只列浏览路径扫到的模型清单${cur}`
 })
 // 搜索：draft=输入框草稿，applied=点“搜索”后生效（回车同效）
-const emptyFilter = () => ({ name: '', path: '', minGb: 0, maxGb: 0, days: 0 })
+const emptyFilter = () => ({ name: '', path: '', kind: '', minGb: 0, maxGb: 0, days: 0 })
 const draft = ref(emptyFilter())
 const applied = ref(emptyFilter())
 const GB = 1024 * 1024 * 1024
@@ -176,6 +190,7 @@ const filteredModels = computed(() => {
   const path = applied.value.path.trim().toLowerCase()
   if (name) list = list.filter((m) => m.name.toLowerCase().includes(name))
   if (path) list = list.filter((m) => m.path.toLowerCase().includes(path))
+  if (applied.value.kind) list = list.filter((m) => m.kind === applied.value.kind)
   if (applied.value.minGb > 0) list = list.filter((m) => m.size >= applied.value.minGb * GB)
   if (applied.value.maxGb > 0) list = list.filter((m) => m.size <= applied.value.maxGb * GB)
   if (applied.value.days > 0) {
@@ -202,6 +217,11 @@ const switchForm = ref({ service: '', model: '', mmproj: '' })
 function fmtGib(mb) {
   if (mb == null) return '—'
   return (mb / 1024).toFixed(2) + ' GiB'
+}
+function kindLabel(row) {
+  if (row.kind === 'hf') return 'HF 目录'
+  if (row.kind === 'weights') return row.category ? `ComfyUI·${row.category}` : '权重'
+  return 'GGUF'
 }
 function fmtBytes(bytes) {
   if (bytes == null) return '—'

@@ -89,6 +89,8 @@ def _scan_gguf(client, roots: list) -> list:
                 "quant": "",
                 "mmproj": "",
                 "mmproj_name": "",
+                "kind": "gguf",
+                "category": "",
             }
     models = list(found.values())
     _pair_mmproj(models)
@@ -101,6 +103,62 @@ def _scan_gguf(client, roots: list) -> list:
 
 # 附属件文件名特征：这些不是可加载主模型（把它们塞进 -m 会让服务起不来）
 _AUX_RE = re.compile(r"(mmproj|projector|vocab|tokenizer|chat_template|imatrix)", re.I)
+
+
+def _scan_weight_files(client, roots: list, hf_dirs: set) -> list:
+    """散文件权重（ComfyUI 的 checkpoint/lora/vae/controlnet/…，以及训练产物）：
+    *.safetensors/*.ckpt/*.pt/*.pth/*.onnx 单个文件就是模型，没有 config.json 可依赖。
+
+    - HF 目录内部的权重不单独列（目录已按整体聚合，重复列会双计体积）
+    - category：路径里 models 段的下一段（ComfyUI 惯例 checkpoint/lora/vae/…），没有则空
+    """
+    out = []
+    for root in roots:
+        cmd = (
+            "find " + shlex.quote(root) + " -xdev -maxdepth " + str(MAX_DEPTH) + " -type f "
+            "\\( -name '*.safetensors' -o -name '*.ckpt' -o -name '*.pt' -o -name '*.pth' -o -name '*.onnx' \\) "
+            "-not -path '*/.cache/*' -not -path '*/.git/*' "
+            "-printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n " + str(MAX_MODELS)
+        )
+        code, res, _ = exec_cmd(client, cmd, timeout=SCAN_TIMEOUT)
+        if code not in (0, 1):
+            continue
+        for line in (res or "").splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            path = parts[2].strip()
+            if not path:
+                continue
+            parent = path.rsplit("/", 1)[0] or "/"
+            if any(parent == hd or parent.startswith(hd + "/") for hd in hf_dirs):
+                continue   # HF 目录已聚合
+            try:
+                size = int(parts[0].strip())
+                mtime = int(float(parts[1].strip()))
+            except ValueError:
+                continue
+            if size < 2 * 1024 * 1024:
+                continue   # <2MB 的 .pt/.pth 几乎全是 Python path 配置/测试夹具（distutils-precedence.pth 实案）
+            segs = path.split("/")
+            cat = ""
+            for i, seg in enumerate(segs):
+                if seg.lower() == "models" and i + 1 < len(segs) - 1:
+                    cat = segs[i + 1]
+                    break
+            out.append({
+                "path": path,
+                "name": path.rsplit("/", 1)[-1],
+                "dir": parent,
+                "size": size,
+                "mtime": mtime,
+                "quant": "",
+                "mmproj": "",
+                "mmproj_name": "",
+                "kind": "weights",
+                "category": cat,
+            })
+    return out
 
 
 def auxiliary_hit(path: str) -> str:
@@ -126,6 +184,62 @@ def set_model_arg(args: list, model: str) -> bool:
             a["value"] = model
             hit = True
     return hit
+
+
+def _scan_hf_dirs(client, roots: list) -> dict:
+    """扫 HF 格式模型目录（vLLM/SGLang/NInfer 等用）：目录含 config.json + 权重文件（*.safetensors/*.bin）。
+
+    - 目录本身含 *.gguf 的跳过：那是 GGUF 仓库，单文件清单里已逐个展示，目录再列就是重复
+    - 量化：config.json 的 quantization_config.quant_method（awq/gptq/fp8…）原样带上
+    - 嵌套 config.json（子 checkpoint）去冗：只留最外层
+    - 每个候选目录的详情合并成一条 shell 脚本，一次 SSH 往返
+    返回 {dir: {size_mb, mtime, quant}}"""
+    out = {}
+    for root in roots:
+        code, res, _ = exec_cmd(
+            client,
+            "find " + shlex.quote(root) + " -xdev -maxdepth " + str(MAX_DEPTH) +
+            " -type f -name config.json -not -path '*/.cache/*' -not -path '*/.git/*'"
+            " -printf '%h\n' 2>/dev/null | sort -u | head -n " + str(MAX_MODELS),
+            timeout=SCAN_TIMEOUT)
+        dirs = sorted({d.strip() for d in (res or "").splitlines() if d.strip().startswith("/")})
+        # 去冗：父目录已入选则丢子目录（checkpoint 嵌套）
+        kept = []
+        for d in dirs:
+            if not any(d == k or d.startswith(k + "/") for k in kept):
+                kept.append(d)
+        for chunk_start in range(0, len(kept), 80):   # 分批防 SSH 命令超长
+            chunk = kept[chunk_start:chunk_start + 80]
+            lines = []
+            for d in chunk:
+                q = shlex.quote(d)
+                lines.append(
+                    'd=' + q + '; '
+                    'if ls "$d"/*.gguf >/dev/null 2>&1; then :; '                            # GGUF 仓库：单文件已列
+                    'elif [ -n "$(ls "$d"/*.safetensors "$d"/*.bin 2>/dev/null)" ]; then '   # 必须有权重
+                    'sz=$(du -sk "$d" 2>/dev/null | cut -f1); '
+                    'mt=$(stat -c %Y "$d" 2>/dev/null); '
+                    "qt=$(awk -F'\"' '{for(i=1;i<=NF;i++) if($i==\"quant_method\"){print $(i+2); exit}}' "
+                    "\"$d/config.json\" 2>/dev/null | head -n1); "
+                    'echo "$d|$sz|$mt|$qt"; fi')
+            code, det, _err = exec_cmd(client, "\n".join(lines), timeout=SCAN_TIMEOUT)
+            for ln in (det or "").splitlines():
+                parts = ln.strip().split("|")
+                if len(parts) != 4:
+                    continue
+                d, sz, mt, qt = parts
+                try:
+                    size_kb = int(sz or 0)
+                except ValueError:
+                    size_kb = 0
+                if size_kb <= 0:
+                    continue
+                try:
+                    mtime = int(mt or 0)
+                except ValueError:
+                    mtime = 0
+                out[d] = {"size": size_kb * 1024, "mtime": mtime, "quant": (qt or "").upper()}
+    return out
 
 
 def _pair_mmproj(models: list) -> None:
@@ -248,39 +362,91 @@ def _fit(size: int, memory: dict) -> dict:
     return {"level": "no", "note": "显存与内存均不足"}
 
 
+_PATH_TOK_RE = re.compile(r"""[ \t"'=(/](/[A-Za-z0-9._/+ -]+)""")   # 脚本里出现的绝对路径（宽松抓，靠与清单精确匹配收口）
+_SCRIPT_READ_MAX = 64 * 1024
+
+
+def _expand_script_paths(client, services: list, svc_paths: list) -> None:
+    """ExecStart 是 .sh/.py 包装脚本的服务（sglang-run-*.sh / strata run-*.sh…），模型路径写在
+    脚本里而非 ExecStart——读脚本内容（一层，不递归追脚本里的脚本）把绝对路径补进占用集合。"""
+    read = 0
+    for name, paths in svc_paths:
+        src = next((sv.get("execstart") or "" for sv in services if sv.get("name") == name), "")
+        exe = src.strip()
+        if exe.startswith("ExecStart="):          # scanner 下发的是整行「ExecStart=…」
+            exe = exe[len("ExecStart="):]
+        exe = (exe.split() or [""])[0]
+        if not exe.endswith((".sh", ".py")) or read >= 20:
+            continue
+        try:
+            content = sftp_read(client, exe)[:_SCRIPT_READ_MAX]
+        except Exception:
+            continue
+        read += 1
+        for m in _PATH_TOK_RE.finditer(content):
+            tok = m.group(1).rstrip(".,;:")
+            if len(tok) > 1:
+                paths.add(tok)
+
+
 def _service_model_map(services: list) -> tuple:
-    """解析各服务 ExecStart 的 -m/--mmproj → (model→[服务], mmproj→[服务])"""
-    in_use, mm_in_use = {}, {}
+    """解析各服务 ExecStart 引用的绝对路径 → (model→[服务], mmproj→[服务], [(服务, 全部路径值)])。
+
+    vLLM/SGLang 的模型是 --model 目录或位置参数，ComfyUI 类服务不引用——第三项保留
+    每个服务出现过的全部绝对路径，供目录/权重模型做前缀匹配占用。"""
+    in_use, mm_in_use, svc_paths = {}, {}, []
     for svc in services:
         try:
             parsed = parse_execstart(svc.get("execstart") or "")
         except ParseError:
             continue
+        paths = set()
         for a in parsed["args"]:
-            if a.get("flag") in ("-m", "--model") and a.get("value"):
-                in_use.setdefault(a["value"], []).append(svc["name"])
-            elif a.get("flag") == "--mmproj" and a.get("value"):
-                mm_in_use.setdefault(a["value"], []).append(svc["name"])
-    return in_use, mm_in_use
+            v = a.get("value")
+            if not v or not v.startswith("/"):
+                continue
+            paths.add(v)
+            if a.get("flag") in ("-m", "--model"):
+                in_use.setdefault(v, []).append(svc["name"])
+            elif a.get("flag") == "--mmproj":
+                mm_in_use.setdefault(v, []).append(svc["name"])
+        svc_paths.append((svc["name"], paths))
+    return in_use, mm_in_use, svc_paths
 
 
 @router.get("/{host_id}/models")
 def list_models(host_id: int, request: Request, min_mb: int = 0, user: str = Depends(get_current_user)):
-    """模型清单：扫描浏览路径下 .gguf + 占用关系 + 适配预估。min_mb 过滤小文件（如 vocab）"""
+    """模型清单：GGUF 单文件 + HF 目录（vLLM/SGLang/NInfer）+ 散权重（ComfyUI checkpoint/lora/vae…），
+    附占用关系与适配预估。min_mb 过滤小文件（如 vocab）"""
     row = get_host_row(host_id)
     client = pool.checkout(host_to_conn_dict(row))
     try:
         roots = _dedupe_roots((row["browse_paths"] or "").split(","))
         models = _scan_gguf(client, roots)
+        hf = _scan_hf_dirs(client, roots)
+        for d, info in hf.items():
+            models.append({
+                "path": d, "name": d.rsplit("/", 1)[-1], "dir": d.rsplit("/", 1)[0] or "/",
+                "size": info["size"], "mtime": info["mtime"], "quant": info["quant"],
+                "mmproj": "", "mmproj_name": "", "kind": "hf", "category": "",
+            })
+        models.extend(_scan_weight_files(client, roots, set(hf.keys())))
         services = scanner.scan_services(client, get_rules_value())
         memory = _memory_from_registry(request, row) or _probe_memory(client)
+        svc_in_use, svc_mm, svc_paths = _service_model_map(services)
+        _expand_script_paths(client, services, svc_paths)   # 脚本包装服务的模型引用在 .sh 里
     finally:
         pool.checkin(client)
     if min_mb > 0:
         models = [m for m in models if m["size"] >= min_mb * 1024 * 1024]
-    in_use, mm_in_use = _service_model_map(services)
+    in_use, mm_in_use = svc_in_use, svc_mm
     for m in models:
-        m["used_by"] = in_use.get(m["path"], [])
+        used = in_use.get(m["path"], [])
+        if not used and m.get("kind") in ("hf", "weights"):
+            # 目录/权重模型：服务命令行里的路径等于它、或落在它里面（vLLM --model 目录等）
+            used = [n for n, ps in svc_paths
+                    if m["path"] in ps or (m["kind"] == "hf" and any(p.startswith(m["path"] + "/") for p in ps))]
+        m["used_by"] = used
         m["auxiliary"] = auxiliary_hit(m["name"])  # 非空 = 附属件（不能当主模型切换）
         if "mmproj" in m["name"].lower():
             m["mmproj_used_by"] = mm_in_use.get(m["path"], [])
