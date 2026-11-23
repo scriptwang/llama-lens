@@ -186,10 +186,10 @@
 
       <!-- ============ 文件 Tab（SFTP 文件管理：浏览 / 上传 / 下载 / 打包 / 属性 / 权限） ============ -->
       <div v-show="currentTab === 'files'" class="files-body">
-        <FilePanel :db-id="filesDbId" :active="currentTab === 'files'" :wide="true" />
+        <FilePanel ref="fpPanelRef" :db-id="filesDbId" :active="currentTab === 'files'" :wide="true" />
       </div>
 
-      <!-- ============ 模型 Tab（P0-2：清单 + 适配预估 + 一键切换） ============ -->
+      <!-- ============ 模型 Tab（P0-2：纯查看清单 + 适配预估；点名称/路径跳文件页定位） ============ -->
       <ModelTab
         v-show="currentTab === 'model'"
         :host-id="props.id"
@@ -198,6 +198,7 @@
         :engine-display="engineDisplay"
         :inventory="caps.length ? hasCap('model_inventory') : true"
         :current-model="modelName"
+        @reveal="modelReveal"
       />
 
       <!-- ============ Playground Tab（P1-1：聊天 + 性能指标） ============ -->
@@ -285,6 +286,18 @@ async function loadUiCfg() {
 }
 // 文件 Tab：SFTP 接口按 ctl 的 db_id 走（与 TerminalTab 里同一解析方式），路由 id 是 mid
 const filesDbId = ref(null)
+const fpPanelRef = ref(null)
+// 模型页→文件页联动：切到文件 Tab，等路由落地、FilePanel 因 active 变化的自重定位先跑完，
+// 再 reveal——顺序反了 flatJump 会被那次自重扫清空（2026-11-23 e2e 实测：面包屑对了但目标行没选中）。
+// HF 目录直进目录，权重/gguf 进所在目录并选中滚动（flatJump 机制）。
+async function modelReveal({ path, isDir }) {
+  if (currentTab.value !== 'files') {
+    switchTab('files')
+    await router.replace({ query: { tab: 'files' } })   // switchTab 已发起，这里等它真正生效（同参幂等）
+  }
+  await nextTick()
+  fpPanelRef.value?.reveal(path, isDir)
+}
 async function resolveFilesDbId() {
   try {
     const hosts = await api.hosts()

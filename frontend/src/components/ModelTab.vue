@@ -60,11 +60,11 @@
     <el-table v-else :data="filteredModels" v-loading="loading" size="small" stripe>
       <el-table-column label="模型" min-width="260" sortable :sort-method="(a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { sensitivity: 'base' })">
         <template #default="{ row }">
-          <div class="mt-name">{{ row.name }}
+          <div class="mt-name mt-jump" title="在文件页中定位" @click="jump(row)">{{ row.name }}
             <el-tag v-if="row.auxiliary" size="small" type="info" effect="plain" class="mt-aux"
                     :title="`附属文件（命中 ${row.auxiliary}）：可作为 --mmproj 等参数，不能作为主模型`">附属</el-tag>
           </div>
-          <div class="mt-path">{{ row.path }}</div>
+          <div class="mt-path mt-jump" title="在文件页中定位" @click="jump(row)">{{ row.path }}</div>
         </template>
       </el-table-column>
       <el-table-column label="类型" width="170" sortable :sort-method="(a, b) => kindLabel(a).localeCompare(kindLabel(b))">
@@ -130,6 +130,11 @@ const props = defineProps({
   inventory: { type: Boolean, default: true },
   currentModel: { type: String, default: '' },
 })
+// 点名称/路径 → 通知上层切到文件 Tab 并定位（isDir：HF 目录本身就是目录，其余是文件）
+const emit = defineEmits(['reveal'])
+function jump(row) {
+  emit('reveal', { path: row.path, isDir: row.kind === 'hf' })
+}
 
 const ctlDbId = ref(0)
 // 模型 Tab（P0-2）：纯查看视图——清单 + 显存适配预估；切换模型去服务页改 ExecStart。
@@ -254,6 +259,8 @@ onMounted(async () => {
 .mt-mem-tag { font-family: var(--font-mono, monospace); }
 .mt-mem-none { color: var(--text-dim, #888); font-size: 12px; }
 .mt-name { font-weight: 500; }
+.mt-jump { cursor: pointer; }
+.mt-jump:hover { color: var(--lc-primary, #409eff); text-decoration: underline; }
 .mt-path {
   font-size: 11px;
   color: var(--text-dim, #888);

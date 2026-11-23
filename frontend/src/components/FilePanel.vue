@@ -1620,7 +1620,16 @@ function fpReset() {
   for (const k of Object.keys(duCache)) delete duCache[k]
 }
 
-defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () => fpPath.value })
+function fpReveal(p, isDir) {
+  // 模型页联动入口：目录直进列链；文件进所在目录并借 flatJump 选中+滚动（收藏点击同款机制）
+  if (!p) return
+  if (isDir) { fpGoCols(p); return }
+  const i = p.lastIndexOf('/')
+  fpGoCols(i <= 0 ? '/' : p.slice(0, i))
+  flatJump = { name: i < 0 ? p : p.slice(i + 1) }
+}
+
+defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () => fpPath.value, reveal: fpReveal })
 </script>
 
 <template>
