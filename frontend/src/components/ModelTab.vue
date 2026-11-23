@@ -31,10 +31,13 @@
         <el-input-number v-model="draft.maxGb" size="small" :min="0" :max="4096" :step="1" :precision="1" controls-position="right" placeholder="最大" class="mt-num" />
       </div>
       <el-select v-model="draft.kind" size="small" class="mt-days">
-        <el-option label="全部格式" value="" />
+        <el-option label="全部类型" value="" />
         <el-option label="GGUF" value="gguf" />
         <el-option label="HF 目录" value="hf" />
-        <el-option label="散权重（ComfyUI）" value="weights" />
+        <el-option label="散权重（全部）" value="weights" />
+        <el-option-group v-if="weightCats.length" label="ComfyUI 类别">
+          <el-option v-for="c in weightCats" :key="c" :label="c" :value="'cat:' + c" />
+        </el-option-group>
       </el-select>
       <el-select v-model="draft.days" size="small" class="mt-days">
         <el-option label="全部时间" :value="0" />
@@ -58,12 +61,16 @@
       <el-table-column label="模型" min-width="260" sortable :sort-method="(a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', { sensitivity: 'base' })">
         <template #default="{ row }">
           <div class="mt-name">{{ row.name }}
-            <el-tag size="small" effect="plain" class="mt-aux"
-                    :type="row.kind === 'hf' ? 'warning' : row.kind === 'weights' ? 'info' : 'success'">{{ kindLabel(row) }}</el-tag>
             <el-tag v-if="row.auxiliary" size="small" type="info" effect="plain" class="mt-aux"
                     :title="`附属文件（命中 ${row.auxiliary}）：可作为 --mmproj 等参数，不能作为主模型`">附属</el-tag>
           </div>
           <div class="mt-path">{{ row.path }}</div>
+        </template>
+      </el-table-column>
+      <el-table-column label="类型" width="170" sortable :sort-method="(a, b) => kindLabel(a).localeCompare(kindLabel(b))">
+        <template #default="{ row }">
+          <el-tag size="small" effect="plain"
+                  :type="row.kind === 'hf' ? 'warning' : row.kind === 'weights' ? 'info' : 'success'">{{ kindLabel(row) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="大小" width="90" align="right" sortable :sort-method="(a, b) => a.size - b.size">
@@ -190,7 +197,15 @@ const filteredModels = computed(() => {
   const path = applied.value.path.trim().toLowerCase()
   if (name) list = list.filter((m) => m.name.toLowerCase().includes(name))
   if (path) list = list.filter((m) => m.path.toLowerCase().includes(path))
-  if (applied.value.kind) list = list.filter((m) => m.kind === applied.value.kind)
+  const k = applied.value.kind
+  if (k) {
+    if (k.startsWith('cat:')) {
+      const c = k.slice(4)
+      list = list.filter((m) => m.kind === 'weights' && (m.category || '') === c)
+    } else {
+      list = list.filter((m) => m.kind === k)
+    }
+  }
   if (applied.value.minGb > 0) list = list.filter((m) => m.size >= applied.value.minGb * GB)
   if (applied.value.maxGb > 0) list = list.filter((m) => m.size <= applied.value.maxGb * GB)
   if (applied.value.days > 0) {
@@ -220,9 +235,16 @@ function fmtGib(mb) {
 }
 function kindLabel(row) {
   if (row.kind === 'hf') return 'HF 目录'
-  if (row.kind === 'weights') return row.category ? `ComfyUI·${row.category}` : '权重'
+  if (row.kind === 'weights') return row.category || '权重'
   return 'GGUF'
 }
+const weightCats = computed(() => {
+  const cnt = new Map()
+  for (const m of models.value) {
+    if (m.kind === 'weights' && m.category) cnt.set(m.category, (cnt.get(m.category) || 0) + 1)
+  }
+  return [...cnt.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(e => e[0])
+})
 function fmtBytes(bytes) {
   if (bytes == null) return '—'
   return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GiB'
