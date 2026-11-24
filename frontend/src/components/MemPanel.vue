@@ -35,14 +35,21 @@
       </div>
     </div>
 
-    <div class="procs small mono" v-if="procs.length">
-      <div class="proc-line head"><span>进程（按实际占用 PSS）</span><span class="num">PSS</span><span class="num dim">RSS</span></div>
-      <div v-for="p in procs" :key="p.pid" class="proc-line" :title="p.name + ' (pid ' + p.pid + ')'">
-        <span class="pname" :class="{ hl: p.engine }">{{ p.name }}</span>
-        <span class="num">{{ p.pss_mb != null ? fmtBytes(p.pss_mb * 1024 * 1024) : '—' }}</span>
-        <span class="num dim">{{ fmtBytes(p.rss_mb * 1024 * 1024) }}</span>
+    <template v-if="procs.length">
+      <div class="proc-sum small mono" :class="{ open: procsOpen }" @click="procsOpen = !procsOpen"
+           title="内存占用前几的进程（PSS=共享按比例去重的真实物理足迹）；点击展开/收起明细">
+        <span class="tag">进程</span><span class="chev">{{ procsOpen ? '▾' : '▸' }}</span>
+        <span class="psum">{{ procsSummary }}</span>
       </div>
-    </div>
+      <div class="procs small mono" v-if="procsOpen">
+        <div class="proc-line head"><span>进程（按 PSS）</span><span class="num">PSS</span><span class="num dim">RSS</span></div>
+        <div v-for="p in procs" :key="p.pid" class="proc-line" :title="p.name + ' (pid ' + p.pid + ')'">
+          <span class="pname" :class="{ hl: p.engine }">{{ p.name }}</span>
+          <span class="num">{{ p.pss_mb != null ? fmtBytes(p.pss_mb * 1024 * 1024) : '—' }}</span>
+          <span class="num dim">{{ fmtBytes(p.rss_mb * 1024 * 1024) }}</span>
+        </div>
+      </div>
+    </template>
 
     <template v-if="dmi && dimms.length">
       <div class="kv-row dmi-row">
@@ -82,7 +89,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { fmtNum, fmtBytes } from '../utils'
 import StressButton from './StressButton.vue'
 
@@ -129,11 +136,13 @@ const bwLoadText = computed(() => {
   return pct >= 1 ? Math.round(pct) + '%' : '<1%'
 })
 
-// 进程实际物理占用（PSS：共享库按映射进程数分摊，比 RSS 真实）；无 PSS 的内核退按 RSS
-const procs = computed(() => {
-  const rows = props.top.mem || []
-  return rows.slice(0, 6)
-})
+// 进程实际物理占用（PSS：共享库按映射进程数分摊，比 RSS 真实）；无 PSS 的内核退按 RSS。
+// 默认收成一行摘要（前 3 名），点开看 6 行明细——内存卡里 DIMM 明细是主菜，别抢位
+const procsOpen = ref(false)
+const procs = computed(() => (props.top.mem || []).slice(0, 6))
+const procsSummary = computed(() => procs.value.slice(0, 3).map((p) =>
+  p.name + ' ' + (p.pss_mb != null ? fmtBytes(p.pss_mb * 1024 * 1024) : fmtBytes(p.rss_mb * 1024 * 1024))
+).join(' · '))
 
 // 内存条明细（后端 dmidecode 静态采集，mem.dmi = {dimms, channels, summary}）
 const dmi = computed(() => props.mem.dmi || null)
@@ -250,7 +259,21 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 .dimm-line.empty { opacity: 0.5; }
 .dimm-line .no { color: var(--text-faint); }
 /* 进程物理占用清单：与 dimm-line 同款行式，行数少时自然收缩（不设 flex:1，DIMM 明细优先占剩余高度） */
-.procs { margin-top: 10px; display: grid; grid-auto-rows: 19px; gap: 1px; }
+.proc-sum {
+  margin-top: 10px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  height: 20px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-dim);
+}
+.proc-sum:hover { color: var(--text); }
+.proc-sum .tag { font-size: 9px; letter-spacing: 0.5px; opacity: 0.7; flex: none; }
+.proc-sum .chev { font-size: 10px; opacity: 0.7; flex: none; }
+.proc-sum .psum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.procs { margin-top: 2px; display: grid; grid-auto-rows: 19px; gap: 1px; }
 .proc-line {
   align-items: center;
   display: grid;
