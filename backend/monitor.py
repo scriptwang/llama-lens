@@ -18,7 +18,7 @@ from .diff import DiffEngine
 from .engine import create_engine
 from .engine.detect import Detection, detect_engine
 from .engine.httpbase import EngineHttp
-from .history import ENGINE_SERIES
+from .history import ENGINE_SERIES, HOST_SERIES   # HOST_SERIES 单一来源在 history.py（曾在此重复定义，加列时漏改出过 bug）
 from .engine.spec import PLACEHOLDER_ENGINE_TYPE, is_auto
 from .store import RingBuffer, downsample
 from .pollers.ssh_conn import SshConnection
@@ -26,8 +26,6 @@ from .pollers.ssh_host import SshPoller
 
 log = logging.getLogger("llmlens.monitor")
 
-HOST_SERIES = ("cpu", "mem_used", "mem_buff_cache", "swap_used",
-               "net_rx", "net_tx", "proc_cpu", "load_1", "load_5", "load_15")
 GPU_PREFIXES = ("gpu_util_", "gpu_mem_", "gpu_temp_", "gpu_power_")
 
 
@@ -381,7 +379,7 @@ class HostMonitor:
                     self.ring_host.load(name, [(r[0], r[i + 1]) for r in hrows])
                 gpu_acc: Dict[str, List] = {}
                 for r in hrows:
-                    raw = r[11]
+                    raw = r[13]
                     if not raw:
                         continue
                     try:

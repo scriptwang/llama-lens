@@ -84,6 +84,14 @@ for s in /sys/devices/system/cpu/cpu0/cpuidle/state*/; do
   n=$(cat ${{s}}name 2>/dev/null)
   [ -n "$n" ] && echo "S $n $(cat ${{s}}latency 2>/dev/null) $(cat ${{s}}time 2>/dev/null)"
 done
+echo '==BW=='
+# 内存带宽：IMC 硬件计数器 1s 窗口（每主机一条命令，通道占用不变；ssh 周期 2s，1s 是预算让步）。
+# {bw_cmd} 由后端按平台探测生成（server=uncore_imc/cas_count_read 已带 MiB 缩放；
+# 客户端=uncore_imc_N/unc_m_cas_count_rd 裸 CAS×64B）；不支持则空段。
+{bw_cmd}
+echo '==PSS=='
+# 内存占用前 10 进程的 Pss（共享按比例去重的真实物理足迹；smaps_rollup 内核自带免装）
+ps -eo pid=,rss= --sort=-rss --no-headers 2>/dev/null | head -10 | while read p r; do printf '%s %s ' "$p" "$r"; awk '/^Pss:/{{s+=$2}}END{{print s+0}}' /proc/$p/smaps_rollup 2>/dev/null || echo 0; done
 echo '==MEM=='
 grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|^Cached|SwapTotal|SwapFree)' /proc/meminfo
 echo '==LOAD=='
@@ -1016,6 +1024,46 @@ def parse_proc(section: str, diff: DiffEngine, ts: float, host_id: str) -> Dict[
     return proc
 
 
+def parse_pss(text: str) -> Dict[int, float]:
+    """BW 段之外的 PSS 段：`pid rss_kb pss_kb`（远端 smaps_rollup 汇总）→ pss MB。"""
+    out: Dict[int, float] = {}
+    for ln in text.splitlines():
+        f = ln.split()
+        if len(f) == 3 and f[0].isdigit() and f[2].isdigit():
+            out[int(f[0])] = round(int(f[2]) / 1024.0, 1)
+    return out
+
+
+def parse_bw(text: str, unit: Optional[str]) -> Dict[str, Any]:
+    """perf IMC 1s 窗口输出 → bw_read/bw_write MiB/s。两种格式：
+    server: `5,228.49 MiB  uncore_imc/cas_count_read/`（已 64B 缩放）
+    client: `3,784,478      uncore_imc_0/unc_m_cas_count_rd/`（裸 CAS）"""
+    out: Dict[str, Any] = {}
+    if not unit:
+        out["bw_supported"] = False
+        return out
+    out["bw_supported"] = True
+    if not text.strip():
+        return out
+    rd = wr = 0.0
+    for ln in text.splitlines():
+        m = re.match(r"\s*([\d,.]+)\s*(?:MiB)?\s+(\S*cas_count\S*)", ln)
+        if not m:
+            continue
+        val = float(m.group(1).replace(",", ""))
+        ev = m.group(2)
+        if "read" in ev or "_rd/" in ev:
+            rd += val
+        elif "write" in ev or "_wr/" in ev:
+            wr += val
+    if unit == "cas64":
+        rd *= 64.0 / (1 << 20)
+        wr *= 64.0 / (1 << 20)
+    out["bw_read_mib_s"] = round(rd, 1)
+    out["bw_write_mib_s"] = round(wr, 1)
+    return out
+
+
 def parse_ps_ticks(section: str) -> Dict[int, int]:
     """解析 ==PSTICKS== 段（每行 `pid utime stime`，来自 /proc/<pid>/stat，时钟滴答）。
 
@@ -1221,6 +1269,9 @@ class SshPoller:
         self._static_fresh = False
         self._cuda_ver: Optional[str] = None
         self._mem_dmi: Optional[Dict[str, object]] = None
+        # 内存带宽（IMC）：每连接代探测一次。_bw_cmd 空=不支持；_bw_unit: mib|cas64
+        self._bw_cmd: str = ""
+        self._bw_unit: Optional[str] = None
         self._last_ts: Optional[float] = None
         self._stopped = False
 
@@ -1234,6 +1285,7 @@ class SshPoller:
             process_cmdline_q=shlex.quote(self.cfg.process_cmdline or ""),
             systemd_unit_q=shlex.quote(self.cfg.systemd_unit or ""),
             df_mounts=" ".join(shlex.quote(m) for m in mounts),
+            bw_cmd=self._bw_cmd,
         )
 
     async def _collect_static(self) -> None:
@@ -1273,6 +1325,35 @@ class SshPoller:
         self._static_done = True
         self._static_fresh = True
         log.info("[%s] 静态信息: %s", self.host_id, sysinfo)
+        await self._detect_bw()
+
+    BW_PROBE_CMD = ("ls /sys/bus/event_source/devices 2>/dev/null | grep '^uncore_imc' | tr '\\n' ' '; "
+                    "echo '##'; perf list 2>/dev/null | grep -oE 'cas_count_read|unc_m_cas_count_rd' | sort -u | tr '\\n' ' '")
+
+    async def _detect_bw(self) -> None:
+        """探测本机的 DRAM 带宽计数器形态（每连接代一次，重启后频率/平台变了会重探）。
+        - Intel 服务器（Xeon E5/v3+ 等）：uncore_imc/cas_count_read/，perf 输出已按 64B CAS 缩放成 MiB
+        - Intel 客户端（ADL/RPL 等）：uncore_imc_N/unc_m_cas_count_rd/，输出裸 CAS 计数（×64B）
+        - AMD Zen 等无对应事件：置空，周期命令里 BW 段留空（曲线断点，前端显示不支持原因）"""
+        self._bw_cmd, self._bw_unit = "", None
+        out = await self.ssh.exec_command(self.BW_PROBE_CMD)
+        if not out:
+            return
+        pmu_part, _, ev_part = out.partition("##")
+        pmus = set(pmu_part.split())
+        markers = set(ev_part.split())
+        perf_ev = "perf stat -a -e %s sleep 1 2>&1 | grep -i cas_count"
+        has_imc = any(p == "uncore_imc" or p.startswith("uncore_imc_") for p in pmus)
+        if has_imc and "cas_count_read" in markers:
+            self._bw_cmd = perf_ev % "'uncore_imc/cas_count_read/,uncore_imc/cas_count_write/'"
+            self._bw_unit = "mib"
+        else:
+            imcs = sorted(p for p in pmus if re.fullmatch(r"uncore_imc_[0-9]+", p))
+            if imcs and "unc_m_cas_count_rd" in markers:
+                evs = ",".join("%s/unc_m_cas_count_%s/" % (p, d) for p in imcs for d in ("rd", "wr"))
+                self._bw_cmd = perf_ev % ("'" + evs + "'")
+                self._bw_unit = "cas64"
+        log.info("[%s] 内存带宽计数器: %s", self.host_id, self._bw_unit or "不支持（无 IMC 事件）")
 
     def _invalidate_host_caches(self) -> None:
         """开机事件后清掉 ctl 侧与该主机相关的辅助缓存（现仅 services_cache）。
@@ -1567,13 +1648,22 @@ class SshPoller:
                 "_ticks": cpu_ticks,
             })
         self.diff.prune("ps:%s:" % self.host_id, {p["pid"] for p in procs})
+        # Pss（共享按比例去重的真实物理足迹）合入进程行，供内存页进程表
+        pss_map = parse_pss(sec.get("PSS", ""))
+        for r in ps_rows:
+            r["pss_mb"] = pss_map.get(r["pid"])
         # Top CPU：实时 CPU% 并列时（如系统空闲全 0.0）按累计 CPU 时间兜底，
         # 避免列表退化为 Top 内存的副本（RSS 序）看起来"数据是假的"
         top_cpu = sorted(ps_rows, key=lambda r: (-r["cpu_pct"], -r["_ticks"], -r["rss_mb"]))[:8]
-        top_mem = sorted(ps_rows, key=lambda r: (-r["rss_mb"], -r["cpu_pct"]))[:8]
+        # Top 内存按 PSS（真实物理足迹）排；内核无 smaps_rollup 时 pss=None 退按 RSS
+        top_mem = sorted(ps_rows, key=lambda r: (
+            -(r["pss_mb"] if r["pss_mb"] is not None else r["rss_mb"]), -r["rss_mb"], -r["cpu_pct"]))[:8]
         for r in top_cpu + top_mem:
             r.pop("_ticks", None)
         m["top"] = {"cpu": top_cpu, "mem": top_mem}
+
+        # 内存带宽（IMC）：进 mem 块随 WS 快照直达内存页；无计数器=不支持标记
+        m["mem"].update(parse_bw(sec.get("BW", ""), self._bw_unit))
 
         # 系统（uptime + procs，合并静态信息）
         m["sys"]["uptime_s"] = parse_uptime(sec.get("UPTIME", ""))
@@ -1605,6 +1695,8 @@ class SshPoller:
         self.ring.push("mem_used", ts, mem.get("used_mb"))
         self.ring.push("mem_buff_cache", ts, mem.get("buff_cache_mb"))
         self.ring.push("swap_used", ts, mem.get("swap_used_mb"))
+        self.ring.push("bw_read", ts, mem.get("bw_read_mib_s"))
+        self.ring.push("bw_write", ts, mem.get("bw_write_mib_s"))
         self.ring.push("disk_read", ts, disk.get("read_mb_s"))
         self.ring.push("disk_write", ts, disk.get("write_mb_s"))
         ifaces = net.get("ifaces", [])

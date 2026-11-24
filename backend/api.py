@@ -23,11 +23,14 @@ _ENGINE_COLS = {"gen_speed": 1, "prompt_speed": 2, "ctx_used": 3, "mtp_acceptanc
                "accept_length": 5, "kv_pct": 6, "req_running": 7, "req_waiting": 8, "cache_hit": 9}
 _HOST_COLS = {"cpu": 1, "mem_used": 2, "mem_buff_cache": 3, "swap_used": 4,
               "net_rx": 5, "net_tx": 6, "proc_cpu": 7,
-              "load_1": 8, "load_5": 9, "load_15": 10}
+              "load_1": 8, "load_5": 9, "load_15": 10,
+              # 内存带宽（IMC 硬件计数器，MiB/s）；AMD/无 perf 机器无值
+              "bw_read": 11, "bw_write": 12}
 _ENGINE_1M_COLS = {"gen_speed": 1, "prompt_speed": 3, "ctx_used": 4, "mtp_acceptance": 5,
                   "accept_length": 6, "kv_pct": 7, "req_running": 8, "req_waiting": 9, "cache_hit": 10}
 _HOST_1M_COLS = {"cpu": 1, "mem_used": 2, "swap_used": 3,
-                 "net_rx": 4, "net_tx": 5, "proc_cpu": 6}
+                 "net_rx": 4, "net_tx": 5, "proc_cpu": 6,
+                 "bw_read": 8, "bw_write": 9}
 _GPU_KEYS = (("util", "gpu_util_"), ("mem", "gpu_mem_"), ("temp", "gpu_temp_"),
              ("power", "gpu_power_"))
 _GPU_1M_KEYS = (("util_avg", "gpu_util_"), ("mem_max", "gpu_mem_"),
@@ -90,7 +93,7 @@ def _history_from_store(store, host_id: str, window: int,
         series.update(_series_from_rows(store.query_engine(host_id, t0, t1, stride), _ENGINE_COLS))
         hrows = store.query_host(host_id, t0, t1, stride)
         series.update(_series_from_rows(hrows, _HOST_COLS))
-        series.update(_gpu_series(hrows, 11, _GPU_KEYS))
+        series.update(_gpu_series(hrows, 13, _GPU_KEYS))
     else:
         tier = "1m"
         stride = max(1, window // 600)

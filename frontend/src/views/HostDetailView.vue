@@ -103,7 +103,7 @@
           <template v-if="sshOk">
             <div class="sys-grid">
               <CpuPanel :cpu="cpu" :alerts="alerts" :host-id="id" />
-              <MemPanel :mem="mem" :alerts="alerts" :host-id="id" />
+              <MemPanel :mem="mem" :top="hostTop" :alerts="alerts" :host-id="id" />
             </div>
             <div class="sys-grid">
               <DiskPanel :disk="disk" :alerts="alerts" />
@@ -151,6 +151,7 @@
             <div class="trend-group">系统</div>
             <TrendChart title="CPU" unit="%" :series="chartCpu" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" />
             <TrendChart title="内存" unit="MB" :series="chartMem" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
+            <TrendChart v-if="bwSupported" title="内存带宽" unit="GB/s" :series="chartBW" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="网络" unit="MB/s" :series="chartNet" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="负载均值" unit="load" :series="chartLoad" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
           </div>
@@ -596,6 +597,7 @@ const promptFoot = computed(() => {
 const gpus = computed(() => hm.value.gpus || [])
 const cpu = computed(() => hm.value.cpu || {})
 const mem = computed(() => hm.value.mem || {})
+const hostTop = computed(() => hm.value.top || {})
 const disk = computed(() => hm.value.disk || {})
 const net = computed(() => hm.value.net || {})
 const process = computed(() => hm.value.process || {})
@@ -819,6 +821,18 @@ const chartMem = computed(() => {
   const c = seriesOf('mem_buff_cache', { name: 'buff/cache', color: chartTheme().green, area: true, stack: 'mem' })
   if (u) out.push(u)
   if (c) out.push(c)
+  return out
+})
+// 内存带宽（IMC 硬件计数器直读）：后端 MiB/s → 显示 GB/s（十进制，与【内存测速】同口径）。
+// 无计数器的机器（AMD 等）不渲染此图，不画假线。
+const bwSupported = computed(() => !!mem.value.bw_supported)
+const chartBW = computed(() => {
+  const out = []
+  const g = (v) => (v == null ? null : Math.round((v * 1048576) / 1e6) / 1000)
+  const r = seriesOf('bw_read')
+  const w = seriesOf('bw_write')
+  if (r) out.push({ ...r, name: '读', color: chartTheme().cyan, values: r.values.map(g) })
+  if (w) out.push({ ...w, name: '写', color: chartTheme().amber, values: w.values.map(g) })
   return out
 })
 const chartNet = computed(() => {

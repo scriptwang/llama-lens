@@ -23,6 +23,27 @@
       <div class="kv"><span class="k">Swap</span><span class="v mono">{{ swapText }}</span></div>
     </div>
 
+    <div class="kv-row">
+      <div class="kv" :title="bwTitle">
+        <span class="k">实时带宽</span>
+        <span class="v mono" v-if="mem.bw_supported">读 {{ bwReadText }} · 写 {{ bwWriteText }}</span>
+        <span class="v mono dim" v-else>不支持</span>
+      </div>
+      <div class="kv" v-if="mem.bw_supported && st && st.gbps != null" title="读带宽相对实测峰值：内存带宽吃满上限前系统不卡，逼近时说明在搬大数据">
+        <span class="k">带宽占用</span>
+        <span class="v mono">{{ bwLoadText }}</span>
+      </div>
+    </div>
+
+    <div class="procs small mono" v-if="procs.length">
+      <div class="proc-line head"><span>进程（按实际占用 PSS）</span><span class="num">PSS</span><span class="num dim">RSS</span></div>
+      <div v-for="p in procs" :key="p.pid" class="proc-line" :title="p.name + ' (pid ' + p.pid + ')'">
+        <span class="pname" :class="{ hl: p.engine }">{{ p.name }}</span>
+        <span class="num">{{ p.pss_mb != null ? fmtBytes(p.pss_mb * 1024 * 1024) : '—' }}</span>
+        <span class="num dim">{{ fmtBytes(p.rss_mb * 1024 * 1024) }}</span>
+      </div>
+    </div>
+
     <template v-if="dmi && dimms.length">
       <div class="kv-row dmi-row">
         <div class="kv"><span class="k">规格</span><span class="v mono">{{ specText }}</span></div>
@@ -62,11 +83,12 @@
 
 <script setup>
 import { computed } from 'vue'
-import { fmtNum } from '../utils'
+import { fmtNum, fmtBytes } from '../utils'
 import StressButton from './StressButton.vue'
 
 const props = defineProps({
   mem: { type: Object, default: () => ({}) },
+  top: { type: Object, default: () => ({}) },
   alerts: { type: Array, default: () => [] },
   hostId: { type: String, default: '' }
 })
@@ -83,6 +105,34 @@ const swapText = computed(() => {
   const st = props.mem.swap_total_mb || 0
   const su = props.mem.swap_used_mb ?? 0
   return st ? `${fmtNum(su, 0)} / ${fmtNum(st, 0)} MB` : '无'
+})
+
+// 实时内存带宽：IMC 硬件计数器（后端每采集周期 1s 窗口，MiB/s）→ GB/s（十进制，与【内存测速】同单位）
+const gib2gb = (v) => (v == null ? null : (v * 1048576) / 1e9)
+const bwReadText = computed(() => {
+  const v = gib2gb(props.mem.bw_read_mib_s)
+  return v == null ? '—' : (v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' GB/s'
+})
+const bwWriteText = computed(() => {
+  const v = gib2gb(props.mem.bw_write_mib_s)
+  return v == null ? '—' : (v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' GB/s'
+})
+const bwTitle = computed(() =>
+  props.mem.bw_supported
+    ? '内存控制器实测（IMC 硬件计数器，每采集周期 1 秒窗口）：CPU↔内存总线当前读/写速率，含 DMA（GPU/网卡走同一条总线）'
+    : '此机型 CPU 无可用内存控制器计数器（AMD 或部分平台缺 IMC 事件），无法直读带宽')
+const bwLoadText = computed(() => {
+  const cap = st.value && st.value.gbps ? st.value.gbps : (dmi.value && dmi.value.bandwidth_gbps) || 0
+  const cur = gib2gb(props.mem.bw_read_mib_s || 0) + gib2gb(props.mem.bw_write_mib_s || 0)
+  if (!cap) return '—'
+  const pct = (cur / cap) * 100
+  return pct >= 1 ? Math.round(pct) + '%' : '<1%'
+})
+
+// 进程实际物理占用（PSS：共享库按映射进程数分摊，比 RSS 真实）；无 PSS 的内核退按 RSS
+const procs = computed(() => {
+  const rows = props.top.mem || []
+  return rows.slice(0, 6)
 })
 
 // 内存条明细（后端 dmidecode 静态采集，mem.dmi = {dimms, channels, summary}）
@@ -199,4 +249,20 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
 .dimm-line .warn { color: var(--amber); }
 .dimm-line.empty { opacity: 0.5; }
 .dimm-line .no { color: var(--text-faint); }
+/* 进程物理占用清单：与 dimm-line 同款行式，行数少时自然收缩（不设 flex:1，DIMM 明细优先占剩余高度） */
+.procs { margin-top: 10px; display: grid; grid-auto-rows: 19px; gap: 1px; }
+.proc-line {
+  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px 76px;
+  gap: 0 10px;
+  padding: 1px 0;
+  color: var(--text);
+  white-space: nowrap;
+}
+.proc-line > span { overflow: hidden; text-overflow: ellipsis; }
+.proc-line .num { text-align: right; }
+.proc-line.head { font-size: 9px; letter-spacing: 0.5px; color: var(--text-dim); opacity: 0.7; }
+.proc-line .dim { color: var(--text-dim); }
+.proc-line .hl { color: var(--cyan); font-weight: 600; }
 </style>
