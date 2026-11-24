@@ -48,9 +48,9 @@ echo "MAX $(awk '{{printf "%d", $1/1000}}' /sys/devices/system/cpu/cpu0/cpufreq/
 # （容器/部分 VM）时行为空。while -e 探测而非 glob：避免 nomatch 依赖 NULL_GLOB。
 echo "CORES $(i=0; while [ -e /sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq ]; do printf '%d ' $(( $(cat /sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000 )); i=$((i+1)); done)"
 echo '==CPUTEMP=='
-# coretemp 各传感器（label|milli°C）；package 温度由后端从 label 里挑
+# coretemp（Intel）/k10temp·zenpower（AMD）传感器（label|milli°C）；package 温度由后端从 label 里挑
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat $h/name 2>/dev/null)" = "coretemp" ] || continue
+  case "$(cat $h/name 2>/dev/null)" in coretemp|k10temp|zenpower) ;; *) continue;; esac
   for f in $h/temp*_label; do
     l=$(cat "$f" 2>/dev/null) || continue
     v=$(cat "${{f%_label}}_input" 2>/dev/null) || continue
@@ -579,9 +579,12 @@ def parse_cpu_temp(section: str) -> Dict[str, object]:
     """==CPUTEMP== 段：行格式 `label|milli°C`。
 
     返回 {"package": 多 socket 时取最高 package 温度, "cores": [各核温度°C]}。
-    无 coretemp（AMD 走 k10temp、容器无 sysfs）时两项为 None/[]。
+    Intel coretemp 认 "Package" 标签；AMD k10temp/zenpower 认 Tctl（BIOS 显示的 CPU 温度，
+    =Tdie+热偏移）优先、Tdie 兜底；两者皆无才退最高核温。无任何传感器时 None/[]。
     """
     package: Optional[float] = None
+    tctl: Optional[float] = None
+    tdie: Optional[float] = None
     cores: List[float] = []
     for line in section.splitlines():
         if "|" not in line:
@@ -591,10 +594,17 @@ def parse_cpu_temp(section: str) -> Dict[str, object]:
         if mv is None:
             continue
         v = mv / 1000.0
-        if "package" in label.lower():
+        low = label.strip().lower()
+        if "package" in low:
             package = v if package is None else max(package, v)
-        else:
+        elif low == "tctl":
+            tctl = v if tctl is None else max(tctl, v)
+        elif low == "tdie":
+            tdie = v if tdie is None else max(tdie, v)
+        elif "core" in low or low.isdigit() or low.startswith("core"):
             cores.append(v)
+    if package is None:
+        package = tctl if tctl is not None else tdie
     if package is None and cores:
         # 个别平台 coretemp 只暴露 per-core（无 Package 传感器）：退化为最高核温
         package = max(cores)
