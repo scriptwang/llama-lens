@@ -379,7 +379,7 @@ class HostMonitor:
                     self.ring_host.load(name, [(r[0], r[i + 1]) for r in hrows])
                 gpu_acc: Dict[str, List] = {}
                 for r in hrows:
-                    raw = r[13]
+                    raw = r[14]
                     if not raw:
                         continue
                     try:

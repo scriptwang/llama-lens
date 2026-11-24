@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS ts_host (
   net_rx REAL, net_tx REAL, proc_cpu REAL,
   load_1 REAL, load_5 REAL, load_15 REAL,
   gpu TEXT,
-  bw_read REAL, bw_write REAL,
+  bw_read REAL, bw_write REAL, cpu_temp REAL,
   PRIMARY KEY (host_id, ts)
 );
 CREATE TABLE IF NOT EXISTS ts_engine_1m (
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS ts_host_1m (
   cpu_avg REAL, mem_used_max REAL, swap_used_max REAL,
   net_rx_sum REAL, net_tx_sum REAL, proc_cpu_avg REAL,
   gpu TEXT,
-  bw_read_max REAL, bw_write_max REAL,
+  bw_read_max REAL, bw_write_max REAL, cpu_temp_max REAL,
   PRIMARY KEY (host_id, ts)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -58,7 +58,7 @@ ENGINE_SERIES = ("gen_speed", "prompt_speed", "ctx_used", "mtp_acceptance", "acc
                "kv_pct", "req_running", "req_waiting", "cache_hit")
 HOST_SERIES = ("cpu", "mem_used", "mem_buff_cache", "swap_used",
                "net_rx", "net_tx", "proc_cpu", "load_1", "load_5", "load_15",
-               "bw_read", "bw_write")
+               "bw_read", "bw_write", "cpu_temp")
 GPU_KINDS = {"gpu_util": "util", "gpu_mem": "mem", "gpu_temp": "temp", "gpu_power": "power"}
 
 
@@ -103,7 +103,8 @@ class HistoryStore:
                   ("ts_engine_1m", "req_run_avg REAL"), ("ts_engine_1m", "req_wait_avg REAL"), ("ts_engine_1m", "cache_avg REAL"),
                   ("ts_engine", "cache_hit REAL"),
                   ("ts_host", "bw_read REAL"), ("ts_host", "bw_write REAL"),
-                  ("ts_host_1m", "bw_read_max REAL"), ("ts_host_1m", "bw_write_max REAL")):
+                  ("ts_host_1m", "bw_read_max REAL"), ("ts_host_1m", "bw_write_max REAL"),
+                  ("ts_host", "cpu_temp REAL"), ("ts_host_1m", "cpu_temp_max REAL")):
             try:
                 cols = [r[1] for r in self._conn.execute("PRAGMA table_info(%s)" % table)]
                 if col.split()[0] not in cols:
@@ -141,7 +142,7 @@ class HistoryStore:
             return
         with self._lock:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO ts_host VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO ts_host VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
     def write_engine_1m(self, rows: List[Tuple]) -> None:
@@ -157,7 +158,7 @@ class HistoryStore:
             return
         with self._lock:
             self._conn.executemany(
-                "INSERT OR REPLACE INTO ts_host_1m VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO ts_host_1m VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             self._conn.commit()
 
     def write_event(self, host_id: str, ts: float, level: str,
@@ -185,7 +186,7 @@ class HistoryStore:
 
     def query_host(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
         sql = ("SELECT ts, cpu, mem_used, mem_buff_cache, swap_used, net_rx, net_tx, "
-               "proc_cpu, load_1, load_5, load_15, bw_read, bw_write, gpu "
+               "proc_cpu, load_1, load_5, load_15, bw_read, bw_write, cpu_temp, gpu "
                "FROM ts_host WHERE host_id=? AND ts BETWEEN ? AND ?")
         params = [host_id, t0, t1]
         if stride > 1:
@@ -209,7 +210,7 @@ class HistoryStore:
 
     def query_host_1m(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
         sql = ("SELECT ts, cpu_avg, mem_used_max, swap_used_max, net_rx_sum, "
-               "net_tx_sum, proc_cpu_avg, gpu, bw_read_max, bw_write_max "
+               "net_tx_sum, proc_cpu_avg, gpu, bw_read_max, bw_write_max, cpu_temp_max "
                "FROM ts_host_1m WHERE host_id=? AND ts BETWEEN ? AND ?")
         params = [host_id, t0, t1]
         if stride > 1:
@@ -268,10 +269,10 @@ class HistoryStore:
                 return sum(vs) if vs else None
             gpu: Dict[str, Dict[str, float]] = {}
             for r in hh:
-                if not r[13]:
+                if not r[14]:
                     continue
                 try:
-                    data = json.loads(r[13])
+                    data = json.loads(r[14])
                 except (ValueError, TypeError):
                     continue
                 for idx, g in data.items():
@@ -290,7 +291,7 @@ class HistoryStore:
             self.write_host_1m([(host_id, t0, _havg(1), _hmax(2), _hmax(4),
                                  _hsum(5), _hsum(6), _havg(7),
                                  json.dumps(gpu_agg) if gpu_agg else None,
-                                 _hmax(11), _hmax(12))])
+                                 _hmax(11), _hmax(12), _hmax(13))])
 
     def cleanup(self, raw_cutoff: int, agg_cutoff: int, events_cutoff: int) -> None:
         """分批删除超期数据（每批 1 万行，避免长事务）。"""

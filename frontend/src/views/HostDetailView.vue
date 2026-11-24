@@ -150,6 +150,7 @@
             <TrendChart title="GPU 功耗" unit="W" :series="chartGpuPower" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <div class="trend-group">系统</div>
             <TrendChart title="CPU" unit="%" :series="chartCpu" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" :y-max="100" />
+            <TrendChart v-if="hasCpuTemp" title="CPU 温度" unit="°C" :series="chartTemp" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="内存" unit="MB" :series="chartMem" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart v-if="bwSupported" title="内存带宽" unit="GB/s" :series="chartBW" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
             <TrendChart title="网络" unit="MB/s" :series="chartNet" :span="isCustom ? customSpan : liveSpan" :x-min="xMin" :x-max="xMax" :height="170" />
@@ -813,6 +814,12 @@ const chartGpuPower = computed(() => {
 })
 const chartCpu = computed(() => {
   const s = seriesOf('cpu', { name: 'CPU', color: chartTheme().cyan, area: true })
+  return s ? [s] : []
+})
+// CPU 温度（coretemp package）：无传感器平台（AMD/虚机）不出图，不画假线
+const hasCpuTemp = computed(() => cpu.value.temp_c != null)
+const chartTemp = computed(() => {
+  const s = seriesOf('cpu_temp', { name: '温度', color: chartTheme().amber, area: true })
   return s ? [s] : []
 })
 const chartMem = computed(() => {

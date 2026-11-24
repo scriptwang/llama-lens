@@ -1689,6 +1689,7 @@ class SshPoller:
         net = m.get("net", {})
         proc = m.get("process", {})
         self.ring.push("cpu", ts, cpu.get("usage_pct"))
+        self.ring.push("cpu_temp", ts, cpu.get("temp_c"))
         load = cpu.get("load") or []
         for i, name in enumerate(("load_1", "load_5", "load_15")):
             self.ring.push(name, ts, load[i] if i < len(load) else None)
