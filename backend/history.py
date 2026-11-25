@@ -172,53 +172,41 @@ class HistoryStore:
     # ------------------------------------------------------------------
     # 读
     # ------------------------------------------------------------------
-    def query_engine(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
-        sql = ("SELECT ts, gen_speed, prompt_speed, ctx_used, mtp_acceptance, accept_length, "
-               "kv_pct, req_running, req_waiting, cache_hit "
-               "FROM ts_engine WHERE host_id=? AND ts BETWEEN ? AND ?")
-        params: List[Any] = [host_id, t0, t1]
+    # 抽样说明：stride>1 时必须按桶取行（每 stride 秒桶取首行，MIN(ts)+裸列
+    # 同行语义）。旧写法 `ts % stride = 0` 对非整周期采样（实际 3.9s/4s 抖动）
+    # 相位漂移，可连续滑过几十个桶界 → 序列随机出现数十分钟空洞+局部密集对，
+    # 曲线忽断忽连。
+    _ENGINE_COLS = ("gen_speed, prompt_speed, ctx_used, mtp_acceptance, accept_length, "
+                    "kv_pct, req_running, req_waiting, cache_hit")
+    _HOST_COLS = ("cpu, mem_used, mem_buff_cache, swap_used, net_rx, net_tx, "
+                  "proc_cpu, load_1, load_5, load_15, bw_read, bw_write, cpu_temp, gpu")
+    _ENGINE_1M_COLS = ("gen_avg, gen_max, prompt_avg, ctx_max, mtp_avg, accept_avg, "
+                       "kv_avg, req_run_avg, req_wait_avg, cache_avg")
+    _HOST_1M_COLS = ("cpu_avg, mem_used_max, swap_used_max, net_rx_sum, "
+                     "net_tx_sum, proc_cpu_avg, gpu, bw_read_max, bw_write_max, cpu_temp_max")
+
+    def _sampled_query(self, table: str, cols: str, host_id: str, t0: int, t1: int, stride: int) -> List[Tuple]:
         if stride > 1:
-            sql += " AND ts % ? = 0"
-            params.append(stride)
-        sql += " ORDER BY ts"
+            sql = ("SELECT MIN(ts) AS ts, %s FROM %s WHERE host_id=? AND ts BETWEEN ? AND ? "
+                   "GROUP BY ts / ? ORDER BY ts" % (cols, table))
+            params: List[Any] = [host_id, t0, t1, stride]
+        else:
+            sql = "SELECT ts, %s FROM %s WHERE host_id=? AND ts BETWEEN ? AND ? ORDER BY ts" % (cols, table)
+            params = [host_id, t0, t1]
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
+
+    def query_engine(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
+        return self._sampled_query("ts_engine", self._ENGINE_COLS, host_id, t0, t1, stride)
 
     def query_host(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
-        sql = ("SELECT ts, cpu, mem_used, mem_buff_cache, swap_used, net_rx, net_tx, "
-               "proc_cpu, load_1, load_5, load_15, bw_read, bw_write, cpu_temp, gpu "
-               "FROM ts_host WHERE host_id=? AND ts BETWEEN ? AND ?")
-        params = [host_id, t0, t1]
-        if stride > 1:
-            sql += " AND ts % ? = 0"
-            params.append(stride)
-        sql += " ORDER BY ts"
-        with self._lock:
-            return self._conn.execute(sql, params).fetchall()
+        return self._sampled_query("ts_host", self._HOST_COLS, host_id, t0, t1, stride)
 
     def query_engine_1m(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
-        sql = ("SELECT ts, gen_avg, gen_max, prompt_avg, ctx_max, mtp_avg, accept_avg, "
-               "kv_avg, req_run_avg, req_wait_avg, cache_avg "
-               "FROM ts_engine_1m WHERE host_id=? AND ts BETWEEN ? AND ?")
-        params: List[Any] = [host_id, t0, t1]
-        if stride > 1:
-            sql += " AND ts % ? = 0"
-            params.append(stride)
-        sql += " ORDER BY ts"
-        with self._lock:
-            return self._conn.execute(sql, params).fetchall()
+        return self._sampled_query("ts_engine_1m", self._ENGINE_1M_COLS, host_id, t0, t1, stride)
 
     def query_host_1m(self, host_id: str, t0: int, t1: int, stride: int = 1) -> List[Tuple]:
-        sql = ("SELECT ts, cpu_avg, mem_used_max, swap_used_max, net_rx_sum, "
-               "net_tx_sum, proc_cpu_avg, gpu, bw_read_max, bw_write_max, cpu_temp_max "
-               "FROM ts_host_1m WHERE host_id=? AND ts BETWEEN ? AND ?")
-        params = [host_id, t0, t1]
-        if stride > 1:
-            sql += " AND ts % ? = 0"
-            params.append(stride)
-        sql += " ORDER BY ts"
-        with self._lock:
-            return self._conn.execute(sql, params).fetchall()
+        return self._sampled_query("ts_host_1m", self._HOST_1M_COLS, host_id, t0, t1, stride)
 
     def query_events(self, host_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         with self._lock:
