@@ -247,7 +247,7 @@ def _history_power_store(request: Request, mid: str, window: int,
         tier = "raw"
         stride = max(1, window // 600)
         rows = store.query_host(mid, t0, t1, stride)
-        cpu_idx, gpu_idx = 1, 11
+        cpu_idx, gpu_idx = 1, 14  # raw 表 bw/temp 列插入后 gpu 压尾=14（1m 表仍是 7）
     else:
         tier = "1m"
         stride = max(1, window // 600)

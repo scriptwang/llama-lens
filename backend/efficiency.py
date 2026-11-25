@@ -88,7 +88,8 @@ def efficiency(host_id: str, request: Request, range: str = Query(default="7d"),
     # ---- GPU 耗电：power (W) × Δt，按卡累计 ----
     energy_j: Dict[str, float] = {}
     bucket_power: Dict[int, float] = {}
-    gpu_idx = 7 if use_1m else 11  # query 结果列序（不含 host_id）
+    bucket_power_n: Dict[int, int] = {}
+    gpu_idx = 7 if use_1m else 14  # query 结果列序（不含 host_id）：raw 表 bw/temp 列插入后 gpu 压尾=14
     for r in hh:
         ts, gpu_json = r[0], r[gpu_idx]
         if not gpu_json:
@@ -109,6 +110,7 @@ def efficiency(host_id: str, request: Request, range: str = Query(default="7d"),
         if total_w > 0:
             b = ts - (ts % bucket)
             bucket_power[b] = bucket_power.get(b, 0.0) + total_w
+            bucket_power_n[b] = bucket_power_n.get(b, 0) + 1
 
     energy_kwh = sum(energy_j.values()) / J_PER_KWH
     # GPU 名称：取监控快照（无则用索引）
@@ -149,7 +151,10 @@ def efficiency(host_id: str, request: Request, range: str = Query(default="7d"),
         "series": {
             "bucket": bucket,
             "tokens": _bucket_series(bucket_tokens, bucket, t0, t1),
-            "power_w": _bucket_series(bucket_power, bucket, t0, t1),
+            # 桶内均值（W）而非累加——累加口径下 2s 采样一小时桶会堆出 10 万+"W" 的假功率
+            "power_w": _bucket_series(
+                {b: v / bucket_power_n[b] for b, v in bucket_power.items()},
+                bucket, t0, t1),
         },
     }
     return out
