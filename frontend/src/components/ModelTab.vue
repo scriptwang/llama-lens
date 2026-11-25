@@ -369,6 +369,8 @@ onMounted(async () => {
   } catch (e) { /* 忽略，loadModels 会静默失败 */ }
   loadModels()
 })
+// v-show 不重挂：切回模型 Tab 时后台扫描可能已完成，重新拉一次清单（同对话页修法）
+watch(() => props.active, (v) => { if (v) loadModels() })
 onBeforeUnmount(() => { if (pollTimer) clearTimeout(pollTimer) })
 </script>
 
