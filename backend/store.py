@@ -99,7 +99,8 @@ def insert_breaks(points: List[Tuple[float, object]], cadence: Optional[float] =
         gaps = sorted(points[i][0] - points[i - 1][0] for i in range(1, len(points)))
         cadence = gaps[len(gaps) // 2]
     if not cadence:
-        cadence = 0
+        # 无可估计的步距（点太少或全同刻）：宁连不断——阈值 0 会把正常间隔全判缺口
+        return list(points)
     out = [(points[0][0], points[0][1])]
     for i in range(1, len(points)):
         prev_ts, prev_v = points[i - 1]

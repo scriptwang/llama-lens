@@ -192,11 +192,15 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         client.close()
 
     enc = encrypt_secret(req.password if req.auth_type == "password" else req.key_data)
-    enc_pass = encrypt_secret(req.key_passphrase) if (req.auth_type == "key" and req.key_passphrase) else None
+    # 密钥口令留空 = 保持已存口令（与引擎 Key 同语义；旧写法重连一次即静默抹掉）
     existing = db.query_one(
         "SELECT * FROM hosts WHERE host = ? AND port = ? AND username = ?",
         (req.host, req.port, req.username),
     )
+    if req.key_passphrase:
+        enc_pass = encrypt_secret(req.key_passphrase)
+    else:
+        enc_pass = existing["key_passphrase_enc"] if existing else None
     mon_vals = (
         1 if req.monitor_enabled else 0,
         req.llama_interval, req.llama_slow_interval, req.llama_timeout,
