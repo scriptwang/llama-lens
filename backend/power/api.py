@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..ctl.routers.auth import get_current_user
-from ..store import downsample
+from ..store import downsample, insert_breaks
 from .estimator import estimate_w, normalize_cfg
 from .report import build_report, today_report_date
 from .store import in_window, parse_hhmm, PowerStore
@@ -282,6 +282,8 @@ def _history_power_store(request: Request, mid: str, window: int,
     for name, ts, vs in (("power_est", est_ts, est_v), ("gpu_power", gpu_ts, gpu_v),
                          ("cpu", cpu_ts, cpu_v)):
         pts = downsample(list(zip(ts, vs)), 600)
+        # 关机/失联缺口补 None 断点（步距取序列自估，不猜配置间隔）
+        pts = insert_breaks(pts)
         if pts:
             series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
     return {"window": window, "tier": tier, "series": series}
@@ -345,6 +347,7 @@ def _power_series_ring(mon, pstore: PowerStore, mid: str, window: int) -> Dict[s
     for name, ts, vs in (("power_est", est_ts, est_v), ("gpu_power", gpu_ts, gpu_v),
                          ("cpu", cpu_ts, cpu_v)):
         pts = downsample(list(zip(ts, vs)), 600)
+        pts = insert_breaks(pts)  # 关机缺口补 None 断点（步距取序列自估）
         if pts:
             series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
     return {"window": window, "tier": "memory", "series": series}

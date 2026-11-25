@@ -84,14 +84,22 @@ def downsample(points: List[Tuple[float, object]], max_points: int = 600) -> Lis
     return out
 
 
-def insert_breaks(points: List[Tuple[float, object]], cadence: float,
+def insert_breaks(points: List[Tuple[float, object]], cadence: Optional[float] = None,
                   gap_factor: float = 3.0) -> List[Tuple[float, Optional[object]]]:
     """在时间空隙 > gap_factor*cadence 处插入 None，形成曲线断点（不插值）。
 
+    cadence=None 时从序列自身的相邻间隔中位数估计——配置采样间隔 ≠ 实际命中
+    间隔（SQL ts%stride 与周期耗时叠加），按配置估会误判：阈值偏小碎线，
+    阈值偏大把真关机连成假斜线。
     返回 [(ts, value_or_None), ...]，None 表示断点。
     """
     if not points:
         return []
+    if not cadence and len(points) > 2:
+        gaps = sorted(points[i][0] - points[i - 1][0] for i in range(1, len(points)))
+        cadence = gaps[len(gaps) // 2]
+    if not cadence:
+        cadence = 0
     out = [(points[0][0], points[0][1])]
     for i in range(1, len(points)):
         prev_ts, prev_v = points[i - 1]

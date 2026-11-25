@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from . import stress as stress_mod
 from .ctl.routers.auth import get_current_user
 from .monitor import MonitorRegistry
-from .store import downsample
+from .store import downsample, insert_breaks
 
 router = APIRouter(prefix="/api")
 
@@ -49,6 +49,8 @@ def _series_from_rows(rows: List[tuple], colmap: Dict[str, int]) -> Dict[str, An
     out: Dict[str, Any] = {}
     for name, idx in colmap.items():
         pts = downsample([(r[0], r[idx]) for r in rows], 600)
+        # 关机/失联缺口补 None 断点：稀疏行列直接相连会画出跨 7 小时的假斜线
+        pts = insert_breaks(pts)
         if pts:
             out[name] = _pts_out(pts)
     return out
@@ -70,10 +72,10 @@ def _gpu_series(rows: List[tuple], json_idx: int, keys) -> Dict[str, Any]:
                 if v is not None:
                     acc.setdefault(prefix + idx, []).append((r[0], v))
     # 与标量序列一致：降采样到 600 点（24h 原始层 8.6 万行 / 90d 聚合层 13 万行，
-    # 不降采样会产生数 MB 的 JSON 并拖慢前端渲染）
+    # 不降采样会产生数 MB 的 JSON 并拖慢前端渲染）；缺口补 None 断点
     out: Dict[str, Any] = {}
     for name, pts in acc.items():
-        pts = downsample(pts, 600)
+        pts = insert_breaks(downsample(pts, 600))
         out[name] = _pts_out(pts)
     return out
 
@@ -185,8 +187,9 @@ async def host_history(request: Request, host_id: str,
         return _history_from_store(store, host_id, t1 - t0, t0=t0, t1=t1)
     if window not in VALID_WINDOWS:
         window = 300
+    mon = _monitor(request, host_id)
     if window <= MEMORY_MAX_WINDOW:
-        return _monitor(request, host_id).history(window)
+        return mon.history(window)
     store = request.app.state.history
     if store is None:
         raise HTTPException(status_code=400,

@@ -20,7 +20,7 @@ from .engine.detect import Detection, detect_engine
 from .engine.httpbase import EngineHttp
 from .history import ENGINE_SERIES, HOST_SERIES   # HOST_SERIES 单一来源在 history.py（曾在此重复定义，加列时漏改出过 bug）
 from .engine.spec import PLACEHOLDER_ENGINE_TYPE, is_auto
-from .store import RingBuffer, downsample
+from .store import RingBuffer, downsample, insert_breaks
 from .pollers.ssh_conn import SshConnection
 from .pollers.ssh_host import SshPoller
 
@@ -341,7 +341,8 @@ class HostMonitor:
         series: Dict[str, Any] = {}
 
         def add(ring: RingBuffer, name: str) -> None:
-            pts = downsample(ring.window(name, window_s, now), 600)
+            # 缺口补 None 断点：ring 在失联期不推点，稀疏点直接相连会画假连线（步距自估）
+            pts = insert_breaks(downsample(ring.window(name, window_s, now), 600))
             if pts:
                 series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
 
