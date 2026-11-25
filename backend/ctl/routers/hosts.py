@@ -210,7 +210,12 @@ def connect(req: HostConnectReq, request: Request, user: str = Depends(get_curre
         req.engine_interval, req.engine_slow_interval, req.engine_timeout,
         (req.process_cmdline or "").strip(),
     )
-    eng_key_enc = encrypt_secret(req.engine_api_key) if req.engine_api_key else None
+    # 引擎 Key：留空 = 保持已存的 Key（与编辑表单占位语一致）。旧写法无条件写 NULL，
+    # 重新连接一次就把已配置的 Key 静默抹掉——用户感知即「API-KEY 设置不上」。
+    if req.engine_api_key:
+        eng_key_enc = encrypt_secret(req.engine_api_key)
+    else:
+        eng_key_enc = existing["engine_api_key_enc"] if existing else None
     notify_vals = (1 if req.notify_enabled else 0, req.notify_type or "wecom", req.notify_url or "")
     if existing:
         db.execute(

@@ -539,6 +539,16 @@ async function loadInfo() {
   } catch (e) { /* 忽略 */ }
 }
 
+// 状态线保鲜：面板是 v-show 不重挂载，只在挂载时取一次会把「在线/模型名」冻成
+// 僵尸（引擎重启后显示旧模型 + 假离线）。激活期间轮询，离开即停——后端读的是
+// 采集缓存，不打扰引擎。
+let infoTimer = null
+function stopInfoPoll() { if (infoTimer) { clearInterval(infoTimer); infoTimer = null } }
+watch(() => props.active, (v) => {
+  stopInfoPoll()
+  if (v) { loadInfo(); infoTimer = setInterval(loadInfo, 10000) }
+}, { immediate: true })
+
 // 贴底才跟尾（2026-11-19 与终端乱跳同批修）：流式来 chunk 时用户上翻读上文，
 // 不强制弹底；发送/切会话/布局切换等用户主动动作传 force=true 照常跟底。
 function scrollBottom(force = false) {
@@ -811,7 +821,6 @@ function onStressBeforeClose(done) {
 }
 
 onMounted(() => {
-  loadInfo()
   loadStore()
   autoGrow()
   bindTaResize()
@@ -819,6 +828,7 @@ onMounted(() => {
   window.addEventListener('resize', measureChat)
 })
 onBeforeUnmount(() => {
+  stopInfoPoll()
   window.removeEventListener('resize', measureChat)
   if (chatRo) chatRo.disconnect()
 })

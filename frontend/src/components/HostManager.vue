@@ -90,7 +90,8 @@
           </el-form-item>
           <el-form-item label="API Key">
             <el-input v-model="editForm.engine_api_key" type="password" show-password
-                      placeholder="部分引擎需要；留空保持原 Key" />
+                      :placeholder="editForm.has_api_key ? '已设置 Key（不回显）；留空保持不变，输入新 Key 覆盖' : '部分引擎需要'" />
+            <span v-if="editForm.has_api_key" class="hk-set">已设置</span>
           </el-form-item>
         </div>
         <div v-if="detectText" class="detect-result">
@@ -204,7 +205,7 @@ async function loadEngines() {
     engineOptions.value = []
   }
 }
-const editForm = reactive({ id: 0, host: '', port: 22, username: '', auth_type: 'password', password: '', key_data: '', key_passphrase: '', alias: '', browse_paths: '', notify_enabled: false, notify_type: 'wecom', notify_url: '', engine_type: '', engine_host: '', engine_port: 0, engine_interval: 1.0, engine_slow_interval: 30.0, process_cmdline: '', engine_api_key: '' })
+const editForm = reactive({ id: 0, host: '', port: 22, username: '', auth_type: 'password', password: '', key_data: '', key_passphrase: '', alias: '', browse_paths: '', notify_enabled: false, notify_type: 'wecom', notify_url: '', engine_type: '', engine_host: '', engine_port: 0, engine_interval: 1.0, engine_slow_interval: 30.0, process_cmdline: '', engine_api_key: '', has_api_key: false })
 const showCreate = ref(false)
 const savingCreate = ref(false)
 const createForm = reactive({
@@ -300,6 +301,7 @@ function openEdit(row) {
   editForm.engine_slow_interval = row.engine_slow_interval || 30.0
   editForm.process_cmdline = row.process_cmdline || ''
   editForm.engine_api_key = ''
+  editForm.has_api_key = !!row.has_engine_api_key
   showEdit.value = true
 }
 
@@ -426,4 +428,5 @@ async function submitCreate() {
 }
 .bp { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: var(--lc-text-secondary); word-break: break-all; }
 .bp-empty { font-size: 12px; color: var(--lc-text-muted); }
+.hk-set { margin-left: 8px; font-size: 12px; color: var(--lc-success); white-space: nowrap; }
 </style>
