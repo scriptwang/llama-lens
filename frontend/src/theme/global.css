@@ -61,9 +61,8 @@ select option {
 select:focus { outline: none; }
 
 body {
-  background:
-    radial-gradient(1200px 800px at 70% -10%, var(--bg-grad) 0%, var(--bg) 55%) fixed,
-    var(--bg);
+  /* 扁平化（一〇三批点名「不要渐变」）：底色纯色，径向光晕废除；细网格保留 */
+  background: var(--bg);
   color: var(--text);
   font-family: system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   font-size: 13px;

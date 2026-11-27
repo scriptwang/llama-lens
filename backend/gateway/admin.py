@@ -269,14 +269,21 @@ def list_requests(request: Request, user: str = Depends(get_current_user),
 
 @router.get("/stats")
 def stats(request: Request, user: str = Depends(get_current_user),
-          group_by: str = "key", days: int = 30, api_key_id: str = None):
-    """成本/用量聚合（docs/07 §6.2 观测：成本统计）。group_by: key|model|day。"""
+          group_by: str = "key", days: int = 30, api_key_id: str = None,
+          start: float = None, end: float = None):
+    """成本/用量聚合（docs/07 §6.2 观测：成本统计）。group_by: key|model|day。
+    start/end（epoch 秒）给定则精确区间（与功耗页时间带同语义），否则回退 days。"""
     store = _store(request)
     if store is None:
         return ok({"stats": []})
-    days = max(1, min(int(days or 30), 365))
-    since = time.time() - days * 86400
-    rows = store.query_stats(group_by=group_by, since_ts=since, api_key_id=api_key_id)
+    if start is not None:
+        since = float(start)
+        until = float(end) if end is not None else time.time()
+    else:
+        days = max(1, min(int(days or 30), 365))
+        since = time.time() - days * 86400
+        until = None
+    rows = store.query_stats(group_by=group_by, since_ts=since, until_ts=until, api_key_id=api_key_id)
     if group_by == "key":
         keys = {k["id"]: k for k in store.list_keys()}
         for r in rows:

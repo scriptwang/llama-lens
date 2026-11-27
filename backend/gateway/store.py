@@ -224,8 +224,9 @@ class GatewayStore:
         return [dict(r) for r in rows]
 
     def query_stats(self, group_by: str = "key", since_ts: float = None,
-                    api_key_id: str = None) -> list:
-        """成本/用量聚合：按 key / model / day 分组（docs/07 §7.5 成本聚合）。"""
+                    until_ts: float = None, api_key_id: str = None) -> list:
+        """成本/用量聚合：按 key / model / day 分组（docs/07 §7.5 成本聚合）；
+        since/until 给定则按 [since, until) 精确区间。"""
         if group_by == "key":
             gcol, glabel = "COALESCE(api_key_id, '')", "api_key_id"
         elif group_by == "model":
@@ -238,13 +239,18 @@ class GatewayStore:
                " SUM(CASE WHEN degraded = 1 THEN 1 ELSE 0 END) AS degraded,"
                " SUM(CASE WHEN status >= 400 OR status = 0 THEN 1 ELSE 0 END) AS errors"
                " FROM gateway_requests")
-        args = []
+        conds, args = [], []
         if since_ts is not None:
-            sql += " WHERE ts >= ?"
+            conds.append("ts >= ?")
             args.append(float(since_ts))
+        if until_ts is not None:
+            conds.append("ts < ?")
+            args.append(float(until_ts))
         if api_key_id:
-            sql += (" WHERE api_key_id = ?" if not since_ts else " AND api_key_id = ?")
+            conds.append("api_key_id = ?")
             args.append(api_key_id)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
         sql += f" GROUP BY {gcol} ORDER BY cost DESC, requests DESC LIMIT 200"
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()

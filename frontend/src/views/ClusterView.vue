@@ -188,14 +188,20 @@
       <div v-show="tab === 'observe'" class="tab-pane">
         <section class="glass card">
           <div class="card-head">
-            <h2>成本统计（近 {{ statDays }} 天）</h2>
-            <div class="filters">
-              <select v-model="statDays" class="sel" @change="loadStats">
-                <option :value="1">1 天</option>
-                <option :value="7">7 天</option>
-                <option :value="30">30 天</option>
-              </select>
-            </div>
+            <h2>成本统计</h2>
+          </div>
+          <!-- 时间带：与功耗页/监控页同款控件（.time-bar 三处同步义务见 PowerTab 注释） -->
+          <div class="time-bar">
+            <span class="tb-label">时间范围</span>
+            <span class="win-switch mono">
+              <button v-for="p in SS_PRESETS" :key="p.k" :class="{ on: statWin === p.k && !statCustom }"
+                      @click="pickStatWin(p.k)">{{ p.label }}</button>
+              <button :class="{ on: !!statCustom }" @click="toggleStatCustom">自定义</button>
+            </span>
+            <el-date-picker v-if="statCustom" v-model="statCustom" type="datetimerange" size="small"
+                            range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
+                            :shortcuts="sShortcuts" @change="loadStats" />
+            <span class="dim mono tb-range">{{ statRangeText }}</span>
           </div>
           <div class="stat-cards">
             <div class="stat-card"><span class="sc-k">请求</span><b class="sc-v">{{ fmtNum(statSummary.requests) }}</b></div>
@@ -449,7 +455,7 @@ function usageOf(name) {
     const g = norm(r.group)
     return g === n || (n && g && (g.includes(n) || n.includes(g)))
   })
-  if (!s) return '近' + statDays.value + '天无调用'
+  if (!s) return '区间内无调用'
   return s.requests + ' 请求 · ' + fmtNum(s.tokens) + ' tok · ' + (s.cost > 0 ? '¥' + s.cost.toFixed(2) : '不计费')
 }
 // 模型总览：按模型聚合主机
@@ -485,7 +491,61 @@ const totalTokens = computed(() => keys.value.reduce((s, k) => s + (k.used_token
 const totalCost = computed(() => keys.value.reduce((s, k) => s + (k.used_cost || 0), 0))
 
 // ---- 观测：成本统计 ----
-const statDays = ref(30)
+const SS_PRESETS = [
+  { k: 'today', label: '今日' },
+  { k: 'yday', label: '昨日' },
+  { k: 'd1', label: '24h', s: 86400 },
+  { k: 'd7', label: '7d', s: 604800 },
+  { k: 'd30', label: '30d', s: 2592000 },
+]
+const statWin = ref('d30')
+const statCustom = ref(null)          // [startMs,endMs]：非空 = 自定义区间
+function statSecs() {                 // [start,end] epoch 秒
+  const now = Date.now()
+  if (statCustom.value && statCustom.value[0] && statCustom.value[1]) {
+    return [Math.floor(statCustom.value[0] / 1000), Math.floor(statCustom.value[1] / 1000)]
+  }
+  if (statWin.value === 'today') {
+    const d = new Date(); d.setHours(0, 0, 0, 0)
+    return [Math.floor(d.getTime() / 1000), Math.floor(now / 1000)]
+  }
+  if (statWin.value === 'yday') {
+    const e = new Date(); e.setHours(0, 0, 0, 0)
+    const st = new Date(e); st.setDate(st.getDate() - 1)
+    return [Math.floor(st.getTime() / 1000), Math.floor(e.getTime() / 1000)]
+  }
+  const pr = SS_PRESETS.find((x) => x.k === statWin.value) || SS_PRESETS[4]
+  return [Math.floor(now / 1000) - pr.s, Math.floor(now / 1000)]
+}
+function pickStatWin(k) { statCustom.value = null; statWin.value = k; loadStats() }
+function toggleStatCustom() {
+  if (statCustom.value) { statCustom.value = null; statWin.value = 'd30'; loadStats() }
+  else {
+    const now = Date.now()
+    statCustom.value = [now - 7 * 86400000, now]
+    statWin.value = ''
+    loadStats()
+  }
+}
+function fmtStatSec(ts) {
+  const d = new Date(ts * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+}
+const statRangeText = computed(() => {
+  const [st, en] = statSecs()
+  const span = en - st
+  const u = span >= 86400 ? (span / 86400).toFixed(1) + 'd' : Math.max(1, Math.round(span / 3600)) + 'h'
+  return fmtStatSec(st) + ' ~ ' + fmtStatSec(en) + ' · ' + u
+})
+const sShortcuts = [
+  { text: '最近24小时', value: () => { const e = new Date(); return [new Date(e - 86400000), e] } },
+  { text: '今日', value: () => { const d = new Date(); d.setHours(0, 0, 0, 0); return [d, new Date()] } },
+  { text: '昨日', value: () => { const e = new Date(); e.setHours(0, 0, 0, 0); const st = new Date(e); st.setDate(st.getDate() - 1); return [st, e] } },
+  { text: '最近7天', value: () => { const e = new Date(); return [new Date(e - 7 * 86400000), e] } },
+  { text: '最近30天', value: () => { const e = new Date(); return [new Date(e - 30 * 86400000), e] } },
+  { text: '本月', value: () => { const d = new Date(); return [new Date(d.getFullYear(), d.getMonth(), 1), new Date()] } },
+]
 const statsByKey = ref([])
 const statsByModel = ref([])
 const statsByDay = ref([])
@@ -495,11 +555,12 @@ let obsChart = null
 const statSummary = reactive({ requests: 0, tokens: 0, cost: 0, degraded: 0, errors: 0 })
 let statsLoaded = false
 async function loadStats() {
+  const [start, end] = statSecs()
   try {
     const [byKey, byModel, byDay] = await Promise.all([
-      api.gatewayStats({ group_by: 'key', days: statDays.value }),
-      api.gatewayStats({ group_by: 'model', days: statDays.value }),
-      api.gatewayStats({ group_by: 'day', days: statDays.value }),
+      api.gatewayStats({ group_by: 'key', start, end }),
+      api.gatewayStats({ group_by: 'model', start, end }),
+      api.gatewayStats({ group_by: 'day', start, end }),
     ])
     statsByKey.value = byKey.stats || []
     statsByModel.value = byModel.stats || []
@@ -527,12 +588,14 @@ async function renderObs() {
   if (!obsEd) obsEd = await import('../theme/echarts-dark')
   if (obsChart && obsChart.getDom() !== el) { obsChart.dispose(); obsChart = null }
   if (!obsChart || obsChart.isDisposed()) obsChart = obsEd.initChart(el)
-  const days = statDays.value
   const map = {}
   for (const r of statsByDay.value) map[r.day] = r
   const labels = [], toks = [], costs = [], reqs = []
-  const base = Math.floor(Date.now() / 86400000)
-  for (let g = base - days + 1; g <= base; g++) {
+  const [st, en] = statSecs()
+  let g0 = Math.floor(st / 86400)
+  const g1 = Math.floor(en / 86400)
+  if (g1 - g0 > 119) g0 = g1 - 119   // 极端区间截尾，标签不糊
+  for (let g = g0; g <= g1; g++) {
     const key = new Date(g * 86400000).toISOString().slice(0, 10)
     const r = map[key]
     labels.push(key.slice(5))
@@ -971,6 +1034,30 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 .sc-foot { font-size: 11px; color: var(--text-faint); margin-top: 2px; }
 .sc-url { font-size: 16px; word-break: break-all; font-weight: 500; letter-spacing: 0; }
 .sc-host { font-size: 18px; }
+/* 观测页时间带：与功耗页同款控件（卡内不 sticky）。.time-bar 样式三处副本同步义务见 PowerTab */
+.time-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 14px; padding: 8px 12px;
+  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
+}
+.tb-label { font-size: 12px; color: var(--text-dim); font-weight: 600; }
+.tb-range { margin-left: auto; font-size: 11px; }
+.win-switch { display: inline-flex; gap: 4px; margin-left: 0; }
+.win-switch button {
+  background: transparent;
+  border: 1px solid var(--card-border);
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 2px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.win-switch button.on {
+  color: var(--cyan);
+  border-color: rgba(0, 229, 255, 0.5);
+  background: rgba(0, 229, 255, 0.08);
+}
+.time-bar :deep(.el-date-editor--datetimerange) { width: 300px; }
 .stat-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
 /* Key 详情 */
 .kd { display: flex; flex-direction: column; gap: 18px; }
