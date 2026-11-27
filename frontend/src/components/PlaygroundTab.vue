@@ -58,9 +58,11 @@
         <div class="pg-empty-sub">流式回复，自动统计 TTFT / tokens/s / 总耗时；支持图片（需模型带 mmproj）</div>
       </div>
       <div v-for="(m, i) in chat" :key="i" class="pg-msg" :class="m.role">
-        <div class="pg-role">
-          <span class="pg-role-name">{{ m.role === 'user' ? '你' : (m.model || modelFileName) }}</span>
-          <button v-if="m.role === 'assistant' && m.content" class="pg-copybtn" type="button"
+        <!-- 用户侧不再挂「你」标签：孤字贴列缘像个乱码杂讯（用户截图问「这啥啊」）；
+             气泡本身靠右+青色已自明。标签仅保留助手侧（模型名+复制） -->
+        <div class="pg-role" v-if="m.role === 'assistant'">
+          <span class="pg-role-name">{{ m.model || modelFileName }}</span>
+          <button v-if="m.content" class="pg-copybtn" type="button"
                   title="复制这条回复" @click="copyMessage(m)">
             <el-icon><CopyDocument /></el-icon>复制
           </button>
@@ -131,7 +133,8 @@
           </div>
           <el-button size="small" text @click="resetParams">重置</el-button>
         </div>
-        <el-input ref="taRef" v-model="input" type="textarea" :rows="1" resize="vertical"
+        <!-- resize=none：原生拖拽角标是杂讯（用户「这也是啥」）；高度已由 taRef 自动伸缩 -->
+        <el-input ref="taRef" v-model="input" type="textarea" :rows="1" resize="none"
           class="pg-ta"
           placeholder="发送消息（Enter 发送，Shift+Enter 换行；可添加/粘贴图片）"
           @keydown.enter.exact.prevent="send" @paste="onPaste" />
@@ -554,20 +557,14 @@ async function onPaste(e) {
   await addImageFiles(files)
 }
 
-// ---------------- 输入框高度：默认随内容自适应，手动拉伸后以用户为准 ----------------
-let userResized = false
+// ---------------- 输入框高度：随内容自适应（resize=none 后无手动拉伸分支） ----------------
 function autoGrow() {
-  if (userResized) return
   const ta = taRef.value && taRef.value.textarea
   if (!ta) return
     ta.style.height = 'auto'
     ta.style.height = Math.min(Math.max(ta.scrollHeight, 24), 240) + 'px'
 }
 watch(input, autoGrow)
-function bindTaResize() {
-  const ta = taRef.value && taRef.value.textarea
-  if (ta) ta.addEventListener('resize', () => { userResized = true })
-}
 
 // ---------------- 聊天 ----------------
 async function loadInfo() {
@@ -863,7 +860,6 @@ function onStressBeforeClose(done) {
 onMounted(() => {
   loadStore()
   autoGrow()
-  bindTaResize()
   nextTick(() => { measureChat(); observeChatSiblings() })
   window.addEventListener('resize', measureChat)
 })
