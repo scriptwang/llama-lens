@@ -366,14 +366,7 @@
         </div>
 
         <div class="nr-chart-title">{{ prData.granularity === 'day' ? '每日能耗' : '每小时能耗' }}（{{ prWinText }} · Wh，悬停看数值）</div>
-        <div class="nr-cols">
-          <div class="nr-col" v-for="b in prBuckets" :key="b.ts"
-               :title="prBucketLbl(b) + ' · ' + (b.n ? b.wh.toFixed(1) + ' Wh' : '无采样')">
-            <span class="nr-col-v mono" v-if="b.n">{{ b.wh >= 100 ? Math.round(b.wh) : b.wh.toFixed(0) }}</span>
-            <div class="nr-col-bar" :class="{ hole: !b.n }" :style="b.n ? { height: (b.wh / prMax * 100) + '%' } : {}"></div>
-            <span class="nr-col-x mono">{{ prTick(b) }}</span>
-          </div>
-        </div>
+        <div ref="hourEc" class="nr-ec"></div>
 
         <div class="nr-chart-title" v-if="prData.events && prData.events.length">区间功耗事件</div>
         <div class="nr-events" v-if="prData.events && prData.events.length">
@@ -679,6 +672,7 @@ async function renderTl() {
   if (!el || !tlRaw.value.length || !tlWin.value) return
   if (!el.clientWidth) return                  // 面板 v-show 隐藏时不init，量出来是 0
   if (!tlEd) tlEd = await import('../theme/echarts-dark')
+  if (tlChart && tlChart.getDom() !== el) { tlChart.dispose(); tlChart = null }  // v-if 重建容器后旧实例挂在死 DOM 上
   if (!tlChart || tlChart.isDisposed()) tlChart = tlEd.initChart(el)
   const b = tlWin.value
   // 按 泳道+形状+色 聚成 series：同型事件共享点形，tooltip 逐点带原始明细
@@ -720,8 +714,11 @@ async function renderTl() {
   opt.xAxis.axisLabel = { ...opt.xAxis.axisLabel, hideOverlap: true, formatter: null }
   tlChart.setOption({ ...opt, series }, { notMerge: true })
 }
-function resizeTl() { if (tlChart && !tlChart.isDisposed()) tlChart.resize() }
-watch(themeState, () => { renderTl() })   // 主题换色：canvas 里的色要重解析
+function resizeTl() {
+  if (tlChart && !tlChart.isDisposed()) tlChart.resize()
+  if (hourChart && !hourChart.isDisposed()) hourChart.resize()
+}
+watch(themeState, () => { renderTl(); renderHourly() })   // 主题换色：canvas 里的色要重解析
 
 // ---- 功耗分析区块：区间由顶部时间带统一选定，这里只持有 /range 结果 ----
 const prData = ref(null)         // GET /range 返回（stats + buckets + events）
@@ -1235,6 +1232,7 @@ async function loadRange() {
     const d = await api.powerRange(props.hostId, b[0], b[1])
     prData.value = d
     prWin.value = d.window
+    await nextTick(renderHourly)   // v-if 挂载后才有容器
   } catch (e) {
     prData.value = null
     prWin.value = null
@@ -1245,21 +1243,46 @@ async function loadRange() {
 }
 
 const prBuckets = computed(() => (prData.value && prData.value.buckets) || [])
-const prMax = computed(() => Math.max(1, ...prBuckets.value.map(b => b.wh)))
 const prOffline = computed(() => {
   if (!prData.value || !prWin.value) return 0
   return Math.max(0, prWin.value[1] - prWin.value[0] - (prData.value.online_sec || 0))
 })
-// x 轴最多 ~16 个刻度，桶多则抽稀（柱子本身每个都在，tooltip 全覆盖）
-const prTickEvery = computed(() => Math.max(1, Math.ceil(prBuckets.value.length / 16)))
-function prTick(b) {
-  const i = prBuckets.value.indexOf(b)
-  if (i % prTickEvery.value) return ''
-  const d = new Date(b.ts * 1000)
-  if (prData.value && prData.value.granularity === 'day') {
-    return (d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
-  }
-  return String(d.getHours()).padStart(2, '0')
+// 每小时/每日能耗柱：ECharts bar（无采样桶=null，自然留白，不再画虚线洞——用户「高低错落」）
+const hourEc = ref(null)
+let hourChart = null
+async function renderHourly() {
+  const el = hourEc.value
+  if (!el || !prData.value || !prBuckets.value.length) return
+  if (!el.clientWidth) return                    // 面板隐藏时量为 0，不 init
+  if (!tlEd) tlEd = await import('../theme/echarts-dark')
+  if (hourChart && hourChart.getDom() !== el) { hourChart.dispose(); hourChart = null }
+  if (!hourChart || hourChart.isDisposed()) hourChart = tlEd.initChart(el)
+  const isDay = prData.value.granularity === 'day'
+  const labels = prBuckets.value.map(b => {
+    const d = new Date(b.ts * 1000)
+    return isDay ? (d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
+                 : String(d.getHours()).padStart(2, '0')
+  })
+  const data = prBuckets.value.map(b => (b.n ? +b.wh.toFixed(1) : null))
+  const opt = tlEd.baseOption()
+  opt.grid = { left: 44, right: 12, top: 24, bottom: 24 }
+  opt.tooltip = { ...opt.tooltip, trigger: 'axis', axisPointer: { type: 'shadow' },
+    formatter: (ps) => {
+      const p = ps && ps[0]
+      const b = p && prBuckets.value[p.dataIndex]
+      if (!b) return ''
+      return prBucketLbl(b) + ' · ' + (b.n ? b.wh.toFixed(1) + ' Wh' : '无采样')
+    } }
+  opt.xAxis = { ...opt.xAxis, type: 'category', data: labels, boundaryGap: true,
+    // baseOption 的 axisLabel.formatter 是给时间轴用的，category 轴必须显式清掉
+    axisLabel: { ...opt.xAxis.axisLabel, formatter: null, hideOverlap: true },
+    splitLine: { show: false } }
+  opt.yAxis = { ...opt.yAxis, axisLabel: { ...opt.yAxis.axisLabel, fontSize: 10 } }
+  opt.series = [{ type: 'bar', data, barMaxWidth: 34,
+    itemStyle: { color: cssVar('--cyan'), opacity: 0.8, borderRadius: [3, 3, 0, 0] },
+    label: { show: true, position: 'top', color: cssVar('--text-faint'), fontSize: 10,
+      formatter: (p) => (p.value == null ? '' : (p.value >= 100 ? Math.round(p.value) : Math.round(p.value * 10) / 10)) } }]
+  hourChart.setOption(opt, { notMerge: true })
 }
 function prBucketLbl(b) {
   const p = (n) => String(n).padStart(2, '0')
@@ -1325,6 +1348,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', resizeTl)
   if (tlChart && !tlChart.isDisposed()) { tlChart.dispose(); tlChart = null }
+  if (hourChart && !hourChart.isDisposed()) { hourChart.dispose(); hourChart = null }
   stopPolling()
   // 拖动窗口时监听挂在 window 上，卸载必须摘掉，否则切走 Tab 还在改 policy
   window.removeEventListener('pointermove', onWinMove)
@@ -1581,13 +1605,8 @@ onBeforeUnmount(() => {
 .nr-legend .dot.busy { background: var(--amber); }
 .nr-legend .dot.off { background: var(--text-faint); }
 .nr-chart-title { font-size: 12px; color: var(--text-dim); letter-spacing: 1px; }
-/* 每小时能耗竖柱：纯 CSS 13 根立条（无采样桶=虚线洞，不依赖 echarts） */
-.nr-cols { display: flex; align-items: stretch; gap: 6px; height: 168px; }
-.nr-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 3px; min-width: 0; }
-.nr-col-v { font-size: 10px; color: var(--text-faint); }
-.nr-col-bar { width: 100%; max-width: 40px; background: var(--cyan); opacity: 0.8; border-radius: 3px 3px 0 0; min-height: 3px; }
-.nr-col-bar.hole { background: transparent; border: 1px dashed var(--text-faint); opacity: 0.35; min-height: 16px; border-bottom: none; }
-.nr-col-x { font-size: 10px; color: var(--text-dim); padding-top: 4px; border-top: 1px solid var(--card-border); width: 100%; text-align: center; }
+/* 每小时/每日能耗柱：ECharts（容器定高，canvas 自适应宽度） */
+.nr-ec { width: 100%; height: 200px; margin: 2px 0 8px; }
 .nr-events { display: flex; flex-direction: column; gap: 6px; }
 .nr-ev { display: flex; align-items: baseline; gap: 10px; font-size: 12px; color: var(--text-dim); }
 .nr-ev-t {
