@@ -123,7 +123,7 @@
 /* 分组分隔线：Element Plus 默认给标题铺一层 --el-bg-color（白色底），
    在本主题的深色对话框上表现为文字后面一块黑补丁（2026-11-10 用户：「排版怎么乱七八糟的」）。
    改成透明 + 次要文字色，标题只靠那条线定位。 */
-.el-divider { margin: 18px 0 12px; border-top-color: var(--lc-border); }
+.el-divider { margin: 22px 0 16px; border-top-color: var(--lc-border); }
 .el-divider__text {
   background: transparent;
   border: none;

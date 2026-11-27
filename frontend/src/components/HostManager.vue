@@ -31,7 +31,7 @@
     <el-empty v-if="!hosts.length" description="暂无主机，点击右上角「新建主机」添加" />
     <div class="tip">提示：凭证以 Fernet 加密存储于本地 SQLite，接口永不回传明文。浏览路径是全站文件选择器（新建服务 / 可视化配置等）的快捷目录来源（逗号分隔，如 /share,/models；填 / 可浏览全部目录）。</div>
 
-    <el-dialog v-model="showEdit" title="编辑主机" width="480px" append-to-body :teleported="false">
+    <el-dialog v-model="showEdit" title="编辑主机" width="560px" append-to-body :teleported="false">
       <el-form label-position="top">
         <div class="form-grid">
           <el-form-item label="主机">
@@ -134,7 +134,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="showCreate" title="新建主机" width="480px" append-to-body :teleported="false">
+    <el-dialog v-model="showCreate" title="新建主机" width="560px" append-to-body :teleported="false">
       <el-form label-position="top">
         <div class="form-grid">
           <el-form-item label="别名">
@@ -413,8 +413,8 @@ async function submitCreate() {
 .hint {
   color: var(--lc-text-secondary);
   font-size: 12px;
-  line-height: 1.5;
-  margin: -10px 0 12px;
+  line-height: 1.6;
+  margin: 2px 0 14px;
 }
 .detect-result b { color: var(--lc-text); }
 .etype-row { display: flex; gap: 8px; width: 100%; align-items: center; }
