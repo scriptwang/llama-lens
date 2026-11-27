@@ -1,5 +1,5 @@
 <template>
-  <div class="tab-pane pg" :class="{ tall: pgTall }" :style="{ '--pg-w': pgWidthStyle }">
+  <div class="tab-pane pg" :class="{ tall: pgTall }" :style="{ '--pg-w': pgWidthStyle, '--pg-half': pgHalfStyle }">
     <!-- Endpoint 信息卡 -->
     <div class="pg-endpoint">
       <span class="pg-dot" :class="info.online ? 'on' : 'off'"></span>
@@ -11,17 +11,17 @@
       <span v-if="info.model" class="pg-model">模型：{{ info.model }}</span>
       <span v-if="!info.online" class="pg-offline">{{ info.engine_display || '引擎' }} 离线，聊天与压测不可用</span>
       <span v-else-if="info.engine_display" class="pg-engine">{{ info.engine_display }}</span>
-      <!-- 聊天栏宽度：窄屏别挤、宽屏别散（用户反馈「也没办法调整宽度啥的」） -->
-      <span class="pg-wseg" role="group" aria-label="聊天栏宽度">
-        <span class="pg-wseg-label">宽度</span>
-        <button v-for="w in WIDTH_OPTIONS" :key="w.v" type="button"
-                :class="{ on: pgWidth === w.v }" :title="w.tip" @click="setWidth(w.v)">{{ w.t }}</button>
-      </span>
+      <!-- 聊天栏宽度改两侧手柄拖动自由调（用户「不是这么去点，应该是自由两边拖动」）；双击手柄回默认 768 -->
     </div>
 
     <!-- 聊天区 -->
     <div class="pg-chatwrap">
     <div class="pg-main">
+    <!-- 自由拖宽手柄：贴在聊天列左右缘，pointer 拖动即时跟随；双击=回默认 768 -->
+    <div class="pg-resize pg-resize-l" :style="{ left: 'calc(50% - var(--pg-half, 384px) - 4px)' }"
+         title="拖动自由调整聊天栏宽度（双击=默认 768）" @pointerdown="startDragW('left', $event)" @dblclick="resetWidth()"></div>
+    <div class="pg-resize pg-resize-r" :style="{ right: 'calc(50% - var(--pg-half, 384px) - 4px)' }"
+         title="拖动自由调整聊天栏宽度（双击=默认 768）" @pointerdown="startDragW('right', $event)" @dblclick="resetWidth()"></div>
     <!-- 会话工具栏：左=当前会话标题，右=操作按钮（横向排列，与聊天列 768px 对齐） -->
     <div class="pg-toolbar">
       <span class="pg-toolbar-title" :title="curTitle">{{ curTitle }}</span>
@@ -269,27 +269,61 @@ function resetParams() {
 // 参数面板：默认收起（GPT 风格输入卡片），底部栏齿轮按钮展开
 const paramsOpen = ref(false)
 
-// ---------------- 版式：聊天栏宽度 + 聊天区高度（全局偏好，持久化） ----------------
-const WIDTH_OPTIONS = [
-  { v: 640, t: '窄', tip: '640px：读长文本最舒服' },
-  { v: 768, t: '标准', tip: '768px：默认，GPT 风格窄栏' },
-  { v: 1024, t: '宽', tip: '1024px：表格/代码多时更舒展' },
-  { v: 0, t: '满', tip: '满宽：跟着窗口铺满，不设上限' },
-]
+// ---------------- 版式：聊天栏宽度（两侧手柄自由拖动）+ 聊天区高度（全局偏好，持久化） ----------------
+// 存值：0=满宽；其余=任意 px（≥480）。旧版四档按钮已撤（用户「不是这么去点，应该是自由两边拖动」），
+// 旧存档值恰为 640/768/1024/0，天然兼容新校验。
 const WKEY = 'llamalens.pg.width'
 const TKEY = 'llamalens.pg.tall'
-const pgWidth = ref(768)
+const MINW = 480
+const DEF_W = 768
+const okW = (v) => v === 0 || (Number.isFinite(v) && v >= MINW)
+const pgWidth = ref(DEF_W)
 try {
   const saved = parseInt(prefGet(WKEY, ''), 10)
-  if (!Number.isNaN(saved) && WIDTH_OPTIONS.some((w) => w.v === saved)) pgWidth.value = saved
+  if (okW(saved)) pgWidth.value = saved
 } catch { /* 忽略损坏的偏好 */ }
-function setWidth(v) { pgWidth.value = v; prefSet(WKEY, String(v)) }
 loadPrefs().then(() => {
   const v = parseInt(prefGet(WKEY, ''), 10)
-  if (!Number.isNaN(v) && WIDTH_OPTIONS.some((w) => w.v === v) && v !== pgWidth.value) pgWidth.value = v
+  if (okW(v) && v !== pgWidth.value) pgWidth.value = v
 })
 // 0 = 满宽：CSS 里 max-width: none 是合法值，直接交给 var
 const pgWidthStyle = computed(() => (pgWidth.value > 0 ? pgWidth.value + 'px' : 'none'))
+// 手柄位置=列半宽；满宽时贴框缘
+const pgHalfStyle = computed(() => (pgWidth.value > 0 ? pgWidth.value / 2 + 'px' : 'calc(50% - 14px)'))
+function resetWidth() {
+  pgWidth.value = DEF_W
+  prefSet(WKEY, String(DEF_W))
+  nextTick(measureChat)
+}
+function startDragW(side, ev) {
+  const box = chatBox.value
+  const main = box && box.parentElement
+  if (!main) return
+  ev.preventDefault()
+  const avail = main.clientWidth
+  const startW = pgWidth.value > 0 ? pgWidth.value : avail
+  const startX = ev.clientX
+  const sign = side === 'right' ? 1 : -1
+  document.body.style.userSelect = 'none'
+  const move = (e) => {
+    // 居中对称缩放：拖哪侧哪侧 1:1 跟随光标（列缘移动量=Δx）
+    let w = startW + 2 * (e.clientX - startX) * sign
+    if (w < MINW) w = MINW
+    if (w >= avail) w = 0
+    if (w !== pgWidth.value) pgWidth.value = w
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', up)
+    document.body.style.userSelect = ''
+    prefSet(WKEY, String(pgWidth.value))
+    nextTick(measureChat)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
+}
 
 const pgTall = ref(prefGet(TKEY, '') === '1')
 loadPrefs().then(() => { const v = prefGet(TKEY, ''); if (v !== '' && (v === '1') !== pgTall.value) pgTall.value = v === '1' })
@@ -863,19 +897,20 @@ watch([() => props.active, pgWidth, paramsOpen], () => nextTick(() => { measureC
 .pg-offline { color: var(--red); font-size: 12px; }
 .pg-engine { color: var(--text3, #888); font-size: 12px; }
 /* 宽度分段控件：贴在端点条右侧，别占第二行 */
-.pg-wseg {
-  margin-left: auto; display: inline-flex; align-items: center; gap: 2px;
-  padding: 2px; border: 1px solid var(--card-border); border-radius: 7px; background: var(--bg);
+/* 自由拖宽手柄：贴在聊天列左右缘，细竖条 hover 提亮，cursor 横向resize */
+.pg-resize {
+  position: absolute; top: 44px; bottom: 8px; width: 8px; z-index: 4;
+  cursor: col-resize; touch-action: none; border-radius: 4px;
+  background: transparent; transition: background 0.15s;
 }
-.pg-wseg-label { font-size: 11px; color: var(--text-faint); padding: 0 4px; }
-.pg-wseg button {
-  border: none; background: transparent; color: var(--text-dim);
-  font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 5px; cursor: pointer;
+.pg-resize::before {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; border-radius: 2px;
+  background: color-mix(in srgb, var(--text-dim) 35%, transparent); transition: background 0.15s;
 }
-.pg-wseg button:hover { color: var(--text); }
-.pg-wseg button.on { background: color-mix(in srgb, var(--cyan) 18%, transparent); color: var(--cyan); }
+.pg-resize:hover::before, .pg-resize:active::before { background: var(--cyan); }
+.pg-resize:hover { background: color-mix(in srgb, var(--cyan) 8%, transparent); }
 .pg-chatwrap { display: flex; gap: 12px; align-items: stretch; flex: 1; }
-.pg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.pg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; position: relative; }
 .pg-chat {
   min-width: 0;
   min-height: 320px;
