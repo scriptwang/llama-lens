@@ -35,6 +35,24 @@
             <span class="citem" :class="ok(h.details.sess_ok)"><i></i>无真人会话</span>
             <span class="citem err" v-if="h.details.gpu_error"><i></i>GPU 读数异常（按繁忙处理）</span>
           </div>
+          <!-- 功耗构成：把估算式拆到脸上。公式与后端 estimate_w 逐字一致
+               （base + 空闲→满载线性 CPU 模型 + Σ GPU 实测），参数就是本页主机级配置 -->
+          <div class="pw-comp" v-if="comp && compTotal > 0">
+            <div class="pw-comp-head">
+              <span class="dim">功耗构成</span>
+              <span class="dim">合计 <b class="mono">{{ compTotal.toFixed(1) }} W</b></span>
+            </div>
+            <div class="pw-comp-bar">
+              <i class="s-base" :style="{ flex: comp.base || 0.001 }" :title="'底耗 base ' + comp.base + ' W'"></i>
+              <i class="s-cpu" :style="{ flex: comp.cpu || 0.001 }" :title="'CPU 模型 ' + comp.cpu.toFixed(1) + ' W（空闲 ' + cfg.cpu_idle_w + ' → 满载 ' + cfg.cpu_max_w + ' W 线性）'"></i>
+              <i class="s-gpu" :style="{ flex: comp.gpu || 0.001 }" :title="'GPU 实测合计 ' + comp.gpu + ' W（nvidia-smi 即时）'"></i>
+            </div>
+            <div class="pw-comp-legend">
+              <span><i class="dot base"></i>底耗 <b class="mono">{{ comp.base }} W</b></span>
+              <span><i class="dot cpu"></i>CPU 模型 <b class="mono">{{ comp.cpu.toFixed(1) }} W</b></span>
+              <span><i class="dot gpu"></i>GPU 实测 <b class="mono">{{ comp.gpu }} W</b></span>
+            </div>
+          </div>
           <div class="hrow" v-if="h.idle_since">
             <span class="dim">空闲中</span>
             <b class="mono">{{ idleLeft() }}</b>
@@ -933,6 +951,16 @@ function actionText(a) {
   }[a] || a
 }
 function ok(v) { return v ? 'y' : 'n' }
+
+// 功耗构成分解：与后端 power/estimator.py estimate_w 同一公式——
+// base + (cpu_idle_w + pct/100 × max(0, cpu_max_w-cpu_idle_w)) + Σ GPU 实测
+const comp = computed(() => {
+  if (h.est_w == null) return null
+  const pct = h.details && h.details.cpu_pct != null ? h.details.cpu_pct : 0
+  const cpu = cfg.cpu_idle_w + (pct / 100) * Math.max(0, cfg.cpu_max_w - cfg.cpu_idle_w)
+  return { base: cfg.base_w, cpu: Math.round(cpu * 10) / 10, gpu: h.gpu_total_w ?? 0 }
+})
+const compTotal = computed(() => comp.value ? comp.value.base + comp.value.cpu + comp.value.gpu : 0)
 function fmtPct(v) { return v == null ? '—' : v.toFixed(1) + '%' }
 function ts(t) {
   if (!t) return '—'
@@ -1336,6 +1364,21 @@ onBeforeUnmount(() => {
 .hrow { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text-dim); }
 .hrow b { color: var(--text); }
 .cond { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 功耗构成条：左列留白的填充物——拆解式与顶部估算式同口径 */
+.pw-comp { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.pw-comp-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; }
+.pw-comp-head b { color: var(--text); font-size: 12px; }
+.pw-comp-bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--inset-bg); }
+.pw-comp-bar i { min-width: 2px; }
+.pw-comp-bar .s-base { background: var(--text-faint); opacity: 0.55; }
+.pw-comp-bar .s-cpu { background: var(--amber); opacity: 0.8; }
+.pw-comp-bar .s-gpu { background: var(--green); opacity: 0.75; }
+.pw-comp-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: var(--text-dim); }
+.pw-comp-legend b { color: var(--text); font-weight: 500; }
+.pw-comp-legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.pw-comp-legend .dot.base { background: var(--text-faint); opacity: 0.7; }
+.pw-comp-legend .dot.cpu { background: var(--amber); }
+.pw-comp-legend .dot.gpu { background: var(--green); }
 .citem {
   display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
   border: 1px solid var(--card-border); border-radius: 10px; padding: 2px 9px; color: var(--text-dim);
