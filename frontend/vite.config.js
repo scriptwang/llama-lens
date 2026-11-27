@@ -52,7 +52,11 @@ export default defineConfig({
       // uvicorn --host 0.0.0.0 只听 IPv4，写死免歧义（防御性；2026-11-20 的 5173 白屏
       // 根因实为 FilePanel TDZ 崩溃，与代理无关，勿再往 proxy 上找）。
       '/api': { target: 'http://127.0.0.1:8000', ws: true },
-      '/ws': { target: 'ws://127.0.0.1:8000', ws: true }
+      '/ws': { target: 'ws://127.0.0.1:8000', ws: true },
+      // 网关数据面是裸 /v1/*（前端同源 fetch，不经 api.js）：不在代理表里时
+      // Vite 把 SPA index.html 当 200 吐回来 → 「Unexpected token '<' … not valid JSON」。
+      // 实测 2026-11-27：:8000 正常 401/JSON，:5173 同请求拿回 text/html。
+      '/v1': { target: 'http://127.0.0.1:8000', ws: true }
     }
   },
   build: {
