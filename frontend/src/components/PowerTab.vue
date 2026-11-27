@@ -81,7 +81,7 @@
             <span class="dim">{{ tLabel }}</span>
             <span class="dim mono" v-if="tier">数据层 {{ tier }}</span>
           </div>
-          <TrendChart title="功耗趋势" unit="W" :series="series" :span="win" :height="170" />
+          <TrendChart title="功耗趋势" unit="W" :series="series" :span="win" :height="chartH" />
         </div>
       </div>
 
@@ -580,6 +580,8 @@ const nowLocal = ref('—')
 const nowFrac = ref(0)          // 当前时刻在 24 小时轴上的位置
 const sch = ref(null)
 const win = ref(3600)
+// 图高随区间：今日/昨日/多天档 15~30 小时挤在 170px 里像条虫（用户「这一坨变大啊」）
+const chartH = computed(() => win.value > 6 * 3600 ? 280 : 170)
 const series = ref([])
 const tier = ref('')
 const actions = ref([])
@@ -1380,7 +1382,7 @@ onBeforeUnmount(() => {
 .pw-comp { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
 .pw-form { font-size: 11px; color: var(--text-dim); }
 .pw-form b { color: var(--text); font-weight: 500; }
-.pw-strip { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--inset-bg); }
+.pw-strip { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--inset-bg); max-width: 190px; }
 .pw-strip i { min-width: 2px; }
 .pw-strip .s-base { background: var(--text-faint); opacity: 0.5; }
 .pw-strip .s-cpu { background: var(--amber); opacity: 0.7; }
