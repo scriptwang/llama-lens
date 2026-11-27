@@ -524,7 +524,11 @@ function toggleTCustom() {
 function pickTCustom() {
   if (tCustom.value && tCustom.value[0] != null && tCustom.value[1] != null) reloadTime()
 }
-function reloadTime() { loadHistory(); loadRange(); loadTl() }
+function reloadTime() {
+  loadHistory(); loadRange(); loadTl()
+  audPage.value = 1   // 换区间=换结果集，翻到第 3 页的旧页码不该带过去
+  loadActions()
+}
 
 // 常见需求一键设窗（全天用 24:00 作为止点，否则 HH:MM 表达不了整天）。
 // 标签要短：它们现在挤在时间轴标题行里，长标签会把窗口读数挤下去
@@ -603,8 +607,10 @@ const audOffset = computed(() => (audPage.value - 1) * audLimit.value)
 
 async function loadActions() {
   try {
+    const b = tBoundsNow()
     const r = await api.powerActions({
-      mid: props.hostId, limit: audLimit.value, offset: audOffset.value
+      mid: props.hostId, limit: audLimit.value, offset: audOffset.value,
+      start: b[0], end: b[1]
     })
     actions.value = r.rows || []
     audTotal.value = r.total || 0
@@ -620,7 +626,8 @@ function gotoAudPage(p) {
   loadActions()
 }
 
-watch([audLimit, () => props.hostId], () => {
+watch(audLimit, () => {
+  // hostId 的页码复位由 reloadTime 管（换主机=换区间语义），这里只管每页条数
   audPage.value = 1
   loadActions()
 })
@@ -660,9 +667,9 @@ const tlWin = ref(null)          // 装载时锁定的 [w0,w1]（秒）：轴与
 
 async function loadTl() {
   try {
-    const r = await api.powerActions({ mid: props.hostId, limit: TL_LIMIT })
     const b = tBoundsNow()
     tlWin.value = b
+    const r = await api.powerActions({ mid: props.hostId, limit: TL_LIMIT, start: b[0], end: b[1] })
     tlRaw.value = (r.rows || []).filter(a => a.ts >= b[0] && a.ts <= b[1])
     tlTrunc.value = (r.rows || []).length >= TL_LIMIT
   } catch (e) { tlRaw.value = []; tlTrunc.value = false }

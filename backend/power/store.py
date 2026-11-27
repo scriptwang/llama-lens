@@ -381,17 +381,27 @@ class PowerStore:
         return [dict(r) for r in rows]
 
     def page_actions(self, mid: Optional[str] = None, limit: int = 25,
-                     offset: int = 0) -> Dict[str, Any]:
-        """审计日志分页：mid 为空 = 全部主机。
+                     offset: int = 0,
+                     start: Optional[int] = None, end: Optional[int] = None) -> Dict[str, Any]:
+        """审计日志分页：mid 为空 = 全部主机；start/end（epoch 秒）按时间区间过滤，
+        与功耗页顶部统一时间带同源。
 
         返回 ``{rows, total, limit, offset}``。老接口 list_actions 留着不动，
         因为功耗概览/报告还要用它取最近若干条。
         """
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
-        where, args = ("", [])  # type: ignore[var-annotated]
+        conds, args = [], []
         if mid:
-            where, args = "WHERE mid=?", [mid]
+            conds.append("mid=?")
+            args.append(mid)
+        if start is not None:
+            conds.append("ts>=?")
+            args.append(int(start))
+        if end is not None:
+            conds.append("ts<=?")
+            args.append(int(end))
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
         with self._lock:
             total = self._conn.execute(
                 "SELECT COUNT(*) FROM power_actions %s" % where, args).fetchone()[0]

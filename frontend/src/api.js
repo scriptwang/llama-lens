@@ -107,6 +107,8 @@ export const api = {
     if (opts.mid) q.set('mid', opts.mid)
     q.set('limit', String(opts.limit || 25))
     if (opts.offset) q.set('offset', String(opts.offset))
+    if (opts.start != null) q.set('start', String(opts.start))
+    if (opts.end != null) q.set('end', String(opts.end))
     return request('GET', `/api/power/actions?${q.toString()}`)
   },
 }

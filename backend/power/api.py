@@ -530,13 +530,19 @@ async def list_power_actions(request: Request,
                              mid: Optional[str] = Query(default=None, max_length=64),
                              limit: int = Query(default=25, ge=1, le=200),
                              offset: int = Query(default=0, ge=0),
+                             start: Optional[int] = Query(default=None),
+                             end: Optional[int] = Query(default=None),
                              user: str = Depends(get_current_user)):
-    """功耗审计分页。mid 为空 = 全部主机；返回 {rows, total, limit, offset}。
+    """功耗审计分页。mid 为空 = 全部主机；start/end（epoch 秒）= 时间区间过滤
+    （功耗页顶部统一时间带）；返回 {rows, total, limit, offset}。
 
     以前是「一次性拉 100 条全局记录，前端再按主机过滤」，结果某台主机刷屏时
     这台主机的历史直接看不见（2026-11-09 用户反馈「这个日志你搞一个分页啊」）。
     """
-    return _pstore(request).page_actions(mid=mid, limit=limit, offset=offset)
+    if start is not None and end is not None and end < start:
+        start, end = end, start
+    return _pstore(request).page_actions(mid=mid, limit=limit, offset=offset,
+                                         start=start, end=end)
 
 
 # ----------------------------------------------------------------------
