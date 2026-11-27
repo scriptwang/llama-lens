@@ -1,7 +1,8 @@
-// 模块化引入：只注册实际用到的 line/gauge 图表与组件（全量包 ~1.2MB → 按需 ~400KB）。
-// 本文件仅被 TrendChart / GaugeCard 动态 import()，故 echarts 整体成为懒加载 chunk，不进首屏 vendor。
+// 模块化引入：只注册实际用到的 line/gauge/bar/scatter 图表与组件（全量包 ~1.2MB → 按需 ~400KB）。
+// 本文件仅被 TrendChart / GaugeCard / PowerTab 审计时间轴动态 import()，
+// 故 echarts 整体成为懒加载 chunk，不进首屏 vendor。
 import * as echarts from 'echarts/core'
-import { LineChart, GaugeChart, BarChart } from 'echarts/charts'
+import { LineChart, GaugeChart, BarChart, ScatterChart } from 'echarts/charts'
 import {
   GridComponent,
   TooltipComponent,
@@ -15,6 +16,7 @@ echarts.use([
   LineChart,
   GaugeChart,
   BarChart,
+  ScatterChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,

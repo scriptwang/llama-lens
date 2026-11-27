@@ -398,10 +398,11 @@
         <span class="dim">空闲开始 / 中断 / 动作 / 唤醒 / 报告</span>
       </div>
       <!-- 时间轴泳道：啥时候干了啥，一眼看完；明细仍在下表。
-           类名刻意用 audtl-*：.tl/.tl-* 已被本组件的 24 小时窗口刷子占（同名会把 SVG 塞进 30px 高的 flex 带） -->
-      <div class="audtl" v-if="tlEvents.length" ref="tlBox">
+           画布=ECharts scatter（用户「别自己画」）：刻度/tooltip/主题跟随图表层。
+           类名仍用 audtl-*：.tl/.tl-* 已被本组件的 24 小时窗口刷子占 -->
+      <div class="audtl" v-if="tlRaw.length">
         <div class="audtl-cap dim">
-          {{ tLabel }} · {{ tlEvents.length }} 条<template v-if="tlTrunc">（事件超上限，仅最近 {{ tlEvents.length }} 条）</template>
+          {{ tLabel }} · {{ tlRaw.length }} 条<template v-if="tlTrunc">（事件超上限，仅最近 {{ tlRaw.length }} 条）</template>
           · 悬停看点
           <span class="audtl-key"><i class="k-idle"></i>空闲开始</span>
           <span class="audtl-key"><i class="k-idle-o"></i>空闲中断</span>
@@ -410,25 +411,9 @@
           <span class="audtl-key"><i class="k-wake"></i>唤醒</span>
           <span class="audtl-key"><i class="k-cfg"></i>配置/其他</span>
         </div>
-        <svg class="audtl-svg" :viewBox="'0 0 ' + tlW + ' ' + TL_H">
-          <g v-for="(t, i) in tlTicks" :key="'g' + i">
-            <line :x1="t.x" :y1="TL_TOP" :x2="t.x" :y2="TL_TOP + TL_LANES.length * TL_LH" class="audtl-grid" />
-            <text :x="t.x" :y="TL_H - 8" class="audtl-tick" text-anchor="middle">{{ t.label }}</text>
-          </g>
-          <g v-for="(ln, i) in TL_LANES" :key="'l' + i">
-            <line :x1="TL_L" :y1="tlLaneY(i)" :x2="tlW - TL_R" :y2="tlLaneY(i)" class="audtl-base" />
-            <text :x="TL_L - 8" :y="tlLaneY(i) + 4" class="audtl-lane" text-anchor="end">{{ ln }}</text>
-          </g>
-          <template v-for="(e, i) in tlEvents" :key="'e' + i">
-            <rect v-if="e.shape === 'r'" :x="e.x - 3.5" :y="e.y - 3.5" width="7" height="7" rx="1.5" :class="e.cls">
-              <title>{{ e.tip }}</title>
-            </rect>
-            <circle v-else :cx="e.x" :cy="e.y" :r="e.r" :class="e.cls">
-              <title>{{ e.tip }}</title>
-            </circle>
-          </template>
-        </svg>
+        <div ref="tlEc" class="audtl-ec"></div>
       </div>
+      <p class="dim audtl-empty" v-else>所选区间内没有功耗事件</p>
       <div class="aud-bar">
         <label class="aud-size">每页
           <select v-model.number="audLimit">
@@ -464,6 +449,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import TrendChart from './TrendChart.vue'
+import { themeState } from '../theme'
 import { api } from '../api.js'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 
@@ -632,44 +618,38 @@ watch(audLimit, () => {
   loadActions()
 })
 
-// ---- 审计时间轴：区间内事件按泳道画点（啥时候干了啥），明细仍走下表分页 ----
-// 窗口=顶部时间带选定区间（原先硬编码 30 天，和页面上另一套时间控件打架）
-// 宽度=实测容器（px 1:1）。固定 1000 的 viewBox 被 CSS width:100% 拉到 2400px 时
-// 字号圆点全乘 2.4——用户嫌「这么大」的根源。高度瘦一档。
-const tlW = ref(1000)
-const tlBox = ref(null)
-function measureTl() {
-  if (tlBox.value && tlBox.value.clientWidth) tlW.value = Math.max(600, Math.floor(tlBox.value.clientWidth))
-}
-const TL_L = 52
-const TL_R = 10
-const TL_TOP = 8
-const TL_LH = 24
+// ---- 审计时间轴：区间内事件按泳道画点（ECharts scatter，用户「别自己画」）----
+// 窗口=顶部时间带选定区间；散点 x=时间 y=泳道(category)，点形/色按 TL_MAP。
+// 旧手绘 SVG 两宗罪：固定 viewBox 被 CSS 拉伸放大一切；刻度/tooltip 全要自己造。
 const TL_LANES = ['空闲', '动作', '唤醒', '配置']
-const TL_H = TL_TOP + TL_LANES.length * TL_LH + 18
 const TL_LIMIT = 200   // 端点上限；触顶时诚实标注截断
 // 未知 action 落「配置」泳道灰点：新增事件类型不会把图弄崩，只是暂时不分类
+// shape: c=实心圆 r=方块 co=空心圆 ro=空心方块；cls 颜色经 CSS 变量随主题解析
 const TL_MAP = {
-  idle_start: { lane: 0, shape: 'c', cls: 'tl-idle' },
-  idle_break: { lane: 0, shape: 'co', cls: 'tl-idle-o' },
-  idle_break_offline: { lane: 0, shape: 'co', cls: 'tl-idle-o' },
-  action_suspend: { lane: 1, shape: 'r', cls: 'tl-amber' },
-  suspend: { lane: 1, shape: 'r', cls: 'tl-amber' },
-  action_poweroff: { lane: 1, shape: 'r', cls: 'tl-red' },
-  poweroff: { lane: 1, shape: 'r', cls: 'tl-red' },
-  action_log: { lane: 1, shape: 'ro', cls: 'tl-amber-o' },
-  action_error: { lane: 1, shape: 'ro', cls: 'tl-red' },
-  wake: { lane: 2, shape: 'c', cls: 'tl-green' },
-  wake_error: { lane: 2, shape: 'c', cls: 'tl-red' },
-  config: { lane: 3, shape: 'c', cls: 'tl-dim' },
-  power_report: { lane: 3, shape: 'c', cls: 'tl-dim' },
-  mac_refresh: { lane: 3, shape: 'c', cls: 'tl-dim' },
-  mac_refresh_error: { lane: 3, shape: 'c', cls: 'tl-dim' },
-  mac_corrected: { lane: 3, shape: 'c', cls: 'tl-dim' }
+  idle_start: { lane: 0, shape: 'c', var: '--cyan' },
+  idle_break: { lane: 0, shape: 'co', var: '--cyan' },
+  idle_break_offline: { lane: 0, shape: 'co', var: '--cyan' },
+  action_suspend: { lane: 1, shape: 'r', var: '--amber' },
+  suspend: { lane: 1, shape: 'r', var: '--amber' },
+  action_poweroff: { lane: 1, shape: 'r', var: '--red' },
+  poweroff: { lane: 1, shape: 'r', var: '--red' },
+  action_log: { lane: 1, shape: 'ro', var: '--amber' },
+  action_error: { lane: 1, shape: 'ro', var: '--red' },
+  wake: { lane: 2, shape: 'c', var: '--green' },
+  wake_error: { lane: 2, shape: 'c', var: '--red' },
+  config: { lane: 3, shape: 'c', var: '--text-faint' },
+  power_report: { lane: 3, shape: 'c', var: '--text-faint' },
+  mac_refresh: { lane: 3, shape: 'c', var: '--text-faint' },
+  mac_refresh_error: { lane: 3, shape: 'c', var: '--text-faint' },
+  mac_corrected: { lane: 3, shape: 'c', var: '--text-faint' }
 }
 const tlRaw = ref([])
 const tlTrunc = ref(false)
 const tlWin = ref(null)          // 装载时锁定的 [w0,w1]（秒）：轴与点同源，不随渲染时刻漂移
+const tlEc = ref(null)
+let tlChart = null
+let tlEd = null
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#8fa3c8' }
 
 async function loadTl() {
   try {
@@ -679,61 +659,59 @@ async function loadTl() {
     tlRaw.value = (r.rows || []).filter(a => a.ts >= b[0] && a.ts <= b[1])
     tlTrunc.value = (r.rows || []).length >= TL_LIMIT
   } catch (e) { tlRaw.value = []; tlTrunc.value = false }
-  await nextTick(measureTl)   // .audtl 由 v-if 挂载，量宽度要等渲染后
+  await nextTick(renderTl)       // v-if 挂载后才有容器
 }
 watch(() => props.hostId, reloadTime)   // 换主机=换数据源，三块一起换
 
-function tlLaneY(i) { return TL_TOP + i * TL_LH + TL_LH / 2 }
-const tlTicks = computed(() => {
+async function renderTl() {
+  const el = tlEc.value
+  if (!el || !tlRaw.value.length || !tlWin.value) return
+  if (!el.clientWidth) return                  // 面板 v-show 隐藏时不init，量出来是 0
+  if (!tlEd) tlEd = await import('../theme/echarts-dark')
+  if (!tlChart || tlChart.isDisposed()) tlChart = tlEd.initChart(el)
   const b = tlWin.value
-  if (!b) return []
-  const span = b[1] - b[0]
-  const out = []
-  if (span <= 2 * 86400) {
-    // ≤2 天：钉在整点，小时级步进（目标 ~8 根）
-    const stepH = span <= 6 * 3600 ? 1 : span <= 12 * 3600 ? 2 : span <= 86400 ? 3 : 6
-    const step = stepH * 3600
-    for (let t = Math.ceil(b[0] / step) * step; t <= b[1]; t += step) {
-      const d = new Date(t * 1000)
-      out.push({
-        x: TL_L + (t - b[0]) / span * (tlW.value - TL_L - TL_R),
-        label: String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
-      })
-    }
-  } else {
-    // >2 天：网格钉在本地午夜，自然日步进（目标 ~6-8 根）
-    const stepD = Math.max(1, Math.ceil(span / 86400 / 7))
-    const aligned = new Date(b[1] * 1000); aligned.setHours(0, 0, 0, 0)
-    for (let k = 0; ; k++) {
-      const tt = new Date(aligned.getTime() - k * stepD * 86400 * 1000).getTime() / 1000
-      if (tt < b[0]) break
-      const d = new Date(tt * 1000)
-      out.push({
-        x: TL_L + (tt - b[0]) / span * (tlW.value - TL_L - TL_R),
-        label: String(d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
-      })
-      if (k > 64) break
-    }
-    out.reverse()
+  // 按 泳道+形状+色 聚成 series：同型事件共享点形，tooltip 逐点带原始明细
+  const groups = new Map()
+  for (const a of tlRaw.value) {
+    const m = TL_MAP[a.action] || { lane: 3, shape: 'c', var: '--text-faint' }
+    const key = m.lane + '|' + m.shape + '|' + m.var
+    if (!groups.has(key)) groups.set(key, { ...m, data: [] })
+    groups.get(key).data.push({ value: [a.ts * 1000, m.lane], row: a })
   }
-  return out
-})
-const tlEvents = computed(() => {
-  const b = tlWin.value
-  if (!b) return []
-  const span = Math.max(1, b[1] - b[0])
-  return tlRaw.value.map(a => {
-    const m = TL_MAP[a.action] || { lane: 3, shape: 'c', cls: 'tl-dim' }
+  const series = [...groups.values()].map(g => {
+    const color = cssVar(g.var)
+    const hollow = g.shape === 'co' || g.shape === 'ro'
     return {
-      x: TL_L + (Math.min(Math.max(a.ts, b[0]), b[1]) - b[0]) / span * (tlW.value - TL_L - TL_R),
-      y: tlLaneY(m.lane),
-      shape: m.shape,
-      r: m.shape === 'co' ? 3 : 3.2,
-      cls: m.cls,
-      tip: ts(a.ts) + ' · ' + actionText(a.action) + (a.detail ? '\n' + a.detail : '')
+      type: 'scatter',
+      symbol: g.shape[0] === 'r' ? 'rect' : 'circle',
+      symbolSize: 9,
+      itemStyle: hollow
+        ? { color: 'rgba(10,14,20,0.9)', borderColor: color, borderWidth: 1.4 }
+        : { color, opacity: 0.85 },
+      data: g.data
     }
   })
-})
+  const opt = tlEd.baseOption()
+  opt.grid = { left: 46, right: 14, top: 10, bottom: 26 }
+  opt.tooltip = { ...opt.tooltip, trigger: 'item', formatter: (p) => {
+    const r = p.data.row
+    return ts(r.ts) + ' · ' + actionText(r.action) + (r.detail ? '<br><span style="opacity:.7">' + r.detail + '</span>' : '')
+  } }
+  opt.xAxis = { ...opt.xAxis,
+    min: b[0] * 1000, max: b[1] * 1000,
+    splitLine: { show: true, lineStyle: { color: 'rgba(143,163,200,0.10)' } } }
+  opt.yAxis = { type: 'category', data: TL_LANES, inverse: true,
+    axisTick: { show: false },
+    axisLine: { lineStyle: { color: 'rgba(143,163,200,0.25)' } },
+    axisLabel: { color: cssVar('--text-dim'), fontSize: 11 },
+    splitLine: { show: false } }
+  // baseOption 默认按 value 轴格式化 x；这里让刻度随跨度自适应（时/日由 ECharts 挑）
+  opt.xAxis.axisLabel = { ...opt.xAxis.axisLabel, hideOverlap: true, formatter: null }
+  tlChart.setOption({ ...opt, series }, { notMerge: true })
+}
+function resizeTl() { if (tlChart && !tlChart.isDisposed()) tlChart.resize() }
+watch(themeState, () => { renderTl() })   // 主题换色：canvas 里的色要重解析
+
 // ---- 功耗分析区块：区间由顶部时间带统一选定，这里只持有 /range 结果 ----
 const prData = ref(null)         // GET /range 返回（stats + buckets + events）
 const prWin = ref(null)          // 后端钳过的实际窗口 [w0, w1]（秒）
@@ -1331,10 +1309,11 @@ watch(() => props.active, (v) => {
 })
 onMounted(() => {
   if (props.active) load()
-  window.addEventListener('resize', measureTl)   // 时间轴宽度 1:1，窗口变了要重量
+  window.addEventListener('resize', resizeTl)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', measureTl)
+  window.removeEventListener('resize', resizeTl)
+  if (tlChart && !tlChart.isDisposed()) { tlChart.dispose(); tlChart = null }
   stopPolling()
   // 拖动窗口时监听挂在 window 上，卸载必须摘掉，否则切走 Tab 还在改 policy
   window.removeEventListener('pointermove', onWinMove)
@@ -1717,20 +1696,8 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .audtl-key .k-off { border-radius: 2px; background: var(--red); }
 .audtl-key .k-wake { border-radius: 50%; background: var(--green); }
 .audtl-key .k-cfg { border-radius: 50%; background: var(--text-faint); }
-.audtl-svg { width: 100%; height: auto; display: block; }
-.audtl-grid { stroke: var(--card-border); stroke-width: 1; }
-.audtl-base { stroke: rgba(143, 163, 200, 0.14); stroke-width: 1; }
-.audtl-lane { fill: var(--text-dim); font-size: 12px; }
-.audtl-tick { fill: var(--text-faint); font-size: 10px; }
-.audtl-svg circle, .audtl-svg rect { cursor: pointer; }
-.audtl-svg circle:hover, .audtl-svg rect:hover { stroke: #fff; stroke-width: 1; }
-.tl-idle { fill: var(--cyan); opacity: 0.85; }
-.tl-idle-o { fill: rgba(0, 229, 255, 0.08); stroke: var(--cyan); stroke-width: 1.4; }
-.tl-amber { fill: var(--amber); opacity: 0.9; }
-.tl-amber-o { fill: rgba(255, 197, 61, 0.08); stroke: var(--amber); stroke-width: 1.4; }
-.tl-red { fill: var(--red); opacity: 0.9; }
-.tl-green { fill: var(--green); opacity: 0.9; }
-.tl-dim { fill: var(--text-faint); opacity: 0.8; }
+.audtl-ec { width: 100%; height: 188px; margin: 2px 0 8px; }
+.audtl-empty { font-size: 11px; margin: 4px 0 10px; }
 
 /* 审计表 */
 .aud-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; font-size: 12px; }
