@@ -11,7 +11,7 @@
       </span>
       <el-date-picker v-if="tCustom" v-model="tCustom" type="datetimerange" size="small"
                       range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
-                      @change="pickTCustom" />
+                      :shortcuts="tShortcuts" @change="pickTCustom" />
       <span class="dim mono tb-range">{{ tRangeText }}</span>
     </div>
     <!-- ============ 本机实时功耗 + 趋势 ============ -->
@@ -475,6 +475,15 @@ const TK_PRESETS = [
 ]
 const tk = ref('today')          // 默认当天（原功耗分析默认档，用户选定）
 const tCustom = ref(null)        // [startMs, endMs]：非空 = 自定义区间
+// 日历面板左侧快捷区间（与 HostDetailView 趋势区 rangeShortcuts 同款，两边一致）
+const tShortcuts = [
+  { text: '最近 1 小时', value: () => { const e = new Date(); return [new Date(e.getTime() - 3600e3), e] } },
+  { text: '最近 6 小时', value: () => { const e = new Date(); return [new Date(e.getTime() - 6 * 3600e3), e] } },
+  { text: '今日', value: () => { const s = new Date(); s.setHours(0, 0, 0, 0); return [s, new Date()] } },
+  { text: '昨日', value: () => { const e = new Date(); e.setHours(0, 0, 0, 0); return [new Date(e.getTime() - 86400e3), e] } },
+  { text: '最近 7 天', value: () => { const e = new Date(); return [new Date(e.getTime() - 7 * 86400e3), e] } },
+  { text: '最近 30 天', value: () => { const e = new Date(); return [new Date(e.getTime() - 30 * 86400e3), e] } },
+]
 function tBoundsNow() {          // 每次装载现算：「近」档的终点是当下
   const nowS = Math.floor(Date.now() / 1000)
   if (tCustom.value) {

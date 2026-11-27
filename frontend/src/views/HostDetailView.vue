@@ -115,8 +115,13 @@
 
         <!-- ============ 趋势区 ============ -->
         <section id="sec-trend">
-          <div class="section-title trend-title-row">
+          <div class="section-title">
             历史趋势
+          </div>
+          <!-- 时间带：样式/行为与功耗页统一；sticky 只在本 section 内生效——
+               只管下方图表，滚过趋势区就交还，不去管上方实时卡（用户原话） -->
+          <div class="time-bar">
+            <span class="tb-label">时间范围</span>
             <span class="win-switch mono">
               <button v-for="w in windows" :key="w.s" :class="{ on: winS === w.s && !anchor && !isCustom }" @click="pickWindow(w.s)">{{ w.label }}</button>
               <button :class="{ on: anchor === 'today' }" @click="pickAnchor('today')">今日</button>
@@ -134,8 +139,10 @@
               start-placeholder="开始时间"
               end-placeholder="结束时间"
               value-format="x"
+              :shortcuts="rangeShortcuts"
               :disabled-date="disabledDate"
             />
+            <span class="dim mono tb-range">{{ trendRangeText }}</span>
           </div>
           <div class="trend-grid">
             <div class="trend-group">{{ engineDisplay }}</div>
@@ -726,6 +733,31 @@ function disabledDate(d) {
   return d.getTime() < Date.now() - 90 * 86400 * 1000 || d.getTime() > Date.now()
 }
 
+// 自定义面板内的快捷区间（Grafana 式 quick ranges 收进日历面板左侧，chip 行不必再堆）
+const rangeShortcuts = [
+  { text: '最近 1 小时', value: () => { const e = new Date(); return [new Date(e.getTime() - 3600e3), e] } },
+  { text: '最近 6 小时', value: () => { const e = new Date(); return [new Date(e.getTime() - 6 * 3600e3), e] } },
+  { text: '今日', value: () => { const s = new Date(); s.setHours(0, 0, 0, 0); return [s, new Date()] } },
+  { text: '昨日', value: () => { const e = new Date(); e.setHours(0, 0, 0, 0); return [new Date(e.getTime() - 86400e3), e] } },
+  { text: '最近 7 天', value: () => { const e = new Date(); return [new Date(e.getTime() - 7 * 86400e3), e] } },
+  { text: '最近 30 天', value: () => { const e = new Date(); return [new Date(e.getTime() - 30 * 86400e3), e] } },
+]
+
+// 时间带右侧回显：具体起止 + 跨度（轮询刷新 history 时跟着走）
+function fmtRangeSec(ts) {
+  const d = new Date(ts * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+const trendRangeText = computed(() => {
+  history.value // 轮询更新 → 实时窗口回显跟着现在走
+  const [s, e] = currentRangeSec()
+  const span = e - s
+  const dTxt = span >= 86400 ? ` · ${(span / 86400).toFixed(span >= 864000 ? 0 : 1)}d`
+    : span >= 3600 ? ` · ${(span / 3600).toFixed(1)}h` : ` · ${Math.round(span / 60)}m`
+  return `${fmtRangeSec(s)} ~ ${fmtRangeSec(e)}${dTxt}`
+})
+
 async function loadHistory() {
   // 标签页隐藏时跳过轮询（省 CPU/带宽）；回到前台由 visibilitychange 立即补刷
   if (typeof document !== 'undefined' && document.hidden) return
@@ -1058,7 +1090,22 @@ onBeforeUnmount(() => {
 /* 子面板允许收缩：CPU 核心多时最小内容宽度大，不收缩会把右侧内存面板挤出视口 */
 .sys-grid > * { min-width: 0; }
 .sys-grid:last-child { margin-bottom: 0; }
-.trend-title-row { justify-content: flex-start; gap: 16px; }
+/* 时间带：与功耗页 .time-bar 同款（两处 scoped 副本，改一处记得另一处同步）。
+   sticky top 走 .detail 的 chrome 变量梯子；sticky 以本 section 为界——
+   只在趋势区滚动期间悬浮贴 Tab 条下沿，出区即交还 */
+.time-bar {
+  position: sticky;
+  top: calc(var(--chrome-top, 0px) + var(--tb-h, 56px) + var(--tabs-h, 28px));
+  z-index: 15;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 12px; padding: 8px 12px;
+  border: 1px solid var(--card-border); border-radius: 9px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  backdrop-filter: blur(12px);
+}
+.tb-label { font-size: 11px; letter-spacing: 2px; color: var(--text-faint); }
+.tb-range { font-size: 11px; margin-left: auto; }
+.time-bar .win-switch { margin-left: 0; }
 .win-switch { display: inline-flex; gap: 4px; margin-left: auto; }
 .win-switch button {
   background: transparent;
@@ -1076,8 +1123,8 @@ onBeforeUnmount(() => {
 }
 /* el-date-picker 根节点是 tooltip 触发器（fragment 渲染），父组件 scoped 属性不会落到它身上，
    直接写 .trend-range[data-v] 永远匹配不到，必须用 :deep() 从带 scoped 属性的父级穿透 */
-.trend-title-row :deep(.el-date-editor--datetimerange) { flex: none; width: 300px; max-width: 300px; --el-date-editor-width: 300px; }
-.trend-title-row :deep(.el-range-input) { font-size: 12px; }
+.time-bar :deep(.el-date-editor--datetimerange) { flex: none; width: 300px; max-width: 300px; --el-date-editor-width: 300px; }
+.time-bar :deep(.el-range-input) { font-size: 12px; }
 .trend-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
