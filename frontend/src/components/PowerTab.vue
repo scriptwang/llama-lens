@@ -36,7 +36,6 @@
           <div class="hrow">
             <span class="dim">估算功耗</span>
             <b class="mono">{{ h.est_w != null ? h.est_w + ' W' : '—' }}</b>
-            <span class="dim">= base + CPU 模型 + Σ GPU 实测</span>
           </div>
           <div class="hrow" v-if="h.details">
             <span class="dim">CPU</span><span class="mono">{{ fmtPct(h.details.cpu_pct) }}</span>
@@ -49,23 +48,16 @@
             <span class="citem" :class="ok(h.details.sess_ok)"><i></i>无真人会话</span>
             <span class="citem err" v-if="h.details.gpu_error"><i></i>GPU 读数异常（按繁忙处理）</span>
           </div>
-          <!-- 功耗构成：把估算式拆到脸上。公式与后端 estimate_w 逐字一致
-               （base + 空闲→满载线性 CPU 模型 + Σ GPU 实测），参数就是本页主机级配置 -->
-          <div class="pw-comp" v-if="comp && compTotal > 0">
-            <div class="pw-comp-head">
-              <span class="dim">功耗构成</span>
-              <span class="dim">合计 <b class="mono">{{ compTotal.toFixed(1) }} W</b></span>
-            </div>
-            <div class="pw-comp-bar">
-              <i class="s-base" :style="{ flex: comp.base || 0.001 }" :title="'底耗 base ' + comp.base + ' W'"></i>
-              <i class="s-cpu" :style="{ flex: comp.cpu || 0.001 }" :title="'CPU 模型 ' + comp.cpu.toFixed(1) + ' W（空闲 ' + cfg.cpu_idle_w + ' → 满载 ' + cfg.cpu_max_w + ' W 线性）'"></i>
-              <i class="s-gpu" :style="{ flex: comp.gpu || 0.001 }" :title="'GPU 实测合计 ' + comp.gpu + ' W（nvidia-smi 即时）'"></i>
-            </div>
-            <div class="pw-comp-legend">
-              <span><i class="dot base"></i>底耗 <b class="mono">{{ comp.base }} W</b></span>
-              <span><i class="dot cpu"></i>CPU 模型 <b class="mono">{{ comp.cpu.toFixed(1) }} W</b></span>
-              <span><i class="dot gpu"></i>GPU 实测 <b class="mono">{{ comp.gpu }} W</b></span>
-            </div>
+          <!-- 功耗构成：把估算式带数字放脸上，一行等式+4px 细线。
+               （粗色块+legend 的独立板块版被用户嫌「真的很丑」，撤）
+               公式与后端 power/estimator.py estimate_w 逐字一致 -->
+          <div class="pw-comp" v-if="comp">
+            <span class="pw-form mono">= base <b>{{ comp.base }}</b> + CPU 模型 <b>{{ comp.cpu.toFixed(1) }}</b> + GPU 实测 <b>{{ comp.gpu }}</b> W</span>
+            <span class="pw-strip" title="构成占比：悬停看各段瓦数">
+              <i class="s-base" :style="{ flex: comp.base || 0.001 }"></i>
+              <i class="s-cpu" :style="{ flex: comp.cpu || 0.001 }"></i>
+              <i class="s-gpu" :style="{ flex: comp.gpu || 0.001 }"></i>
+            </span>
           </div>
           <div class="hrow" v-if="h.idle_since">
             <span class="dim">空闲中</span>
@@ -1011,7 +1003,6 @@ const comp = computed(() => {
   const cpu = cfg.cpu_idle_w + (pct / 100) * Math.max(0, cfg.cpu_max_w - cfg.cpu_idle_w)
   return { base: cfg.base_w, cpu: Math.round(cpu * 10) / 10, gpu: h.gpu_total_w ?? 0 }
 })
-const compTotal = computed(() => comp.value ? comp.value.base + comp.value.cpu + comp.value.gpu : 0)
 function fmtPct(v) { return v == null ? '—' : v.toFixed(1) + '%' }
 function ts(t) {
   if (!t) return '—'
@@ -1389,20 +1380,14 @@ onBeforeUnmount(() => {
 .hrow b { color: var(--text); }
 .cond { display: flex; flex-wrap: wrap; gap: 8px; }
 /* 功耗构成条：左列留白的填充物——拆解式与顶部估算式同口径 */
-.pw-comp { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
-.pw-comp-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; }
-.pw-comp-head b { color: var(--text); font-size: 12px; }
-.pw-comp-bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--inset-bg); }
-.pw-comp-bar i { min-width: 2px; }
-.pw-comp-bar .s-base { background: var(--text-faint); opacity: 0.55; }
-.pw-comp-bar .s-cpu { background: var(--amber); opacity: 0.8; }
-.pw-comp-bar .s-gpu { background: var(--green); opacity: 0.75; }
-.pw-comp-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: var(--text-dim); }
-.pw-comp-legend b { color: var(--text); font-weight: 500; }
-.pw-comp-legend .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
-.pw-comp-legend .dot.base { background: var(--text-faint); opacity: 0.7; }
-.pw-comp-legend .dot.cpu { background: var(--amber); }
-.pw-comp-legend .dot.gpu { background: var(--green); }
+.pw-comp { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+.pw-form { font-size: 11px; color: var(--text-dim); }
+.pw-form b { color: var(--text); font-weight: 500; }
+.pw-strip { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--inset-bg); }
+.pw-strip i { min-width: 2px; }
+.pw-strip .s-base { background: var(--text-faint); opacity: 0.5; }
+.pw-strip .s-cpu { background: var(--amber); opacity: 0.7; }
+.pw-strip .s-gpu { background: var(--green); opacity: 0.65; }
 .citem {
   display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
   border: 1px solid var(--card-border); border-radius: 10px; padding: 2px 9px; color: var(--text-dim);
