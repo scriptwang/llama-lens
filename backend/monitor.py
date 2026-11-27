@@ -8,6 +8,7 @@
 import asyncio
 import logging
 import json
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -27,6 +28,48 @@ from .pollers.ssh_host import SshPoller
 log = logging.getLogger("llmlens.monitor")
 
 GPU_PREFIXES = ("gpu_util_", "gpu_mem_", "gpu_temp_", "gpu_power_")
+
+# 分片模型（GGUF `*-NNNNN-of-MMMMM.gguf`）：引擎 file_size 只报加载的那一片（2080ai
+# 实测 54.8G=片1，全量 83.6G=片1+片2——用户实报「要看模型目录不是某一个分片」）。
+# 全量按模型索引（models_cache 扫盘逐文件）聚合同组全部片；索引缺/未扫则回落引擎单片值。
+_SHARD_RE = re.compile(r"^(.+)-(\d+)-of-(\d+)(\.[A-Za-z0-9]+)$")
+_size_cache: Dict[str, tuple] = {}   # path -> (monotonic 过期时刻, total_size)，换路径自然失效
+
+
+def model_total_size(cfg_id: str, path: Optional[str], engine_size: Optional[int]) -> Optional[int]:
+    if not path:
+        return engine_size
+    m = _SHARD_RE.match(path.rsplit("/", 1)[-1])
+    if not m:
+        return engine_size   # 非分片：引擎单文件值即全量（tvai .basalt pack 实测正确）
+    now = time.monotonic()
+    hit = _size_cache.get(path)
+    if hit and now < hit[0]:
+        return hit[1]
+    total = engine_size
+    ok = False
+    try:
+        from .ctl.database import query_one
+        hrow = query_one("SELECT id FROM hosts WHERE mid = ?", (cfg_id,))
+        mrow = query_one("SELECT payload FROM models_cache WHERE host_id = ?", (hrow["id"],)) if hrow else None
+        if mrow:
+            base, n_of, ext = re.escape(m.group(1)), m.group(3), m.group(4)
+            dpath = path.rsplit("/", 1)[0] + "/"
+            shard = re.compile(base + r"-\d+-of-" + n_of + re.escape(ext) + r"$")
+            s = n = 0
+            for row in json.loads(mrow["payload"]):
+                p = row.get("path") or ""
+                if p.startswith(dpath) and shard.match(p[len(dpath):]):
+                    s += int(row.get("size") or 0)
+                    n += 1
+            if n >= 2:
+                total = s
+                ok = True
+    except Exception:
+        log.warning("模型分片聚合失败，回落引擎单片值: %s", path)
+    # 成功缓存 600s（换路径自然失效）；失败只缓存 30s，索引/锁瞬时不可用不该毒害 10 分钟
+    _size_cache[path] = (now + (600 if ok else 30), total)
+    return total
 
 
 def engine_of(snap: Dict[str, Any]) -> Dict[str, Any]:
@@ -434,9 +477,9 @@ class HostMonitor:
             "ssh_ok": hm.get("reachable", False),
             "model_name": model.get("name", ""),
             "n_params": model.get("n_params"),
-            # 已加载模型的体量：file_size 引擎上报（llama 系 /v1/models；多卡拆分计合计），
-            # n_params 仅 ninfer 类引擎有（llama.cpp props 不报），缺则前端不显示
-            "model_file_size": model.get("file_size"),
+            # 已加载模型的体量：分片模型按模型索引聚合同目录全部片求和（model_total_size），
+            # 非分片取引擎 file_size；n_params 仅 ninfer 类引擎有（llama props 不报），缺则不显
+            "model_file_size": model_total_size(self.cfg.id, model.get("path"), model.get("file_size")),
             "gen_speed_tps": ll.get("gen_speed_tps", 0.0),
             # prefill 速率（prompt tokens/s，ninfer/basalt/vllm metrics 有则带）：集群卡与 tok/s 同排展示
             "prompt_speed_tps": ll.get("prompt_speed_tps", 0.0),

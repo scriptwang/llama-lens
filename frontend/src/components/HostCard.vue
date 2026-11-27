@@ -10,7 +10,7 @@
 
     <div class="model">
       <span class="model-name" :class="{ muted: !host.online }">{{ host.model_name || '未加载模型' }}</span>
-      <span v-if="host.model_file_size" class="model-params mono dim" title="当前加载模型文件大小（引擎上报；多卡拆分模型为合计）">{{ fmtSize(host.model_file_size) }}</span>
+      <span v-if="host.model_file_size" class="model-params mono dim" title="当前加载模型全量大小：分片 GGUF 按模型目录所有分片求和；单文件取引擎上报值">{{ fmtSize(host.model_file_size) }}</span>
       <span v-if="host.n_params" class="model-params mono dim">{{ fmtParams(host.n_params) }} 参数</span>
     </div>
 
