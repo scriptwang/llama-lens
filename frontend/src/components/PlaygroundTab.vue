@@ -1,5 +1,5 @@
 <template>
-  <div class="tab-pane pg" :class="{ tall: pgTall }" :style="{ '--pg-w': pgWidthStyle, '--pg-half': pgHalfStyle }">
+  <div class="tab-pane pg" :style="{ '--pg-w': pgWidthStyle, '--pg-half': pgHalfStyle }">
     <!-- Endpoint 信息卡 -->
     <div class="pg-endpoint">
       <span class="pg-dot" :class="info.online ? 'on' : 'off'"></span>
@@ -44,10 +44,6 @@
         </el-dropdown>
         <el-button size="small" @click="openStress"><el-icon class="pg-btn-ic"><Odometer /></el-icon>推理压测</el-button>
         <el-button v-if="chat.length" size="small" @click="clearCurrent"><el-icon class="pg-btn-ic"><Delete /></el-icon>清空当前</el-button>
-        <el-button size="small" :type="pgTall ? 'primary' : 'default'" :plain="!pgTall" @click="toggleTall"
-                   :title="pgTall ? '恢复默认聊天高度' : '把聊天区撑满到视口底部'">
-          <el-icon class="pg-btn-ic"><Rank /></el-icon>{{ pgTall ? '还原' : '撑满' }}
-        </el-button>
       </div>
     </div>
     <div ref="chatBox" class="pg-chat" :style="chatH ? { height: chatH + 'px' } : null">
@@ -219,7 +215,6 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Rank } from '@element-plus/icons-vue'
 import { renderMd } from '../utils/md'
 import { prefGet, prefSet, loadPrefs } from '../prefs'
 
@@ -279,7 +274,6 @@ const paramsOpen = ref(false)
 // 存值：0=满宽；其余=任意 px（≥480）。旧版四档按钮已撤（用户「不是这么去点，应该是自由两边拖动」），
 // 旧存档值恰为 640/768/1024/0，天然兼容新校验。
 const WKEY = 'llamalens.pg.width'
-const TKEY = 'llamalens.pg.tall'
 const MINW = 480
 const DEF_W = 768
 const okW = (v) => v === 0 || (Number.isFinite(v) && v >= MINW)
@@ -334,15 +328,6 @@ function startDragW(side, ev) {
   window.addEventListener('pointercancel', up)
 }
 
-const pgTall = ref(prefGet(TKEY, '') === '1')
-loadPrefs().then(() => { const v = prefGet(TKEY, ''); if (v !== '' && (v === '1') !== pgTall.value) pgTall.value = v === '1' })
-function toggleTall() {
-  pgTall.value = !pgTall.value
-  prefSet(TKEY, pgTall.value ? '1' : '0')
-  scrollBottom(true)
-  nextTick(measureChat)
-}
-
 // ---------------- 聊天区高度：实测视口，不用 100vh 常数 ----------------
 // CSS 里 height: calc(100vh - 348px) 有两个坑：① 那个 348 是拍脑袋的常数，端点卡一换行就差几十像素；
 // ② .pg-chat 处在 column flex 里且带 flex:1，flex-basis:0% 会把 height 整个吃掉 →
@@ -356,7 +341,7 @@ function measureChat() {
   if (top <= 0) return                       // 面板被 v-show 隐藏时别量，量出来是垃圾
   const inputEl = el.parentElement ? el.parentElement.querySelector('.pg-input') : null
   const reserve = (inputEl ? inputEl.getBoundingClientRect().height : 112) + 12
-  const h = Math.floor(window.innerHeight - top - (pgTall.value ? 16 : reserve))
+  const h = Math.floor(window.innerHeight - top - reserve)
   chatH.value = Math.max(320, h)
 }
 let chatRo = null
