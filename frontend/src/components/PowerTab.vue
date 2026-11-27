@@ -1,5 +1,19 @@
 <template>
   <div class="power-tab">
+    <!-- 统一时间带（用户「时间在顶部统一选择」）：一次选定同时驱动
+         功耗趋势 / 功耗分析 / 审计时间轴；原先两套档散在卡内互相打架 -->
+    <div class="time-bar">
+      <span class="tb-label">时间范围</span>
+      <span class="win-switch mono">
+        <button v-for="p in TK_PRESETS" :key="p.k" :class="{ on: tk === p.k && !tCustom }"
+                @click="pickTk(p.k)">{{ p.label }}</button>
+        <button :class="{ on: !!tCustom }" @click="toggleTCustom">自定义</button>
+      </span>
+      <el-date-picker v-if="tCustom" v-model="tCustom" type="datetimerange" size="small"
+                      range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
+                      @change="pickTCustom" />
+      <span class="dim mono tb-range">{{ tRangeText }}</span>
+    </div>
     <!-- ============ 本机实时功耗 + 趋势 ============ -->
     <section class="glass card">
       <div class="card-head">
@@ -69,13 +83,10 @@
           </div>
         </div>
 
-        <!-- 右：功耗曲线 -->
+        <!-- 右：功耗曲线（区间由顶部时间带统一选定，卡内不再摆第二套档） -->
         <div class="htrend">
           <div class="trend-head">
-            <span class="dim">近 {{ winLabel }}</span>
-            <div class="wbtns">
-              <button v-for="w in WINDOWS" :key="w.s" :class="{ on: win === w.s }" @click="loadHistory(w.s)">{{ w.label }}</button>
-            </div>
+            <span class="dim">{{ tLabel }}</span>
             <span class="dim mono" v-if="tier">数据层 {{ tier }}</span>
           </div>
           <TrendChart title="功耗趋势" unit="W" :series="series" :span="win" :height="170" />
@@ -319,14 +330,6 @@
     <section class="glass card">
       <div class="card-head pr-head">
         <h2>功耗分析（{{ hostLabel || hostId }}）</h2>
-        <span class="win-switch mono">
-          <button v-for="p in PR_PRESETS" :key="p.k" :class="{ on: prKind === p.k && !prCustom }"
-                  @click="pickPreset(p.k)">{{ p.label }}</button>
-          <button :class="{ on: !!prCustom }" @click="toggleCustom">自定义</button>
-        </span>
-        <el-date-picker v-if="prCustom" v-model="prCustom" type="datetimerange" size="small"
-                        range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
-                        @change="pickCustom" />
       </div>
       <p class="dim mono pr-win" v-if="prWin">统计区间 {{ prWinText }} · 估算能耗（下限值）· 只显示本机</p>
       <div class="nr" v-if="prData && prData.online_sec">
@@ -406,7 +409,7 @@
            类名刻意用 audtl-*：.tl/.tl-* 已被本组件的 24 小时窗口刷子占（同名会把 SVG 塞进 30px 高的 flex 带） -->
       <div class="audtl" v-if="tlEvents.length">
         <div class="audtl-cap dim">
-          近 {{ AUD_DAYS }} 天 · {{ tlEvents.length }} 条<template v-if="tlTrunc">（事件超上限，仅最近 {{ tlEvents.length }} 条）</template>
+          {{ tLabel }} · {{ tlEvents.length }} 条<template v-if="tlTrunc">（事件超上限，仅最近 {{ tlEvents.length }} 条）</template>
           · 悬停看点
           <span class="audtl-key"><i class="k-idle"></i>空闲开始</span>
           <span class="audtl-key"><i class="k-idle-o"></i>空闲中断</span>
@@ -478,16 +481,58 @@ const props = defineProps({
   hostLabel: { type: String, default: '' }
 })
 
-// 近端 5/15/30 分钟用于看引擎起停时的分钟级形状（走后端内存环形缓冲，零额外开销）
-const WINDOWS = [
-  { s: 300, label: '5m' },
-  { s: 900, label: '15m' },
-  { s: 1800, label: '30m' },
-  { s: 3600, label: '1h' },
-  { s: 86400, label: '24h' },
-  { s: 604800, label: '7d' },
-  { s: 2592000, label: '30d' }
+// ---- 统一时间带：一次选定，趋势图/功耗分析/审计时间轴同源 ----
+// 相对档（5m…1h）走内存环形缓冲保分钟级细节；24h/7d/30d 走历史库 window；
+// 今日/昨日/自定义是绝对区间，走 history 端点的 start&end（后端已支持）。
+const TK_PRESETS = [
+  { k: 'm5', label: '5m', s: 300 },
+  { k: 'm15', label: '15m', s: 900 },
+  { k: 'm30', label: '30m', s: 1800 },
+  { k: 'h1', label: '1h', s: 3600 },
+  { k: 'today', label: '今日' },
+  { k: 'yday', label: '昨日' },
+  { k: 'd24', label: '24h', s: 86400 },
+  { k: 'd7', label: '7d', s: 604800 },
+  { k: 'd30', label: '30d', s: 2592000 }
 ]
+const tk = ref('today')          // 默认当天（原功耗分析默认档，用户选定）
+const tCustom = ref(null)        // [startMs, endMs]：非空 = 自定义区间
+function tBoundsNow() {          // 每次装载现算：「近」档的终点是当下
+  const nowS = Math.floor(Date.now() / 1000)
+  if (tCustom.value) {
+    const a = Math.floor(tCustom.value[0] / 1000), b = Math.floor(tCustom.value[1] / 1000)
+    return [Math.min(a, b), Math.max(a, b)]
+  }
+  const p = TK_PRESETS.find(x => x.k === tk.value)
+  if (p && p.s) return [nowS - p.s, nowS]
+  const d = new Date()
+  const day0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000
+  if (tk.value === 'today') return [day0, nowS]
+  return [day0 - 86400, day0]    // yday
+}
+const tLabel = computed(() => {
+  if (tCustom.value) return '自定义区间'
+  const p = TK_PRESETS.find(x => x.k === tk.value)
+  if (p && p.s) return '近 ' + p.label
+  return tk.value === 'today' ? '今日' : '昨日'
+})
+const tRangeText = computed(() => {
+  const b = tBoundsNow()
+  const f = (t) => { const d = new Date(t * 1000); return (d.getMonth()+1) + '-' + String(d.getDate()).padStart(2,'0') + ' ' + String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0') }
+  return f(b[0]) + ' ~ ' + f(b[1])
+})
+function pickTk(k) { tCustom.value = null; tk.value = k; reloadTime() }
+function toggleTCustom() {
+  if (tCustom.value) { tCustom.value = null; reloadTime(); return }   // 再点「自定义」退回快捷档
+  const d = new Date()
+  const day0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  tCustom.value = [day0, Date.now()]   // 默认铺开今天，改两端即生效
+  reloadTime()
+}
+function pickTCustom() {
+  if (tCustom.value && tCustom.value[0] != null && tCustom.value[1] != null) reloadTime()
+}
+function reloadTime() { loadHistory(); loadRange(); loadTl() }
 
 // 常见需求一键设窗（全天用 24:00 作为止点，否则 HH:MM 表达不了整天）。
 // 标签要短：它们现在挤在时间轴标题行里，长标签会把窗口读数挤下去
@@ -588,8 +633,8 @@ watch([audLimit, () => props.hostId], () => {
   loadActions()
 })
 
-// ---- 审计时间轴：近 30 天事件按泳道画点（啥时候干了啥），明细仍走下表分页 ----
-const AUD_DAYS = 30
+// ---- 审计时间轴：区间内事件按泳道画点（啥时候干了啥），明细仍走下表分页 ----
+// 窗口=顶部时间带选定区间（原先硬编码 30 天，和页面上另一套时间控件打架）
 const TL_W = 1000
 const TL_L = 62
 const TL_R = 12
@@ -619,43 +664,62 @@ const TL_MAP = {
 }
 const tlRaw = ref([])
 const tlTrunc = ref(false)
+const tlWin = ref(null)          // 装载时锁定的 [w0,w1]（秒）：轴与点同源，不随渲染时刻漂移
 
 async function loadTl() {
   try {
     const r = await api.powerActions({ mid: props.hostId, limit: TL_LIMIT })
-    const from = Math.floor(Date.now() / 1000) - AUD_DAYS * 86400
-    tlRaw.value = (r.rows || []).filter(a => a.ts >= from)
+    const b = tBoundsNow()
+    tlWin.value = b
+    tlRaw.value = (r.rows || []).filter(a => a.ts >= b[0] && a.ts <= b[1])
     tlTrunc.value = (r.rows || []).length >= TL_LIMIT
   } catch (e) { tlRaw.value = []; tlTrunc.value = false }
 }
-watch(() => props.hostId, loadTl)
+watch(() => props.hostId, reloadTime)   // 换主机=换数据源，三块一起换
 
 function tlLaneY(i) { return TL_TOP + i * TL_LH + TL_LH / 2 }
 const tlTicks = computed(() => {
-  const now = Date.now() / 1000
-  const t0 = now - AUD_DAYS * 86400
-  // 网格线钉在本地午夜：5 天一档，刻度与「天」这个自然单位对齐，不随加载时刻漂移
-  const mid0 = new Date().setHours(0, 0, 0, 0) / 1000
+  const b = tlWin.value
+  if (!b) return []
+  const span = b[1] - b[0]
   const out = []
-  for (let k = 0; k <= AUD_DAYS; k += 5) {
-    const t = mid0 - k * 86400
-    if (t < t0) break
-    const d = new Date(t * 1000)
-    out.push({
-      x: TL_L + (t - t0) / (now - t0) * (TL_W - TL_L - TL_R),
-      label: String(d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
-    })
+  if (span <= 2 * 86400) {
+    // ≤2 天：钉在整点，小时级步进（目标 ~8 根）
+    const stepH = span <= 6 * 3600 ? 1 : span <= 12 * 3600 ? 2 : span <= 86400 ? 3 : 6
+    const step = stepH * 3600
+    for (let t = Math.ceil(b[0] / step) * step; t <= b[1]; t += step) {
+      const d = new Date(t * 1000)
+      out.push({
+        x: TL_L + (t - b[0]) / span * (TL_W - TL_L - TL_R),
+        label: String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+      })
+    }
+  } else {
+    // >2 天：网格钉在本地午夜，自然日步进（目标 ~6-8 根）
+    const stepD = Math.max(1, Math.ceil(span / 86400 / 7))
+    const aligned = new Date(b[1] * 1000); aligned.setHours(0, 0, 0, 0)
+    for (let k = 0; ; k++) {
+      const tt = new Date(aligned.getTime() - k * stepD * 86400 * 1000).getTime() / 1000
+      if (tt < b[0]) break
+      const d = new Date(tt * 1000)
+      out.push({
+        x: TL_L + (tt - b[0]) / span * (TL_W - TL_L - TL_R),
+        label: String(d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
+      })
+      if (k > 64) break
+    }
+    out.reverse()
   }
   return out
 })
 const tlEvents = computed(() => {
-  const now = Date.now() / 1000
-  const t0 = now - AUD_DAYS * 86400
-  const span = now - t0
+  const b = tlWin.value
+  if (!b) return []
+  const span = Math.max(1, b[1] - b[0])
   return tlRaw.value.map(a => {
     const m = TL_MAP[a.action] || { lane: 3, shape: 'c', cls: 'tl-dim' }
     return {
-      x: TL_L + (Math.min(Math.max(a.ts, t0), now) - t0) / span * (TL_W - TL_L - TL_R),
+      x: TL_L + (Math.min(Math.max(a.ts, b[0]), b[1]) - b[0]) / span * (TL_W - TL_L - TL_R),
       y: tlLaneY(m.lane),
       shape: m.shape,
       r: m.shape === 'co' ? 3.6 : 4,
@@ -664,16 +728,7 @@ const tlEvents = computed(() => {
     }
   })
 })
-// ---- 功耗分析：时间区间选择（快捷档 + 自定义），选定即按区间重算 ----
-const PR_PRESETS = [
-  { k: 'today', label: '今日' },
-  { k: 'yday', label: '昨日' },
-  { k: 'd24', label: '24h' },
-  { k: 'd7', label: '7d' },
-  { k: 'd30', label: '30d' }
-]
-const prKind = ref('today')      // 当前快捷档（默认当天）
-const prCustom = ref(null)       // [startMs, endMs]：非空 = 自定义区间
+// ---- 功耗分析区块：区间由顶部时间带统一选定，这里只持有 /range 结果 ----
 const prData = ref(null)         // GET /range 返回（stats + buckets + events）
 const prWin = ref(null)          // 后端钳过的实际窗口 [w0, w1]（秒）
 const prErr = ref('')
@@ -683,10 +738,6 @@ const cfgSaving = ref(false)
 const waking = ref(false)
 const actBusy = ref('')
 let timer = null
-
-const winLabel = computed(() =>
-  win.value >= 86400 ? (win.value / 86400).toFixed(win.value % 86400 ? 1 : 0) + ' 天'
-    : Math.round(win.value / 60) + ' 分钟')
 
 // ---------------- 窗口/生效状态（回答"策略到底生效没"）----------------
 
@@ -1009,12 +1060,17 @@ async function loadAll() {
   loadTl()
 }
 
-async function loadHistory(w) {
-  win.value = w
+async function loadHistory() {
+  // 相对档走 window（≤1h 吃内存环形缓冲，分钟级细节不丢）；
+  // 今日/昨日/自定义是绝对区间走 start&end（历史库路径）
+  const b = tBoundsNow()
+  win.value = b[1] - b[0]
+  const p = !tCustom.value && TK_PRESETS.find(x => x.k === tk.value)
+  const params = p && p.s ? { window: p.s } : { start: b[0], end: b[1] }
   try {
-    const b = await api.powerHistory(props.hostId, { window: w })
-    tier.value = b.tier || ''
-    const s = b.series || {}
+    const r = await api.powerHistory(props.hostId, params)
+    tier.value = r.tier || ''
+    const s = r.series || {}
     series.value = [
       { name: '估算功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true },
       { name: 'GPU 合计', ts: (s.gpu_power || {}).ts || [], values: (s.gpu_power || {}).values || [], color: '#00ff9d', step: true },
@@ -1177,22 +1233,8 @@ async function manualAction(action) {
   }
 }
 
-function prBounds() {
-  const nowS = Math.floor(Date.now() / 1000)
-  if (prCustom.value) {
-    return [Math.floor(prCustom.value[0] / 1000), Math.floor(prCustom.value[1] / 1000)]
-  }
-  const d = new Date()
-  const day0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000
-  if (prKind.value === 'today') return [day0, nowS]
-  if (prKind.value === 'yday') return [day0 - 86400, day0]
-  const days = prKind.value === 'd7' ? 7 : prKind.value === 'd30' ? 30 : 1
-  return [nowS - days * 86400, nowS]
-}
-
 async function loadRange() {
-  const b = prBounds()
-  if (!b) return
+  const b = tBoundsNow()
   prBusy.value = true
   prErr.value = ''
   try {
@@ -1206,24 +1248,6 @@ async function loadRange() {
   } finally {
     prBusy.value = false
   }
-}
-
-function pickPreset(k) {
-  prCustom.value = null
-  prKind.value = k
-  loadRange()
-}
-
-function toggleCustom() {
-  if (prCustom.value) { prCustom.value = null; loadRange(); return }   // 再点「自定义」退回快捷档
-  const d = new Date()
-  const day0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
-  prCustom.value = [day0, Date.now()]   // 自定义默认铺开今天，改两端即生效
-  loadRange()
-}
-
-function pickCustom() {
-  if (prCustom.value && prCustom.value[0] != null && prCustom.value[1] != null) loadRange()
 }
 
 const prBuckets = computed(() => (prData.value && prData.value.buckets) || [])
@@ -1291,7 +1315,7 @@ function stopPolling() {
 }
 
 async function load() {
-  await Promise.all([loadAll(), loadCfg(), loadHistory(3600), loadRange()])
+  await Promise.all([loadAll(), loadCfg(), loadHistory(), loadRange()])
 }
 
 watch(() => props.active, (v) => {
@@ -1392,13 +1416,15 @@ onBeforeUnmount(() => {
 /* 趋势 */
 .htrend { display: flex; flex-direction: column; gap: 6px; }
 .trend-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.wbtns { display: flex; gap: 4px; flex-wrap: wrap; }
-.wbtns button {
-  background: transparent; color: var(--text-dim); border: 1px solid transparent;
-  border-radius: 5px; font-size: 11px; padding: 2px 9px; cursor: pointer; font-family: inherit;
+/* 统一时间带：一页一个时间入口，置顶 */
+.time-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 12px; padding: 8px 12px;
+  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
 }
-.wbtns button:hover { color: var(--text); }
-.wbtns button.on { color: var(--cyan); border-color: var(--card-border); background: rgba(0, 229, 255, 0.08); }
+.time-bar .win-switch { margin-left: 0; }
+.tb-label { font-size: 12px; color: var(--text-dim); font-weight: 600; }
+.tb-range { margin-left: auto; font-size: 11px; }
 
 /* 判决条：整张卡的颜色由它决定（生效有色 / 停用全灰） */
 .verdict {
@@ -1658,8 +1684,7 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 /* 报告 */
 /* 功耗分析：时间区间快捷档（与历史趋势同款控件语言）+ 自定义 datetimerange */
 .pr-head { flex-wrap: wrap; gap: 10px; }
-.win-switch { display: inline-flex; gap: 4px; margin-left: auto; }
-.win-switch button {
+.win-switch { display: inline-flex; gap: 4px; margin-left: auto; }.win-switch button {
   background: transparent;
   border: 1px solid var(--card-border);
   color: var(--text-dim);
@@ -1674,8 +1699,8 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
   background: rgba(0, 229, 255, 0.08);
 }
 /* el-date-picker 根节点不带 scoped 属性，必须 :deep() 从父级穿透（同 HostDetailView 的坑） */
-.pr-head :deep(.el-date-editor--datetimerange) { flex: none; width: 300px; max-width: 300px; --el-date-editor-width: 300px; }
-.pr-head :deep(.el-range-input) { font-size: 12px; }
+.time-bar :deep(.el-date-editor--datetimerange) { flex: none; width: 300px; max-width: 300px; --el-date-editor-width: 300px; }
+.time-bar :deep(.el-range-input) { font-size: 12px; }
 .pr-win { font-size: 11px; margin: 2px 0 6px; }
 
 /* 审计时间轴（SVG 泳道）：一类一色，实心=发生，空心=反向/中性事件 */
