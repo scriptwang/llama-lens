@@ -445,6 +445,10 @@ class HostMonitor:
             "mem_total_mb": mem.get("total_mb"),
             "mem_used_mb": mem.get("used_mb"),
             "mem_pct": round(mem["used_mb"] / mem["total_mb"] * 100.0, 1) if mem.get("total_mb") else None,
+            # 实时内存带宽（IMC 计数器 MiB/s）：首页卡 MEM 与 ⚡ 之间展示读/写 GB/s
+            "mem_bw_supported": bool(mem.get("bw_supported")),
+            "mem_bw_read_mib_s": mem.get("bw_read_mib_s"),
+            "mem_bw_write_mib_s": mem.get("bw_write_mib_s"),
             "speed_spark": [[t, v] for t, v in spark],
             "alerts": alerts,
             "alerts_count": len([a for a in alerts if a["level"] == "danger"]),

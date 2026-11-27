@@ -40,6 +40,7 @@
     <div class="bottom mono">
       <span>CPU <b :class="valClass(host.cpu_pct)">{{ host.cpu_pct === null ? '—' : Math.round(host.cpu_pct) + '%' }}</b><i v-if="host.cpu_cores" class="lv-sub">{{ host.cpu_cores }}核</i></span>
       <span>MEM <b :class="valClass(host.mem_pct)">{{ host.mem_pct === null ? '—' : Math.round(host.mem_pct) + '%' }}</b><i v-if="host.mem_total_mb" class="lv-sub">{{ fmtG(host.mem_used_mb) }}/{{ fmtG(host.mem_total_mb) }}</i></span>
+      <span v-if="host.mem_bw_supported" title="IMC 硬件计数器实测内存带宽：读 / 写（GB/s，与详情页「实时带宽」同口径）">BW <b>{{ bwText }}</b><i class="lv-sub">GB/s</i></span>
       <span v-if="tokensPerDay !== null" class="eff" title="近 24h Token 产出">⚡ {{ fmtTokens(tokensPerDay) }}/天</span>
       <span v-if="!host.ssh_ok" class="lv-warn">SSH 断开</span>
       <span v-else-if="!host.online && host.engine_name === '未识别'" class="lv-muted"
@@ -127,6 +128,13 @@ function fmtG(mb) {
   const g = mb / 1024
   return (g >= 100 ? Math.round(g) : g.toFixed(1)) + 'G'
 }
+// 实时内存带宽（IMC 计数器 MiB/s，与详情页同口径）：卡上折算十进制 GB/s，单位在 lv-sub 只写一次
+function fmtBw(mib) {
+  if (mib === null || mib === undefined) return '—'
+  const g = (mib * 1048576) / 1e9
+  return g >= 10 ? String(Math.round(g)) : g.toFixed(1)
+}
+const bwText = computed(() => fmtBw(props.host.mem_bw_read_mib_s) + '/' + fmtBw(props.host.mem_bw_write_mib_s))
 function gpuMemText(g) {
   if (g.mem_total_mb) return fmtG(g.mem_used_mb) + '/' + fmtG(g.mem_total_mb)
   return g.mem_pct === null || g.mem_pct === undefined ? '' : '显存 ' + Math.round(g.mem_pct) + '%'
