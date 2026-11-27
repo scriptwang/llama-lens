@@ -47,6 +47,8 @@ ui:
     playground: true           # 试玩
     gateway: true              # 网关（主机详情里的网关 Tab）
     power: true                # 功耗（主机详情里的功耗 Tab）
+  auto_browse:
+    enabled: false             # 监控页「自动浏览」（滑动/轮播）默认开关；用户手动切换后以浏览器本地设置为准
 
 gateway:
   enabled: true

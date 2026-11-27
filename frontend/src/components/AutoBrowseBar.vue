@@ -36,7 +36,7 @@ const props = defineProps({
   defaultEnabled: { type: Boolean, default: false }, // config.yaml ui.auto_browse.enabled 默认开关
 })
 
-const STORE_KEY = 'llamalens.autobrowse.v3'  // v3：默认模式改为轮播，重置旧本地设置
+const STORE_KEY = 'llamalens.autobrowse.v4'  // v4：默认改为关闭，重置旧本地设置（旧浏览器存了 enabled:true 会盖过 config 默认）
 const enabled = ref(false)
 const mode = ref('carousel')      // scroll=自动滑动 | carousel=轮播（默认轮播）
 const speed = ref(80)             // 自动滑动速度 px/s
