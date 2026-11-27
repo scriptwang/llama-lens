@@ -434,6 +434,9 @@ class HostMonitor:
             "ssh_ok": hm.get("reachable", False),
             "model_name": model.get("name", ""),
             "n_params": model.get("n_params"),
+            # 已加载模型的体量：file_size 引擎上报（llama 系 /v1/models；多卡拆分计合计），
+            # n_params 仅 ninfer 类引擎有（llama.cpp props 不报），缺则前端不显示
+            "model_file_size": model.get("file_size"),
             "gen_speed_tps": ll.get("gen_speed_tps", 0.0),
             # prefill 速率（prompt tokens/s，ninfer/basalt/vllm metrics 有则带）：集群卡与 tok/s 同排展示
             "prompt_speed_tps": ll.get("prompt_speed_tps", 0.0),

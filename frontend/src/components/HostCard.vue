@@ -10,6 +10,7 @@
 
     <div class="model">
       <span class="model-name" :class="{ muted: !host.online }">{{ host.model_name || '未加载模型' }}</span>
+      <span v-if="host.model_file_size" class="model-params mono dim" title="当前加载模型文件大小（引擎上报；多卡拆分模型为合计）">{{ fmtSize(host.model_file_size) }}</span>
       <span v-if="host.n_params" class="model-params mono dim">{{ fmtParams(host.n_params) }} 参数</span>
     </div>
 
@@ -135,6 +136,12 @@ function fmtBw(mib) {
   return g >= 10 ? String(Math.round(g)) : g.toFixed(1)
 }
 const bwText = computed(() => fmtBw(props.host.mem_bw_read_mib_s) + '/' + fmtBw(props.host.mem_bw_write_mib_s))
+// 模型体量（引擎上报字节）：十进制 G/T，与 llama 系工具口径一致
+function fmtSize(b) {
+  if (!b) return ''
+  const g = b / 1e9
+  return g >= 1000 ? (g / 1000).toFixed(1) + 'T' : (g >= 100 ? Math.round(g) + 'G' : g.toFixed(1) + 'G')
+}
 function gpuMemText(g) {
   if (g.mem_total_mb) return fmtG(g.mem_used_mb) + '/' + fmtG(g.mem_total_mb)
   return g.mem_pct === null || g.mem_pct === undefined ? '' : '显存 ' + Math.round(g.mem_pct) + '%'
@@ -177,7 +184,7 @@ function gpuMemTip(g) {
   box-shadow: 0 0 10px rgba(255, 59, 92, 0.6);
 }
 .model { display: flex; align-items: baseline; gap: 8px; margin-bottom: 12px; min-height: 18px; }
-.model-name { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-name { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
 .model-params { font-size: 11px; flex: none; }
 .speed {
   display: flex;
