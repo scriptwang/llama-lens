@@ -22,7 +22,7 @@
   --card-inset: rgba(0, 0, 0, 0.18);
   --chip-inset: rgba(0, 0, 0, 0.2);
   --track-bg: rgba(0, 0, 0, 0.3);
-  --card-inset-grad: linear-gradient(155deg, rgba(0, 229, 255, 0.06) 0%, rgba(0, 0, 0, 0.22) 55%);
+  --card-inset-grad: rgba(0, 0, 0, 0.22);  /* 用户点名禁渐变：KPI/内嵌卡一律扁平底 */
   /* 灯箱蒙层：恒深半透明（内容区随主题变浅变白，蒙层负责聚焦）；条上文字恒浅 */
   --lb-mask: rgba(6, 8, 12, 0.88);
   --lb-fg: #dfe6f3;

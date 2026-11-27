@@ -24,7 +24,7 @@ html[data-theme='light'] {
   --card-inset: #f6f8fa;
   --chip-inset: #eef1f5;
   --track-bg: rgba(87, 96, 106, 0.16);
-  --card-inset-grad: linear-gradient(155deg, rgba(9, 105, 218, 0.05) 0%, #f6f8fa 60%);
+  --card-inset-grad: #f4f6f8;
   --host-card-grad: linear-gradient(160deg, rgba(9, 105, 218, 0.04) 0%, #f6f8fa 60%);
   --lb-mask: rgba(15, 23, 42, 0.5);
   /* treemap 浅底：目录近白的极浅灰蓝，文件沉稳蓝——大块一眼可辨 */

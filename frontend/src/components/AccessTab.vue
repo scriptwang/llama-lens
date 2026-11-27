@@ -135,7 +135,7 @@
             <rect :x="hostX" :y="hostY(i)" :width="hostW" :height="hostH" rx="10" />
             <circle :cx="hostX + 18" :cy="hostY(i) + hostH / 2" r="4.5" class="dot" />
             <text :x="hostX + 32" :y="hostY(i) + 20" class="n-name">{{ h.name }}</text>
-            <text :x="hostX + 32" :y="hostY(i) + 37" class="n-sub">{{ shortModel(h.model_name) || '—' }}</text>
+            <text :x="hostX + 32" :y="hostY(i) + 37" class="n-sub">{{ fitName(shortModel(h.model_name)) || '—' }}</text>
             <text v-if="badge(h)" :x="hostX + hostW - 12" :y="hostY(i) + 20" text-anchor="end" class="n-badge">{{ badge(h) }}</text>
           </g>
         </svg>
@@ -175,6 +175,11 @@ const ready = computed(() => !!selKey.value && !!model.value)
 function mask(k) { return k && k.length > 12 ? k.slice(0, 6) + '…' + k.slice(-4) : k }
 
 // host/完整路径 → "host / 短名"（仅展示）
+// 节点框宽 206、可用 ~166px：SVG 文本不会被 rect 裁切，超长模型名必须 JS 里头…尾断名
+function fitName(s, max = 24) {
+  if (!s) return ''
+  return s.length > max ? s.slice(0, max - 7) + '…' + s.slice(-6) : s
+}
 function shortModel(id) {
   if (!id) return ''
   const i = id.indexOf('/')

@@ -82,6 +82,7 @@
                 <span class="mg-icon">◆</span>
                 <code class="mono mg-name">{{ g.model }}</code>
                 <span class="mg-count">{{ g.hosts.length }} 台</span>
+                <span class="mg-usage mono">{{ usageOf(g.model) }}</span>
               </div>
               <div class="mg-hosts">
                 <span v-for="h in g.hosts" :key="h.id" class="chip" :class="{ off: !h.online && !h.gateway_excluded, warn: h.gateway_excluded }">
@@ -203,6 +204,7 @@
             <div class="stat-card"><span class="sc-k">降级</span><b class="sc-v" :class="statSummary.degraded ? 'warn' : ''">{{ statSummary.degraded }}</b></div>
             <div class="stat-card"><span class="sc-k">错误</span><b class="sc-v" :class="statSummary.errors ? 'err' : ''">{{ statSummary.errors }}</b></div>
           </div>
+          <div ref="obsEc" class="obs-ec"></div>
           <div class="stat-cols">
             <div>
               <p class="ex-title">按 Key</p>
@@ -413,7 +415,8 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { themeState } from '../theme'
 import { ElMessage } from 'element-plus'
 import BrandBar from '../components/BrandBar.vue'
 import GatewayTestTab from '../components/GatewayTestTab.vue'
@@ -438,6 +441,17 @@ const showKeyDialog = ref(false)
 const editing = ref(null)
 const form = reactive({ name: '', quota_tokens: 0, quota_cost: 0, allowed_models: '', expires_at: '' })
 
+// 近 N 天用量按逻辑模型名挂到模型行（观测 stats 的 req_model 与聚合名宽松匹配）
+function usageOf(name) {
+  const norm = (x) => (x || '').toLowerCase().replace(/[\s/]/g, '')
+  const n = norm(name)
+  const s = statsByModel.value.find((r) => {
+    const g = norm(r.group)
+    return g === n || (n && g && (g.includes(n) || n.includes(g)))
+  })
+  if (!s) return '近' + statDays.value + '天无调用'
+  return s.requests + ' 请求 · ' + fmtNum(s.tokens) + ' tok · ' + (s.cost > 0 ? '¥' + s.cost.toFixed(2) : '不计费')
+}
 // 模型总览：按模型聚合主机
 const modelGroups = computed(() => {
   const map = new Map()
@@ -474,16 +488,23 @@ const totalCost = computed(() => keys.value.reduce((s, k) => s + (k.used_cost ||
 const statDays = ref(30)
 const statsByKey = ref([])
 const statsByModel = ref([])
+const statsByDay = ref([])
+const obsEc = ref(null)
+let obsEd = null
+let obsChart = null
 const statSummary = reactive({ requests: 0, tokens: 0, cost: 0, degraded: 0, errors: 0 })
 let statsLoaded = false
 async function loadStats() {
   try {
-    const [byKey, byModel] = await Promise.all([
+    const [byKey, byModel, byDay] = await Promise.all([
       api.gatewayStats({ group_by: 'key', days: statDays.value }),
       api.gatewayStats({ group_by: 'model', days: statDays.value }),
+      api.gatewayStats({ group_by: 'day', days: statDays.value }),
     ])
     statsByKey.value = byKey.stats || []
     statsByModel.value = byModel.stats || []
+    statsByDay.value = byDay.stats || []
+    await nextTick(renderObs)
     Object.assign(statSummary, { requests: 0, tokens: 0, cost: 0, degraded: 0, errors: 0 })
     for (const s of statsByKey.value) {
       statSummary.requests += s.requests
@@ -496,6 +517,50 @@ async function loadStats() {
   } catch (e) {
     ElMessage.error('加载统计失败：' + e.message)
   }
+}
+
+// 观测页日趋势：Tokens 柱 + 费用线 + 请求虚线（缺日留 null，不画假斜线）
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#8fa3c8' }
+async function renderObs() {
+  const el = obsEc.value
+  if (!el || !el.clientWidth) return
+  if (!obsEd) obsEd = await import('../theme/echarts-dark')
+  if (obsChart && obsChart.getDom() !== el) { obsChart.dispose(); obsChart = null }
+  if (!obsChart || obsChart.isDisposed()) obsChart = obsEd.initChart(el)
+  const days = statDays.value
+  const map = {}
+  for (const r of statsByDay.value) map[r.day] = r
+  const labels = [], toks = [], costs = [], reqs = []
+  const base = Math.floor(Date.now() / 86400000)
+  for (let g = base - days + 1; g <= base; g++) {
+    const key = new Date(g * 86400000).toISOString().slice(0, 10)
+    const r = map[key]
+    labels.push(key.slice(5))
+    toks.push(r ? r.tokens : null)
+    costs.push(r ? +r.cost.toFixed(4) : null)
+    reqs.push(r ? r.requests : null)
+  }
+  const opt = obsEd.baseOption()
+  opt.grid = { left: 58, right: 52, top: 34, bottom: 24 }
+  opt.xAxis = { ...opt.xAxis, type: 'category', data: labels, boundaryGap: true,
+    axisLabel: { ...opt.xAxis.axisLabel, formatter: null, hideOverlap: true }, splitLine: { show: false } }
+  const ybase = { type: 'value', axisLabel: { color: cssVar('--text-dim'), fontSize: 10 },
+    splitLine: { lineStyle: { color: cssVar('--card-border'), type: 'dashed' } } }
+  opt.yAxis = [
+    { ...ybase, minInterval: 1 },
+    { ...ybase, axisLabel: { ...ybase.axisLabel, formatter: (v) => '\u00a5' + v }, splitLine: { show: false } },
+  ]
+  opt.legend = { show: true, right: 4, top: 2, itemWidth: 14, itemHeight: 8, itemGap: 14,
+    textStyle: { color: cssVar('--text-dim'), fontSize: 11 }, data: ['Tokens', '费用', '请求'] }
+  opt.series = [
+    { name: 'Tokens', type: 'bar', barMaxWidth: 26, data: toks,
+      itemStyle: { color: cssVar('--cyan'), opacity: 0.75, borderRadius: [3, 3, 0, 0] } },
+    { name: '费用', type: 'line', yAxisIndex: 1, data: costs, smooth: true, symbolSize: 5, connectNulls: false,
+      lineStyle: { color: cssVar('--amber'), width: 2 }, itemStyle: { color: cssVar('--amber') } },
+    { name: '请求', type: 'line', data: reqs, showSymbol: false, connectNulls: false,
+      lineStyle: { color: cssVar('--green'), width: 1.5, type: 'dashed' }, itemStyle: { color: cssVar('--green') } },
+  ]
+  obsChart.setOption(opt, true)
 }
 
 // ---- 观测：审计列表 ----
@@ -688,12 +753,22 @@ async function remove(k) {
   try { await api.gatewayDeleteKey(k.id); await load() }
   catch (e) { ElMessage.error(e.message) }
 }
-onMounted(load)
+onMounted(() => {
+  load()
+  loadStats()
+  window.addEventListener('resize', onObsResize)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onObsResize)
+  if (obsChart && !obsChart.isDisposed()) obsChart.dispose()
+})
+function onObsResize() { if (obsChart && !obsChart.isDisposed()) obsChart.resize() }
+watch(themeState, () => { renderObs() })
 // 观测 tab 首次切入时加载
 watch(tab, (v) => {
   if (v === 'observe') {
     if (!reqLoaded) { reqLoaded = true; loadRequests() }
-    if (!statsLoaded) loadStats()
+    if (!statsLoaded) loadStats(); else nextTick(renderObs)
   }
 })
 </script>
@@ -770,6 +845,8 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 .mg-icon { color: var(--cyan); font-size: 12px; }
 .mg-name { font-size: 13px; }
 .mg-count { font-size: 11px; color: var(--text-faint); border: 1px solid var(--card-border); border-radius: 10px; padding: 1px 8px; }
+.mg-usage { margin-left: auto; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.obs-ec { width: 100%; height: 220px; margin: 2px 0 14px; }
 .mg-hosts { display: flex; gap: 8px; flex-wrap: wrap; padding-left: 20px; }
 .chip {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim);
