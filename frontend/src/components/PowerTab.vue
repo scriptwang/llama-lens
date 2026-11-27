@@ -1400,11 +1400,17 @@ onBeforeUnmount(() => {
 /* 趋势 */
 .htrend { display: flex; flex-direction: column; gap: 6px; }
 .trend-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-/* 统一时间带：一页一个时间入口，置顶 */
+/* 统一时间带：一页一个时间入口，置顶且滚动时粘在 Tab 条之下常驻
+   （用户「这个固定啊」；偏移沿用 HostDetailView 的 sticky 梯子变量） */
 .time-bar {
+  position: sticky;
+  top: calc(var(--chrome-top, 0px) + var(--tb-h, 56px) + var(--tabs-h, 28px));
+  z-index: 15;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin: 0 0 12px; padding: 8px 12px;
-  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
+  border: 1px solid var(--card-border); border-radius: 9px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  backdrop-filter: blur(12px);
 }
 .time-bar .win-switch { margin-left: 0; }
 .tb-label { font-size: 12px; color: var(--text-dim); font-weight: 600; }
