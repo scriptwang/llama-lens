@@ -241,7 +241,7 @@ import { prefGet, prefSet, loadPrefs } from '../prefs'
 const LAST_TAB_KEY = 'llamalens.lastTab'
 import { useHostStream } from '../stream'
 import { totalSpeed as globalSpeed } from '../speed'
-import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs, cacheHitTag } from '../utils'
+import { fmtNum, fmtClock, fmtTokens, fmtDuration, alertLevel, anchorStartMs, cacheHitTag, sparkBucket } from '../utils'
 import { chartTheme } from '../theme'
 import { useEngineCaps } from '../composables/useEngineCaps'
 import TopBar from '../components/TopBar.vue'
@@ -657,7 +657,7 @@ function mapTail(name, fn) {
     const v = s.values[i]
     pts.push([s.ts[i], v === null || v === undefined ? null : fn(v)])
   }
-  return pts
+  return sparkBucket(pts, 2)
 }
 
 const sparkCtx = computed(() => mapTail('ctx_used', (v) => v))

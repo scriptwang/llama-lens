@@ -91,7 +91,7 @@ const maxText = computed(() => {
 
 const sparkW = 150
 const sparkH = 20
-const sparkD = computed(() => sparkPath(props.spark || [], sparkW, sparkH))
+const sparkD = computed(() => sparkPath(props.spark || [], sparkW, sparkH, 2, true))
 const sparkColor = computed(() => {
   const t = chartTheme()
   if (props.value === null || props.value === undefined) return t.faint

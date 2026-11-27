@@ -84,6 +84,38 @@ def downsample(points: List[Tuple[float, object]], max_points: int = 600) -> Lis
     return out
 
 
+def bucket_mean(points: List[Tuple[float, object]], buckets: int = 30,
+                t1: Optional[float] = None) -> List[Tuple[float, Optional[float]]]:
+    """按固定时间窗（右端 t1，宽 = 桶数×2s）做均值：每点落进自己的 2s 桶，桶内均值。
+
+    卡片 spark 用。downsample 是「抽稀」——只保留部分原始点，逐秒瞬时 tok/s 的
+    锯齿原样保留，看着像随机；此处是「平滑」——相邻秒平均，削掉单秒毛刺，
+    真实的加载/卸载台阶仍保留。桶无点（空载/离线）输出 None → 前端断点，
+    与 insert_breaks 语义一致（不拿 0 冒充没干活）。
+    """
+    if not points or buckets < 1:
+        return list(points)
+    width = 2.0
+    if t1 is None:
+        t1 = points[-1][0]
+    t0 = t1 - buckets * width
+    sums: Dict[int, float] = {}
+    cnts: Dict[int, int] = {}
+    for t, v in points:
+        if t < t0 or v is None:
+            continue
+        b = int((t - t0) // width)
+        if b >= buckets:
+            b = buckets - 1
+        sums[b] = sums.get(b, 0.0) + float(v)
+        cnts[b] = cnts.get(b, 0) + 1
+    out = []
+    for b in range(buckets):
+        ts = t0 + b * width
+        out.append((ts, sums[b] / cnts[b] if b in cnts else None))
+    return out
+
+
 def insert_breaks(points: List[Tuple[float, object]], cadence: Optional[float] = None,
                   gap_factor: float = 3.0) -> List[Tuple[float, Optional[object]]]:
     """在时间空隙 > gap_factor*cadence 处插入 None，形成曲线断点（不插值）。

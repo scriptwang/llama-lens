@@ -128,7 +128,32 @@ export function niceMax(v) {
 }
 
 // ---------------- sparkline（内联 SVG 路径） ----------------
-export function sparkPath(points, w = 120, h = 28, pad = 2) {
+// ---------------- sparkline（内联 SVG 路径） ----------------
+// spark 平滑：按固定时间宽分桶取均值（空桶 null=断线）。逐秒 tok/s 毛刺重，
+// 卡片与详情统一 2s 桶；与后端 store.bucket_mean 同一语义。
+export function sparkBucket(points, width = 2) {
+  if (!points || points.length < 2) return points || []
+  const t0 = points[0][0]
+  const t1 = points[points.length - 1][0]
+  if (t1 - t0 < width) return points
+  const buckets = Math.max(1, Math.round((t1 - t0) / width))
+  const sums = new Array(buckets).fill(0)
+  const cnts = new Array(buckets).fill(0)
+  for (const [t, v] of points) {
+    if (v === null || v === undefined) continue
+    let b = Math.floor((t - t0) / width)
+    if (b >= buckets) b = buckets - 1
+    sums[b] += v
+    cnts[b] += 1
+  }
+  const out = []
+  for (let b = 0; b < buckets; b++) {
+    out.push([t0 + b * width, cnts[b] ? sums[b] / cnts[b] : null])
+  }
+  return out
+}
+
+export function sparkPath(points, w = 120, h = 28, pad = 2, minZero = false) {
   if (!points || points.length < 2) return ''
   let min = Infinity
   let max = -Infinity
@@ -139,7 +164,11 @@ export function sparkPath(points, w = 120, h = 28, pad = 2) {
     if (v > max) max = v
   }
   if (!Number.isFinite(min) || !Number.isFinite(max)) return ''
-  if (max - min < 1e-9) { min -= 1; max += 1 }
+  // minZero：速率/占比类基线锚 0——纯忙窗（如 94~116）不再被 auto-scale 拉满高度画成噪声
+  if (minZero) min = Math.min(min, 0)
+  if (max - min < 1e-9) {
+    if (minZero) { min = 0; max = 1 } else { min -= 1; max += 1 }
+  }
   const t0 = points[0][0]
   const t1 = points[points.length - 1][0]
   const span = Math.max(1e-9, t1 - t0)

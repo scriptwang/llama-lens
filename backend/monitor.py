@@ -20,7 +20,7 @@ from .engine.detect import Detection, detect_engine
 from .engine.httpbase import EngineHttp
 from .history import ENGINE_SERIES, HOST_SERIES   # HOST_SERIES 单一来源在 history.py（曾在此重复定义，加列时漏改出过 bug）
 from .engine.spec import PLACEHOLDER_ENGINE_TYPE, is_auto
-from .store import RingBuffer, downsample, insert_breaks
+from .store import RingBuffer, downsample, insert_breaks, bucket_mean
 from .pollers.ssh_conn import SshConnection
 from .pollers.ssh_host import SshPoller
 
@@ -423,7 +423,7 @@ class HostMonitor:
                 "mem_used_mb": g.get("mem_used_mb"),
                 "mem_total_mb": g.get("mem_total_mb"),
             })
-        spark = downsample(self.ring_engine.window("gen_speed", 60, time.time()), 30)
+        spark = bucket_mean(self.ring_engine.window("gen_speed", 60, time.time()), 30, time.time())
         alerts = snap.get("alerts", [])
         return {
             "id": self.cfg.id,

@@ -77,7 +77,7 @@ const prefillText = computed(() => Math.round(props.host.prompt_speed_tps || 0))
 
 const sparkW = 130
 const sparkH = 30
-const sparkD = computed(() => sparkPath(props.host.speed_spark || [], sparkW, sparkH))
+const sparkD = computed(() => sparkPath(props.host.speed_spark || [], sparkW, sparkH, 2, true))
 const sparkColor = computed(() => (props.host.online ? 'var(--cyan)' : 'var(--text-faint)'))
 
 const cardLevel = computed(() => alertLevel(props.host.alerts, ''))
