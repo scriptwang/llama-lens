@@ -188,12 +188,13 @@ const levelClass = computed(() => (level.value === 'danger' ? 'lv-danger' : leve
   border-radius: 2px;
   transition: width 0.3s ease;
 }
-.kv-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
-/* 静态区：行保持自然高度（禁 1fr 拉伸——稀的根源），块在剩余高度里垂直居中；
-   kv 值紧邻标签排（全局 space-between 在半宽列里把两字值甩到列尾，中间全空） */
-.static-row { margin-top: 6px; border-top: 1px solid rgba(143, 163, 200, 0.1); padding-top: 6px; flex: 1; min-height: 0; gap: 1px 18px; align-content: center; }
-.static-row .kv { justify-content: flex-start; gap: 8px; padding: 2px 0; }
-.static-row .kv .v { text-align: left; }
+.kv-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 22px; }
+/* 值一律右端对齐成列（用户「这些数据对齐呀 右侧展示呀」）：全局 .v 是 break-all，
+   长值（家族·型号·步进、频率 / max）会断词折行甩出参差；改单行不换行，极窄时省略号兜底。
+   行保持自然高度（禁 1fr 拉伸——稀的根源），块在剩余高度里垂直居中 */
+.kv-row .kv { min-width: 0; }
+.kv-row .kv .v { white-space: nowrap; word-break: normal; overflow: hidden; text-overflow: ellipsis; }
+.static-row { margin-top: 6px; border-top: 1px solid rgba(143, 163, 200, 0.1); padding-top: 6px; flex: 1; min-height: 0; gap: 1px 22px; align-content: center; }
 .isa-cell { align-items: center; }
 .isa-cell .k { font-size: 12px; color: var(--text-dim); }
 .isa-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
