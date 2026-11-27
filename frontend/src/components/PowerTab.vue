@@ -407,34 +407,6 @@
         <div ref="tlEc" class="audtl-ec"></div>
       </div>
       <p class="dim audtl-empty" v-else>所选区间内没有功耗事件</p>
-      <div class="aud-bar">
-        <label class="aud-size">每页
-          <select v-model.number="audLimit">
-            <option :value="15">15</option>
-            <option :value="25">25</option>
-            <option :value="50">50</option>
-            <option :value="100">100</option>
-          </select> 条
-        </label>
-        <span class="dim">第 {{ audPage }} / {{ audPages }} 页 · 共 {{ audTotal }} 条</span>
-        <span class="aud-nav">
-          <button :disabled="audPage <= 1" @click="gotoAudPage(1)">最前</button>
-          <button :disabled="audPage <= 1" @click="gotoAudPage(audPage - 1)">上一页</button>
-          <button :disabled="audPage >= audPages" @click="gotoAudPage(audPage + 1)">下一页</button>
-          <button :disabled="audPage >= audPages" @click="gotoAudPage(audPages)">最后</button>
-        </span>
-      </div>
-      <table class="tbl" v-if="actions.length">
-        <thead><tr><th>时间</th><th>事件</th><th>详情</th></tr></thead>
-        <tbody>
-          <tr v-for="(a, i) in actions" :key="audOffset + i">
-            <td class="mono">{{ ts(a.ts) }}</td>
-            <td><span class="badge" :class="actionBadge(a.action)">{{ actionText(a.action) }}</span></td>
-            <td class="dim">{{ a.detail }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else class="dim">暂无记录。</p>
     </section>
   </div>
 </template>
@@ -514,8 +486,6 @@ function pickTCustom() {
 }
 function reloadTime() {
   loadHistory(); loadRange(); loadTl()
-  audPage.value = 1   // 换区间=换结果集，翻到第 3 页的旧页码不该带过去
-  loadActions()
 }
 
 // 常见需求一键设窗（全天用 24:00 作为止点，否则 HH:MM 表达不了整天）。
@@ -586,41 +556,6 @@ const win = ref(3600)
 const chartH = computed(() => win.value > 6 * 3600 ? 280 : 170)
 const series = ref([])
 const tier = ref('')
-const actions = ref([])
-// 审计日志走服务端分页：以前是「全局拉 100 条再按主机过滤」，
-// 别的机器刷屏时这台的历史直接被挤出窗口，翻都翻不到。
-const audLimit = ref(25)
-const audPage = ref(1)
-const audTotal = ref(0)
-const audPages = computed(() => Math.max(1, Math.ceil(audTotal.value / audLimit.value)))
-const audOffset = computed(() => (audPage.value - 1) * audLimit.value)
-
-async function loadActions() {
-  try {
-    const b = tBoundsNow()
-    const r = await api.powerActions({
-      mid: props.hostId, limit: audLimit.value, offset: audOffset.value,
-      start: b[0], end: b[1]
-    })
-    actions.value = r.rows || []
-    audTotal.value = r.total || 0
-    const pages = Math.max(1, Math.ceil(audTotal.value / audLimit.value))
-    if (audPage.value > pages) { audPage.value = pages; await loadActions() }
-  } catch (e) { console.error('[power] 审计日志加载失败', e) }
-}
-
-function gotoAudPage(p) {
-  const next = Math.min(Math.max(1, p), audPages.value)
-  if (next === audPage.value) return
-  audPage.value = next
-  loadActions()
-}
-
-watch(audLimit, () => {
-  // hostId 的页码复位由 reloadTime 管（换主机=换区间语义），这里只管每页条数
-  audPage.value = 1
-  loadActions()
-})
 
 // ---- 审计时间轴：区间内事件按泳道画点（ECharts scatter，用户「别自己画」）----
 // 窗口=顶部时间带选定区间；散点 x=时间 y=泳道(category)，点形/色按 TL_MAP。
@@ -976,13 +911,6 @@ function stateText(x) {
   // state 为迟滞后的稳定态；与即时判定不一致 = 正在阈值抖动，尚未切换
   return (x.raw_state && x.raw_state !== x.state) ? t + '（抖动中）' : t
 }
-function actionBadge(a) {
-  const k = String(a || '').replace(/^action_/, '')
-  if (k === 'poweroff' || k === 'error' || a === 'wake_error' || a === 'mac_refresh_error') return 'danger'
-  if (k === 'suspend' || a === 'idle_start' || a === 'idle_break') return 'warn'
-  if (a === 'config' || a === 'power_report' || String(a || '').startsWith('mac_')) return 'dim'
-  return 'ok'
-}
 function actionText(a) {
   return {
     idle_start: '空闲开始', idle_break: '空闲中断', log: '记录 log', action_log: '记录 log',
@@ -1047,7 +975,6 @@ async function loadAll() {
     bindOverview(o)
     applyPolicy(p)
   } catch (e) { console.error('[power] 加载失败', e) }
-  loadActions()
   loadTl()
 }
 
@@ -1735,25 +1662,4 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .audtl-ec { width: 100%; height: 188px; margin: 2px 0 8px; }
 .audtl-empty { font-size: 11px; margin: 4px 0 10px; }
 
-/* 审计表 */
-.aud-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; font-size: 12px; }
-.aud-size { display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); }
-.aud-size select {
-  background: var(--card-inset); color: var(--text); border: 1px solid var(--border);
-  border-radius: 4px; padding: 2px 4px; font: inherit;
-}
-.aud-nav { display: inline-flex; gap: 4px; margin-left: auto; }
-.aud-nav button {
-  background: var(--card-inset); color: var(--text); border: 1px solid var(--border);
-  border-radius: 4px; padding: 3px 8px; font: inherit; cursor: pointer;
-}
-.aud-nav button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-.aud-nav button:disabled { opacity: .4; cursor: default; }
-.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
-.tbl th {
-  text-align: left; color: var(--text-faint); font-weight: 500; padding: 6px 10px;
-  border-bottom: 1px solid var(--card-border);
-}
-.tbl td { padding: 6px 10px; border-bottom: 1px solid rgba(143, 163, 200, 0.08); color: var(--text-dim); }
-.tbl tr:hover td { background: var(--card-inset); }
 </style>
