@@ -314,27 +314,27 @@
       <div class="nr" v-if="prData && prData.online_sec">
         <div class="nr-kpis">
           <div class="nr-kpi big">
-            <span class="nr-v mono">{{ prData.energy_wh.toFixed(1) }}</span>
+            <span class="nr-v">{{ prData.energy_wh.toFixed(1) }}</span>
             <span class="nr-k">区间能耗 Wh（{{ (prData.energy_wh / 1000).toFixed(2) }} kWh）</span>
           </div>
           <div class="nr-kpi">
-            <span class="nr-v mono">{{ nrDur(prData.online_sec) }}</span>
+            <span class="nr-v">{{ nrDur(prData.online_sec) }}</span>
             <span class="nr-k">在线</span>
           </div>
           <div class="nr-kpi idle">
-            <span class="nr-v mono">{{ nrDur(prData.idle_sec) }}</span>
+            <span class="nr-v">{{ nrDur(prData.idle_sec) }}</span>
             <span class="nr-k">空闲</span>
           </div>
           <div class="nr-kpi busy">
-            <span class="nr-v mono">{{ nrDur(prData.busy_sec) }}</span>
+            <span class="nr-v">{{ nrDur(prData.busy_sec) }}</span>
             <span class="nr-k">繁忙</span>
           </div>
           <div class="nr-kpi">
-            <span class="nr-v mono">{{ Math.round(prData.w_avg) }} W</span>
+            <span class="nr-v">{{ Math.round(prData.w_avg) }}<span class="nr-unit">W</span></span>
             <span class="nr-k">平均功耗</span>
           </div>
           <div class="nr-kpi">
-            <span class="nr-v mono">{{ Math.round(prData.w_max) }} W</span>
+            <span class="nr-v">{{ Math.round(prData.w_max) }}<span class="nr-unit">W</span></span>
             <span class="nr-k">峰值功耗</span>
           </div>
         </div>
@@ -1236,9 +1236,11 @@ const prWinText = computed(() => {
 })
 function nrDur(sec) {
   sec = Math.max(0, Math.round(sec || 0))
+  const p = (n) => String(n).padStart(2, '0')
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60)
-  if (h) return h + 'h' + String(m).padStart(2, '0') + 'm'
-  if (m) return m + 'm' + String(sec % 60).padStart(2, '0') + 's'
+  // 「6h01m」挤成一坨是终端审美；KPI 大字号下要「6h 01m」的呼吸
+  if (h) return h + 'h ' + p(m) + 'm'
+  if (m) return m + 'm ' + p(sec % 60) + 's'
   return sec + 's'
 }
 // 区间可跨天：事件时刻带上日期，只有 HH:MM 会分不清哪天的动作
@@ -1488,9 +1490,15 @@ onBeforeUnmount(() => {
   display: flex; flex-direction: column; gap: 2px; padding: 10px 12px;
   border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
 }
-.nr-kpi .nr-v { font-size: 19px; color: var(--text); letter-spacing: 0.5px; }
+.nr-kpi .nr-v {
+  /* 大数字不进 mono 栈：等宽终端味 + h/m 小写糊在一起就是「丑」的根源。
+     系统 sans + 等宽数字（跳字不抖），单位独立成弱视觉的尾巴 */
+  font-size: 21px; font-weight: 650; color: var(--text);
+  font-variant-numeric: tabular-nums; letter-spacing: 0; line-height: 1.3;
+}
+.nr-kpi .nr-unit { font-size: 11px; font-weight: 500; color: var(--text-dim); margin-left: 4px; }
 .nr-kpi .nr-k { font-size: 11px; color: var(--text-dim); }
-.nr-kpi.big .nr-v { font-size: 25px; color: var(--cyan); }
+.nr-kpi.big .nr-v { font-size: 29px; color: var(--cyan); }
 .nr-kpi.idle .nr-v { color: var(--green); }
 .nr-kpi.busy .nr-v { color: var(--amber); }
 .nr-split { display: flex; flex-direction: column; gap: 6px; }
