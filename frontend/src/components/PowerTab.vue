@@ -399,7 +399,7 @@
       </div>
       <!-- 时间轴泳道：啥时候干了啥，一眼看完；明细仍在下表。
            类名刻意用 audtl-*：.tl/.tl-* 已被本组件的 24 小时窗口刷子占（同名会把 SVG 塞进 30px 高的 flex 带） -->
-      <div class="audtl" v-if="tlEvents.length">
+      <div class="audtl" v-if="tlEvents.length" ref="tlBox">
         <div class="audtl-cap dim">
           {{ tLabel }} · {{ tlEvents.length }} 条<template v-if="tlTrunc">（事件超上限，仅最近 {{ tlEvents.length }} 条）</template>
           · 悬停看点
@@ -410,17 +410,17 @@
           <span class="audtl-key"><i class="k-wake"></i>唤醒</span>
           <span class="audtl-key"><i class="k-cfg"></i>配置/其他</span>
         </div>
-        <svg class="audtl-svg" :viewBox="'0 0 ' + TL_W + ' ' + TL_H">
+        <svg class="audtl-svg" :viewBox="'0 0 ' + tlW + ' ' + TL_H">
           <g v-for="(t, i) in tlTicks" :key="'g' + i">
             <line :x1="t.x" :y1="TL_TOP" :x2="t.x" :y2="TL_TOP + TL_LANES.length * TL_LH" class="audtl-grid" />
             <text :x="t.x" :y="TL_H - 8" class="audtl-tick" text-anchor="middle">{{ t.label }}</text>
           </g>
           <g v-for="(ln, i) in TL_LANES" :key="'l' + i">
-            <line :x1="TL_L" :y1="tlLaneY(i)" :x2="TL_W - TL_R" :y2="tlLaneY(i)" class="audtl-base" />
-            <text :x="TL_L - 10" :y="tlLaneY(i) + 4" class="audtl-lane" text-anchor="end">{{ ln }}</text>
+            <line :x1="TL_L" :y1="tlLaneY(i)" :x2="tlW - TL_R" :y2="tlLaneY(i)" class="audtl-base" />
+            <text :x="TL_L - 8" :y="tlLaneY(i) + 4" class="audtl-lane" text-anchor="end">{{ ln }}</text>
           </g>
           <template v-for="(e, i) in tlEvents" :key="'e' + i">
-            <rect v-if="e.shape === 'r'" :x="e.x - 4" :y="e.y - 4" width="8" height="8" rx="2" :class="e.cls">
+            <rect v-if="e.shape === 'r'" :x="e.x - 3.5" :y="e.y - 3.5" width="7" height="7" rx="1.5" :class="e.cls">
               <title>{{ e.tip }}</title>
             </rect>
             <circle v-else :cx="e.x" :cy="e.y" :r="e.r" :class="e.cls">
@@ -462,7 +462,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import TrendChart from './TrendChart.vue'
 import { api } from '../api.js'
 import { ElMessage } from 'element-plus/es/components/message/index.mjs'
@@ -634,13 +634,19 @@ watch(audLimit, () => {
 
 // ---- 审计时间轴：区间内事件按泳道画点（啥时候干了啥），明细仍走下表分页 ----
 // 窗口=顶部时间带选定区间（原先硬编码 30 天，和页面上另一套时间控件打架）
-const TL_W = 1000
-const TL_L = 62
-const TL_R = 12
-const TL_TOP = 10
-const TL_LH = 30
+// 宽度=实测容器（px 1:1）。固定 1000 的 viewBox 被 CSS width:100% 拉到 2400px 时
+// 字号圆点全乘 2.4——用户嫌「这么大」的根源。高度瘦一档。
+const tlW = ref(1000)
+const tlBox = ref(null)
+function measureTl() {
+  if (tlBox.value && tlBox.value.clientWidth) tlW.value = Math.max(600, Math.floor(tlBox.value.clientWidth))
+}
+const TL_L = 52
+const TL_R = 10
+const TL_TOP = 8
+const TL_LH = 24
 const TL_LANES = ['空闲', '动作', '唤醒', '配置']
-const TL_H = TL_TOP + TL_LANES.length * TL_LH + 26
+const TL_H = TL_TOP + TL_LANES.length * TL_LH + 18
 const TL_LIMIT = 200   // 端点上限；触顶时诚实标注截断
 // 未知 action 落「配置」泳道灰点：新增事件类型不会把图弄崩，只是暂时不分类
 const TL_MAP = {
@@ -673,6 +679,7 @@ async function loadTl() {
     tlRaw.value = (r.rows || []).filter(a => a.ts >= b[0] && a.ts <= b[1])
     tlTrunc.value = (r.rows || []).length >= TL_LIMIT
   } catch (e) { tlRaw.value = []; tlTrunc.value = false }
+  await nextTick(measureTl)   // .audtl 由 v-if 挂载，量宽度要等渲染后
 }
 watch(() => props.hostId, reloadTime)   // 换主机=换数据源，三块一起换
 
@@ -689,7 +696,7 @@ const tlTicks = computed(() => {
     for (let t = Math.ceil(b[0] / step) * step; t <= b[1]; t += step) {
       const d = new Date(t * 1000)
       out.push({
-        x: TL_L + (t - b[0]) / span * (TL_W - TL_L - TL_R),
+        x: TL_L + (t - b[0]) / span * (tlW.value - TL_L - TL_R),
         label: String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
       })
     }
@@ -702,7 +709,7 @@ const tlTicks = computed(() => {
       if (tt < b[0]) break
       const d = new Date(tt * 1000)
       out.push({
-        x: TL_L + (tt - b[0]) / span * (TL_W - TL_L - TL_R),
+        x: TL_L + (tt - b[0]) / span * (tlW.value - TL_L - TL_R),
         label: String(d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
       })
       if (k > 64) break
@@ -718,10 +725,10 @@ const tlEvents = computed(() => {
   return tlRaw.value.map(a => {
     const m = TL_MAP[a.action] || { lane: 3, shape: 'c', cls: 'tl-dim' }
     return {
-      x: TL_L + (Math.min(Math.max(a.ts, b[0]), b[1]) - b[0]) / span * (TL_W - TL_L - TL_R),
+      x: TL_L + (Math.min(Math.max(a.ts, b[0]), b[1]) - b[0]) / span * (tlW.value - TL_L - TL_R),
       y: tlLaneY(m.lane),
       shape: m.shape,
-      r: m.shape === 'co' ? 3.6 : 4,
+      r: m.shape === 'co' ? 3 : 3.2,
       cls: m.cls,
       tip: ts(a.ts) + ' · ' + actionText(a.action) + (a.detail ? '\n' + a.detail : '')
     }
@@ -1322,8 +1329,12 @@ watch(() => props.active, (v) => {
     prData.value = null; prWin.value = null; prErr.value = ''
   }
 })
-onMounted(() => { if (props.active) load() })
+onMounted(() => {
+  if (props.active) load()
+  window.addEventListener('resize', measureTl)   // 时间轴宽度 1:1，窗口变了要重量
+})
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', measureTl)
   stopPolling()
   // 拖动窗口时监听挂在 window 上，卸载必须摘掉，否则切走 Tab 还在改 policy
   window.removeEventListener('pointermove', onWinMove)
