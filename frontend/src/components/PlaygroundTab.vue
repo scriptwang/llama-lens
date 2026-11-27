@@ -17,10 +17,13 @@
     <!-- 聊天区 -->
     <div class="pg-chatwrap">
     <div class="pg-main">
-    <!-- 自由拖宽手柄：贴在聊天列左右缘，pointer 拖动即时跟随；双击=回默认 768 -->
-    <div class="pg-resize pg-resize-l" :style="{ left: 'calc(50% - var(--pg-half, 384px) - 4px)' }"
+    <!-- 自由拖宽手柄：贴在聊天卡片左右缘。闲置完全隐形（旧版全高细线像渲染故障，
+         已废），hover 出小胶囊，拖动时出青色导引线；双击=回默认 768 -->
+    <div class="pg-resize pg-resize-l" :class="{ 'pg-drag': dragW === 'left' }"
+         :style="{ left: 'calc(50% - var(--pg-half, 384px) - 4px)' }"
          title="拖动自由调整聊天栏宽度（双击=默认 768）" @pointerdown="startDragW('left', $event)" @dblclick="resetWidth()"></div>
-    <div class="pg-resize pg-resize-r" :style="{ right: 'calc(50% - var(--pg-half, 384px) - 4px)' }"
+    <div class="pg-resize pg-resize-r" :class="{ 'pg-drag': dragW === 'right' }"
+         :style="{ right: 'calc(50% - var(--pg-half, 384px) - 4px)' }"
          title="拖动自由调整聊天栏宽度（双击=默认 768）" @pointerdown="startDragW('right', $event)" @dblclick="resetWidth()"></div>
     <!-- 会话工具栏：左=当前会话标题，右=操作按钮（横向排列，与聊天列 768px 对齐） -->
     <div class="pg-toolbar">
@@ -278,6 +281,7 @@ const MINW = 480
 const DEF_W = 768
 const okW = (v) => v === 0 || (Number.isFinite(v) && v >= MINW)
 const pgWidth = ref(DEF_W)
+const dragW = ref('')   // '' | 'left' | 'right'：拖拽中给手柄导引线样式
 try {
   const saved = parseInt(prefGet(WKEY, ''), 10)
   if (okW(saved)) pgWidth.value = saved
@@ -304,6 +308,7 @@ function startDragW(side, ev) {
   const startW = pgWidth.value > 0 ? pgWidth.value : avail
   const startX = ev.clientX
   const sign = side === 'right' ? 1 : -1
+  dragW.value = side
   document.body.style.userSelect = 'none'
   const move = (e) => {
     // 居中对称缩放：拖哪侧哪侧 1:1 跟随光标（列缘移动量=Δx）
@@ -317,6 +322,7 @@ function startDragW(side, ev) {
     window.removeEventListener('pointerup', up)
     window.removeEventListener('pointercancel', up)
     document.body.style.userSelect = ''
+    dragW.value = ''
     prefSet(WKEY, String(pgWidth.value))
     nextTick(measureChat)
   }
@@ -896,24 +902,31 @@ watch([() => props.active, pgWidth, paramsOpen], () => nextTick(() => { measureC
 .pg-model { color: var(--text-dim); font-size: 12px; }
 .pg-offline { color: var(--red); font-size: 12px; }
 .pg-engine { color: var(--text3, #888); font-size: 12px; }
-/* 宽度分段控件：贴在端点条右侧，别占第二行 */
-/* 自由拖宽手柄：贴在聊天列左右缘，细竖条 hover 提亮，cursor 横向resize */
+/* 自由拖宽手柄：闲置完全隐形（旧版全高灰线横穿消息区，看着像渲染故障——废）。
+   hover 才出 10px 提示带 + 居中胶囊；拖动中整条青色导引线给出边界反馈。 */
 .pg-resize {
-  position: absolute; top: 44px; bottom: 8px; width: 8px; z-index: 4;
-  cursor: col-resize; touch-action: none; border-radius: 4px;
+  position: absolute; top: 44px; bottom: 8px; width: 10px; z-index: 4;
+  cursor: col-resize; touch-action: none; border-radius: 6px;
   background: transparent; transition: background 0.15s;
 }
 .pg-resize::before {
-  content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; border-radius: 2px;
-  background: color-mix(in srgb, var(--text-dim) 35%, transparent); transition: background 0.15s;
+  content: ''; position: absolute; left: 3px; top: 50%; transform: translateY(-50%);
+  width: 4px; height: 34px; border-radius: 3px; background: transparent; transition: background 0.15s;
 }
-.pg-resize:hover::before, .pg-resize:active::before { background: var(--cyan); }
-.pg-resize:hover { background: color-mix(in srgb, var(--cyan) 8%, transparent); }
+.pg-resize:hover { background: color-mix(in srgb, var(--cyan) 5%, transparent); }
+.pg-resize:hover::before { background: color-mix(in srgb, var(--cyan) 55%, transparent); }
+.pg-resize.pg-drag { background: color-mix(in srgb, var(--cyan) 7%, transparent); }
+.pg-resize.pg-drag::before {
+  top: 0; bottom: 0; height: auto; transform: none; width: 2px; background: var(--cyan);
+}
 .pg-chatwrap { display: flex; gap: 12px; align-items: stretch; flex: 1; }
 .pg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; position: relative; }
 .pg-chat {
   min-width: 0;
   min-height: 320px;
+  /* GPT 式窄栏：卡片本体（而非内部列）吃 --pg-w，与工具栏/输入框三块同宽对齐。
+     旧版卡片通栏、内容窄栏，手柄线画在卡片肚子里把消息劈开——用户「两边都挡住了」。 */
+  width: 100%; max-width: var(--pg-w, 768px); margin: 0 auto;
   /* 高度由 JS 实测写入（见 measureChat）：以前写 flex:1 + calc(100vh - 348px)，
      flex-basis:0% 把 height 吃掉，1080p 上聊天区只剩 340px，底下全是空白。 */
   overflow-y: auto;
@@ -922,8 +935,7 @@ watch([() => props.active, pgWidth, paramsOpen], () => nextTick(() => { measureC
   border-radius: 10px;
   background: color-mix(in srgb, var(--card-bg) 45%, transparent);
 }
-/* GPT 风格：居中窄栏，宽度由 --pg-w 控制（端点条上的【宽度】分段按钮） */
-.pg-col { max-width: var(--pg-w, 768px); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.pg-col { width: 100%; display: flex; flex-direction: column; gap: 16px; }
 /* 会话工具栏：与聊天列同宽；左标题右操作，横向等距排列 */
 .pg-toolbar {
   width: 100%; max-width: var(--pg-w, 768px); margin: 0 auto;
