@@ -1680,7 +1680,6 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                  title="把当前目录（含子目录）的全部文件拉平成一张表，默认按修改时间最新在前" @click="fpToggleFlat">穿透文件夹</el-button>
       <el-button size="small" title="在当前目录（含全部子目录）递归搜索文件名。远端 8s 硬超时、前 300 条封顶；扫不完会如实标注，可一键续搜 30s" @click="fpRunSearch(fpPath)">搜本目录</el-button>
       <el-button size="small" title="从 / 递归搜索文件名（含 /mnt/k 等网络挂载——实测 SMB 8 秒约 2.4 万条目，全盘大概率只出部分结果，会如实标注）" @click="fpRunSearch('/')">从根搜索</el-button>
-      <el-button size="small" title="从 / 递归搜索文件名（含 /mnt/k 等网络挂载——实测 SMB 8 秒约 2.4 万条目，全盘大概率只出部分结果，会如实标注）" @click="fpRunSearch('/')">从根搜索</el-button>
       <el-button size="small" title="SpaceSniffer 式磁盘占用图：方块面积=大小，点块进目录，找大文件元凶" @click="fpDuOn = true">磁盘占用</el-button>
       <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
     </div>
