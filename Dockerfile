@@ -15,6 +15,8 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY backend/requirements.txt ./backend/requirements.txt
+# pip 走阿里云镜像：直连 pypi 在国内网络下超时/DNS 被劫持（实测 aliyun 35ms；npm 侧同样已用 npmmirror）
+ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY backend/ ./backend/
 COPY --from=frontend /build/dist ./frontend/dist
