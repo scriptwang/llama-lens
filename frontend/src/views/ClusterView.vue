@@ -49,14 +49,21 @@
             <div v-for="h in hosts" :key="h.id" class="hl-row">
               <span class="hl-name"><i class="dot" :class="h.gateway_excluded ? 'warn' : (h.online ? 'ok' : 'off')"></i>{{ h.name }}</span>
               <span class="badge" :class="hostBadge(h)">{{ hostStateText(h) }}</span>
-              <code class="mono hl-model">{{ h.model_name || '未加载模型' }}</code>
+              <code class="mono hl-model" :title="h.model_name || ''">{{ h.model_name || '未加载模型' }}</code>
               <span class="hl-speed">{{ h.gen_speed_tps ? h.gen_speed_tps.toFixed(1) + ' t/s' : '—' }}</span>
-              <span class="hl-meta">
-                <span v-if="h.cpu_pct != null">CPU {{ Math.round(h.cpu_pct) }}%</span>
-                <span v-if="h.mem_pct != null">内存 {{ h.mem_pct }}%</span>
-                <span v-if="gpuPct(h) != null">GPU {{ gpuPct(h) }}%</span>
-                <span v-if="h.gateway_excluded" class="warn">已排除出网关</span>
+              <!-- 负载升级成微型量表：名+条+数三段对齐，多主机可横向扫读 -->
+              <span class="hl-meters">
+                <span class="hm" v-if="h.cpu_pct != null">
+                  <label>CPU</label><span class="hm-bar"><i :style="{ width: Math.min(100, h.cpu_pct) + '%' }"></i></span><b class="mono">{{ Math.round(h.cpu_pct) }}%</b>
+                </span>
+                <span class="hm" v-if="h.mem_pct != null">
+                  <label>内存</label><span class="hm-bar"><i :style="{ width: Math.min(100, h.mem_pct) + '%' }"></i></span><b class="mono">{{ Math.round(h.mem_pct) }}%</b>
+                </span>
+                <span class="hm" v-if="gpuPct(h) != null">
+                  <label>GPU</label><span class="hm-bar"><i :style="{ width: Math.min(100, gpuPct(h)) + '%' }"></i></span><b class="mono">{{ Math.round(gpuPct(h)) }}%</b>
+                </span>
               </span>
+              <span class="hl-meta" v-if="h.gateway_excluded"><span class="warn">已排除出网关</span></span>
             </div>
             <div v-if="!hosts.length" class="hl-empty">暂无主机</div>
           </div>
@@ -780,8 +787,17 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 .hl-row:last-child { border-bottom: none; }
 .hl-row:hover { background: var(--card-inset); }
 .hl-name { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--text); min-width: 130px; }
-.hl-model { flex: 1; min-width: 160px; font-size: 12px; background: var(--inset-bg); padding: 2px 8px; border-radius: 4px; }
-.hl-speed { font-size: 13px; font-weight: 600; color: var(--cyan); min-width: 72px; text-align: right; }
+/* 模型胶囊不再 flex:1——超宽屏下曾被拉成 2300px 空槽（用户「赶工」观感主因），
+   改为内容宽 + 超长省略 */
+.hl-model { flex: 0 1 auto; min-width: 120px; max-width: 46vw; font-size: 12px; background: var(--inset-bg);
+  padding: 3px 10px; border-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--cyan); }
+.hl-speed { font-size: 13px; font-weight: 600; color: var(--cyan); min-width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
+.hl-meters { display: flex; gap: 18px; margin-left: auto; flex: none; }
+.hm { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--text-faint); }
+.hm label { width: 28px; letter-spacing: .3px; }
+.hm-bar { width: 58px; height: 4px; border-radius: 2px; background: var(--inset-bg); overflow: hidden; }
+.hm-bar i { display: block; height: 100%; min-width: 2px; border-radius: 2px; background: var(--cyan); opacity: .75; transition: width .3s; }
+.hm b { width: 40px; text-align: right; font-weight: 500; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .hl-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); }
 .hl-empty { text-align: center; color: var(--text-faint); padding: 24px; }
 /* 两列布局 */
@@ -870,12 +886,12 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
   background: linear-gradient(180deg, var(--cyan), transparent); opacity: 0.55;
 }
 .stat-card:hover { border-color: var(--card-border-hover); transform: translateY(-2px); box-shadow: 0 6px 18px rgba(0, 229, 255, 0.12); }
-.sc-k { font-size: 11px; color: var(--text-faint); letter-spacing: 0.4px; }
-.sc-v { font-size: 20px; color: var(--text); font-weight: 600; line-height: 1.2; }
-.sc-sub { font-size: 13px; color: var(--text-dim); font-weight: 400; margin-left: 2px; }
+.sc-k { font-size: 10px; color: var(--text-faint); letter-spacing: 1.5px; text-transform: uppercase; }
+.sc-v { font-size: 26px; color: var(--text); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.sc-sub { font-size: 13px; color: var(--text-dim); font-weight: 400; margin-left: 3px; }
 .sc-foot { font-size: 11px; color: var(--text-faint); margin-top: 2px; }
-.sc-url { font-size: 13px; word-break: break-all; font-weight: 500; }
-.sc-host { font-size: 16px; }
+.sc-url { font-size: 14px; word-break: break-all; font-weight: 500; letter-spacing: 0; }
+.sc-host { font-size: 18px; }
 .stat-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
 /* Key 详情 */
 .kd { display: flex; flex-direction: column; gap: 18px; }
