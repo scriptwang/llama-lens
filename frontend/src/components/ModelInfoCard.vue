@@ -38,7 +38,7 @@
 
 <script setup>
 import { computed } from 'vue'
-import { fmtNum, fmtBytes, fmtParams } from '../utils'
+import { fmtNum, fmtBytes, fmtSize, fmtParams } from '../utils'
 
 const props = defineProps({
   model: { type: Object, default: () => ({}) }
@@ -49,7 +49,7 @@ const modalities = computed(() => props.model.modalities || {})
 const mmprojText = computed(() => {
   const p = props.model.mmproj_path
   if (!p) return null
-  const s = props.model.mmproj_size ? ` · ${fmtBytes(props.model.mmproj_size)}` : ''
+  const s = props.model.mmproj_size ? ` · ${fmtSize(props.model.mmproj_size)}` : ''
   return p.split('/').pop() + s
 })
 
@@ -59,7 +59,7 @@ const compactRows = computed(() => {
   const rows = []
   if (m.n_params) rows.push(['参数量', fmtParams(m.n_params)])
   if (m.n_layers) rows.push(['层数', `${fmtNum(m.n_layers)} 层`])
-  if (m.file_size) rows.push(['文件体积', fmtBytes(m.file_size)])
+  if (m.file_size) rows.push(['文件体积', fmtSize(m.file_size)])
   const ctxv = m.n_ctx ?? m.max_model_len
   if (ctxv) rows.push(['上下文', fmtNum(ctxv)])
   if (m.n_vocab) rows.push(['词表', fmtNum(m.n_vocab)])
@@ -73,7 +73,7 @@ const metaRows = computed(() => {
   const pairs = [
     ['路径', m.path],
     ['参数量', m.n_params ? `${fmtNum(m.n_params)} (${fmtParams(m.n_params)})` : null],
-    ['文件体积', m.file_size ? fmtBytes(m.file_size) : null],
+    ['文件体积', m.file_size ? fmtSize(m.file_size) : null],
     ['量化', m.quantization || m.ftype || null],
     ['嵌入维度', m.hidden_size != null ? fmtNum(m.hidden_size) : (m.n_embd != null ? fmtNum(m.n_embd) : null)],
     ['FFN 维度', m.intermediate_size != null ? fmtNum(m.intermediate_size) : null],

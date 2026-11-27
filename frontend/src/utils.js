@@ -18,6 +18,14 @@ export function fmtBytes(v) {
   return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)} ${units[i]}`
 }
 
+// 模型/权重文件体量：十进制 GB/T（gguf 工具与 llama 侧口径一致，卡片与详情同一函数，
+// 不再一个十进制一个 GiB 出两个数）。
+export function fmtSize(b) {
+  if (!b) return ''
+  const g = b / 1e9
+  return g >= 1000 ? (g / 1000).toFixed(1) + 'T' : (g >= 100 ? Math.round(g) + 'G' : g.toFixed(1) + 'G')
+}
+
 export function fmtPct(v, digits = 1) {
   if (v === null || v === undefined || Number.isNaN(v)) return '—'
   return `${Number(v).toFixed(digits)}%`

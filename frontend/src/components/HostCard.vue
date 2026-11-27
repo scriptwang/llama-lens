@@ -53,7 +53,7 @@
 
 <script setup>
 import { computed, ref, onMounted } from 'vue'
-import { fmtParams, fmtTokens, sparkPath, useCountUp, alertLevel } from '../utils'
+import { fmtParams, fmtTokens, fmtSize, sparkPath, useCountUp, alertLevel } from '../utils'
 
 const props = defineProps({
   host: { type: Object, required: true }
@@ -136,12 +136,6 @@ function fmtBw(mib) {
   return g >= 10 ? String(Math.round(g)) : g.toFixed(1)
 }
 const bwText = computed(() => fmtBw(props.host.mem_bw_read_mib_s) + '/' + fmtBw(props.host.mem_bw_write_mib_s))
-// 模型体量（引擎上报字节）：十进制 G/T，与 llama 系工具口径一致
-function fmtSize(b) {
-  if (!b) return ''
-  const g = b / 1e9
-  return g >= 1000 ? (g / 1000).toFixed(1) + 'T' : (g >= 100 ? Math.round(g) + 'G' : g.toFixed(1) + 'G')
-}
 function gpuMemText(g) {
   if (g.mem_total_mb) return fmtG(g.mem_used_mb) + '/' + fmtG(g.mem_total_mb)
   return g.mem_pct === null || g.mem_pct === undefined ? '' : '显存 ' + Math.round(g.mem_pct) + '%'

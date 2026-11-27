@@ -337,6 +337,11 @@ class HostMonitor:
         now = time.time()
         hm = self.ssh_poller.metrics
         block = self.engine.snapshot_block(hm, gen, prompt, source)
+        # 分片模型体量归一在此一处：卡片、详情 WS、告警全消费这个块，
+        # 各端再各自聚合会口径打架（详情页曾显示单片 51.1GiB ≠ 卡片 83.6G）。
+        _mdl = block.get("model")
+        if isinstance(_mdl, dict) and _mdl.get("path"):
+            _mdl["file_size"] = model_total_size(self.cfg.id, _mdl["path"], _mdl.get("file_size"))
         if self._auto:
             # auto 主机把「怎么认出来的」带出去：顶栏类型徽章、主机表单的【检测】都读这几个键
             block = dict(block)
@@ -477,9 +482,9 @@ class HostMonitor:
             "ssh_ok": hm.get("reachable", False),
             "model_name": model.get("name", ""),
             "n_params": model.get("n_params"),
-            # 已加载模型的体量：分片模型按模型索引聚合同目录全部片求和（model_total_size），
-            # 非分片取引擎 file_size；n_params 仅 ninfer 类引擎有（llama props 不报），缺则不显
-            "model_file_size": model_total_size(self.cfg.id, model.get("path"), model.get("file_size")),
+            # 已加载模型的体量：分片合计已在 snapshot 块处归一（model_total_size），卡片直取；
+            # n_params 仅 ninfer 类引擎有（llama props 不报），缺则不显
+            "model_file_size": model.get("file_size"),
             "gen_speed_tps": ll.get("gen_speed_tps", 0.0),
             # prefill 速率（prompt tokens/s，ninfer/basalt/vllm metrics 有则带）：集群卡与 tok/s 同排展示
             "prompt_speed_tps": ll.get("prompt_speed_tps", 0.0),
