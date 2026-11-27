@@ -86,11 +86,11 @@
     <el-table v-else :data="pagedModels" v-loading="loading" size="small" stripe @sort-change="onSort">
       <el-table-column label="模型" min-width="260" prop="name" sortable="custom">
         <template #default="{ row }">
-          <div class="mt-name mt-jump" title="在文件页中定位" @click="jump(row)">{{ row.name }}
+          <div class="mt-name mt-jump" :title="row.name + '（点击在文件页定位）'" @click="jump(row)">{{ row.name }}
             <el-tag v-if="row.auxiliary" size="small" type="info" effect="plain" class="mt-aux"
                     :title="`附属文件（命中 ${row.auxiliary}）：可作为 --mmproj 等参数，不能作为主模型`">附属</el-tag>
           </div>
-          <div class="mt-path mt-jump" title="在文件页中定位" @click="jump(row)">{{ row.path }}</div>
+          <div class="mt-path mt-jump" :title="row.path + '（点击在文件页定位）'" @click="jump(row)">{{ row.path }}</div>
         </template>
       </el-table-column>
       <el-table-column label="类型" width="170" prop="kind" sortable="custom">
@@ -105,25 +105,32 @@
       <el-table-column label="修改时间" width="100" align="right" prop="mtime" sortable="custom">
         <template #default="{ row }">{{ fmtDate(row.mtime) }}</template>
       </el-table-column>
-      <el-table-column label="量化" width="110" prop="quant" sortable="custom">
+      <el-table-column label="量化" width="180" prop="quant" sortable="custom">
         <template #default="{ row }">
-          <el-tag v-if="row.quant" size="small" effect="plain">{{ row.quant }}</el-tag>
+          <el-tag v-if="row.quant" size="small" effect="plain" class="mt-quant" :title="row.quant">{{ row.quant }}</el-tag>
           <span v-else class="mt-muted">—</span>
         </template>
       </el-table-column>
       <el-table-column label="mmproj" min-width="180" prop="mmproj" sortable="custom">
         <template #default="{ row }">
           <template v-if="row.mmproj">
-            <div class="mt-name">{{ row.mmproj_name }}</div>
-            <div class="mt-path">{{ row.mmproj }}</div>
+            <div class="mt-name" :title="row.mmproj_name">{{ row.mmproj_name }}</div>
+            <div class="mt-path" :title="row.mmproj">{{ row.mmproj }}</div>
           </template>
           <span v-else class="mt-muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="占用服务" min-width="150" prop="used" sortable="custom">
+      <el-table-column label="占用服务" min-width="170" prop="used" sortable="custom">
         <template #default="{ row }">
-          <el-tag v-for="s in row.used_by" :key="s" size="small" type="success" effect="plain" class="mt-svc-tag">{{ s }}</el-tag>
-          <span v-if="!row.used_by.length" class="mt-muted">—</span>
+          <!-- 单行：首个服务名（截断）+「+N」徽章，全量进 title——11 个实例竖排曾把行高撑到 285px -->
+          <div v-if="row.used_by.length" class="mt-svc-cell">
+            <el-tag size="small" type="success" effect="plain" class="mt-svc-tag" :title="row.used_by.join('、')">
+              <span class="mt-svc-txt">{{ row.used_by[0] }}</span>
+            </el-tag>
+            <el-tag v-if="row.used_by.length > 1" size="small" type="success" effect="plain" class="mt-svc-more"
+                    :title="row.used_by.join('、')">+{{ row.used_by.length - 1 }}</el-tag>
+          </div>
+          <span v-else class="mt-muted">—</span>
         </template>
       </el-table-column>
       <el-table-column label="适配预估" min-width="220" prop="fit" sortable="custom">
@@ -387,22 +394,30 @@ onBeforeUnmount(() => { if (pollTimer) clearTimeout(pollTimer) })
 .mt-mem { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .mt-mem-tag { font-family: var(--font-mono, monospace); }
 .mt-mem-none { color: var(--text-dim, #888); font-size: 12px; }
-.mt-name { font-weight: 500; }
+/* 名称/路径单行截断（用户「这里展示有问题」：长哈希名/深路径 break-all 折 4-6 行，
+   行高被撑到 147px+；完整值进 title 悬停） */
+.mt-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mt-jump { cursor: pointer; }
 .mt-jump:hover { color: var(--lc-primary, #409eff); text-decoration: underline; }
 .mt-path {
   font-size: 11px;
   color: var(--text-dim, #888);
   font-family: var(--font-mono, monospace);
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.mt-quant { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .mt-muted { color: var(--text-dim, #888); }
 .mt-scan-meta { font-size: 12px; color: var(--text-dim, #888); white-space: nowrap; }
 .mt-scan-meta.busy { color: var(--lc-primary, #409eff); animation: mt-breathe 1.6s ease-in-out infinite; }
 @keyframes mt-breathe { 50% { opacity: 0.45; } }
 .mt-scan-warn { color: #e6a23c; margin-left: 6px; cursor: help; }
 .mt-scan-skip { margin-left: 6px; cursor: help; opacity: 0.75; }
-.mt-svc-tag { margin-right: 4px; }
+.mt-svc-cell { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.mt-svc-tag { min-width: 0; overflow: hidden; }
+.mt-svc-txt { display: block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mt-svc-more { flex: none; }
 .mt-fit-note { font-size: 11px; color: var(--text-dim, #888); margin-top: 3px; }
 .mt-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 .mt-stat {
