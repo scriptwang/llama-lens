@@ -699,25 +699,27 @@ watch(tab, (v) => {
 </script>
 
 <style scoped>
+/* 与主机详情页 Tab 条同档：紧凑、单行、sticky。改这里要同步 HostDetailView .tabs */
 .tabs {
   position: sticky;
   top: 56px;
   z-index: 19;
   display: flex;
-  gap: 6px;
-  padding: 14px 24px 0;
+  gap: 2px;
+  padding: 4px 16px 0;
   background: color-mix(in srgb, var(--bg) 85%, transparent);
   backdrop-filter: blur(12px);
 }
 .tabs button {
-  padding: 8px 20px;
-  font-size: 13px;
-  font-weight: 600;
+  padding: 3px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
   color: var(--text-dim);
   background: transparent;
   border: 1px solid transparent;
   border-bottom: none;
-  border-radius: 8px 8px 0 0;
+  border-radius: 6px 6px 0 0;
   cursor: pointer;
   transition: color .15s, background .15s;
 }
@@ -727,7 +729,7 @@ watch(tab, (v) => {
   background: var(--card-bg);
   border-color: var(--card-border);
 }
-.body { padding: 20px 24px; }
+.body { padding: 20px 24px; max-width: 1640px; margin: 0 auto; }
 .tab-pane { display: flex; flex-direction: column; gap: 16px; animation: pane-in .18s ease; }
 @keyframes pane-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .card { padding: 18px 20px; transition: border-color .2s; }
@@ -789,10 +791,10 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 .hl-name { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--text); min-width: 130px; }
 /* 模型胶囊不再 flex:1——超宽屏下曾被拉成 2300px 空槽（用户「赶工」观感主因），
    改为内容宽 + 超长省略 */
-.hl-model { flex: 0 1 auto; min-width: 120px; max-width: 46vw; font-size: 12px; background: var(--inset-bg);
+.hl-model { flex: 0 1 auto; min-width: 120px; max-width: 420px; font-size: 12px; background: var(--inset-bg);
   padding: 3px 10px; border-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--cyan); }
 .hl-speed { font-size: 13px; font-weight: 600; color: var(--cyan); min-width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
-.hl-meters { display: flex; gap: 18px; margin-left: auto; flex: none; }
+.hl-meters { display: flex; gap: 14px; margin-left: auto; flex: none; }
 .hm { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--text-faint); }
 .hm label { width: 28px; letter-spacing: .3px; }
 .hm-bar { width: 58px; height: 4px; border-radius: 2px; background: var(--inset-bg); overflow: hidden; }
@@ -890,7 +892,7 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 .sc-v { font-size: 26px; color: var(--text); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .sc-sub { font-size: 13px; color: var(--text-dim); font-weight: 400; margin-left: 3px; }
 .sc-foot { font-size: 11px; color: var(--text-faint); margin-top: 2px; }
-.sc-url { font-size: 14px; word-break: break-all; font-weight: 500; letter-spacing: 0; }
+.sc-url { font-size: 16px; word-break: break-all; font-weight: 500; letter-spacing: 0; }
 .sc-host { font-size: 18px; }
 .stat-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
 /* Key 详情 */

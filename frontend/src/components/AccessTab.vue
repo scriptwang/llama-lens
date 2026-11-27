@@ -456,7 +456,7 @@ const hoverCls = computed(() => {
 /* 连接参数 */
 .cfg { display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; }
 .cfg-item { display: flex; flex-direction: column; gap: 5px; }
-.cfg-item.grow { flex: 1; min-width: 260px; }
+.cfg-item.grow { flex: 1 1 420px; min-width: 260px; max-width: 640px; }
 .cfg-k { font-size: 11px; color: var(--text-faint); }
 .model-sel { width: 100%; }
 .warn-box {
@@ -478,7 +478,7 @@ const hoverCls = computed(() => {
   font-family: var(--mono, ui-monospace, monospace); resize: vertical;
 }
 /* 模型单价 */
-.prices { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.prices { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-width: 760px; }
 .price-row { display: flex; align-items: center; gap: 10px; }
 .price-row.head { font-size: 11px; color: var(--text-faint); }
 .price-row.head span { font-size: 11px; }
