@@ -384,6 +384,38 @@
         <h2>功耗审计（{{ hostLabel || hostId }}）</h2>
         <span class="dim">空闲开始 / 中断 / 动作 / 唤醒 / 报告</span>
       </div>
+      <!-- 时间轴泳道：啥时候干了啥，一眼看完；明细仍在下表。
+           类名刻意用 audtl-*：.tl/.tl-* 已被本组件的 24 小时窗口刷子占（同名会把 SVG 塞进 30px 高的 flex 带） -->
+      <div class="audtl" v-if="tlEvents.length">
+        <div class="audtl-cap dim">
+          近 {{ AUD_DAYS }} 天 · {{ tlEvents.length }} 条<template v-if="tlTrunc">（事件超上限，仅最近 {{ tlEvents.length }} 条）</template>
+          · 悬停看点
+          <span class="audtl-key"><i class="k-idle"></i>空闲开始</span>
+          <span class="audtl-key"><i class="k-idle-o"></i>空闲中断</span>
+          <span class="audtl-key"><i class="k-susp"></i>挂起</span>
+          <span class="audtl-key"><i class="k-off"></i>关机</span>
+          <span class="audtl-key"><i class="k-wake"></i>唤醒</span>
+          <span class="audtl-key"><i class="k-cfg"></i>配置/其他</span>
+        </div>
+        <svg class="audtl-svg" :viewBox="'0 0 ' + TL_W + ' ' + TL_H">
+          <g v-for="(t, i) in tlTicks" :key="'g' + i">
+            <line :x1="t.x" :y1="TL_TOP" :x2="t.x" :y2="TL_TOP + TL_LANES.length * TL_LH" class="audtl-grid" />
+            <text :x="t.x" :y="TL_H - 8" class="audtl-tick" text-anchor="middle">{{ t.label }}</text>
+          </g>
+          <g v-for="(ln, i) in TL_LANES" :key="'l' + i">
+            <line :x1="TL_L" :y1="tlLaneY(i)" :x2="TL_W - TL_R" :y2="tlLaneY(i)" class="audtl-base" />
+            <text :x="TL_L - 10" :y="tlLaneY(i) + 4" class="audtl-lane" text-anchor="end">{{ ln }}</text>
+          </g>
+          <template v-for="(e, i) in tlEvents" :key="'e' + i">
+            <rect v-if="e.shape === 'r'" :x="e.x - 4" :y="e.y - 4" width="8" height="8" rx="2" :class="e.cls">
+              <title>{{ e.tip }}</title>
+            </rect>
+            <circle v-else :cx="e.x" :cy="e.y" :r="e.r" :class="e.cls">
+              <title>{{ e.tip }}</title>
+            </circle>
+          </template>
+        </svg>
+      </div>
       <div class="aud-bar">
         <label class="aud-size">每页
           <select v-model.number="audLimit">
@@ -536,6 +568,83 @@ function gotoAudPage(p) {
 watch([audLimit, () => props.hostId], () => {
   audPage.value = 1
   loadActions()
+})
+
+// ---- 审计时间轴：近 30 天事件按泳道画点（啥时候干了啥），明细仍走下表分页 ----
+const AUD_DAYS = 30
+const TL_W = 1000
+const TL_L = 62
+const TL_R = 12
+const TL_TOP = 10
+const TL_LH = 30
+const TL_LANES = ['空闲', '动作', '唤醒', '配置']
+const TL_H = TL_TOP + TL_LANES.length * TL_LH + 26
+const TL_LIMIT = 200   // 端点上限；触顶时诚实标注截断
+// 未知 action 落「配置」泳道灰点：新增事件类型不会把图弄崩，只是暂时不分类
+const TL_MAP = {
+  idle_start: { lane: 0, shape: 'c', cls: 'tl-idle' },
+  idle_break: { lane: 0, shape: 'co', cls: 'tl-idle-o' },
+  idle_break_offline: { lane: 0, shape: 'co', cls: 'tl-idle-o' },
+  action_suspend: { lane: 1, shape: 'r', cls: 'tl-amber' },
+  suspend: { lane: 1, shape: 'r', cls: 'tl-amber' },
+  action_poweroff: { lane: 1, shape: 'r', cls: 'tl-red' },
+  poweroff: { lane: 1, shape: 'r', cls: 'tl-red' },
+  action_log: { lane: 1, shape: 'ro', cls: 'tl-amber-o' },
+  action_error: { lane: 1, shape: 'ro', cls: 'tl-red' },
+  wake: { lane: 2, shape: 'c', cls: 'tl-green' },
+  wake_error: { lane: 2, shape: 'c', cls: 'tl-red' },
+  config: { lane: 3, shape: 'c', cls: 'tl-dim' },
+  power_report: { lane: 3, shape: 'c', cls: 'tl-dim' },
+  mac_refresh: { lane: 3, shape: 'c', cls: 'tl-dim' },
+  mac_refresh_error: { lane: 3, shape: 'c', cls: 'tl-dim' },
+  mac_corrected: { lane: 3, shape: 'c', cls: 'tl-dim' }
+}
+const tlRaw = ref([])
+const tlTrunc = ref(false)
+
+async function loadTl() {
+  try {
+    const r = await api.powerActions({ mid: props.hostId, limit: TL_LIMIT })
+    const from = Math.floor(Date.now() / 1000) - AUD_DAYS * 86400
+    tlRaw.value = (r.rows || []).filter(a => a.ts >= from)
+    tlTrunc.value = (r.rows || []).length >= TL_LIMIT
+  } catch (e) { tlRaw.value = []; tlTrunc.value = false }
+}
+watch(() => props.hostId, loadTl)
+
+function tlLaneY(i) { return TL_TOP + i * TL_LH + TL_LH / 2 }
+const tlTicks = computed(() => {
+  const now = Date.now() / 1000
+  const t0 = now - AUD_DAYS * 86400
+  // 网格线钉在本地午夜：5 天一档，刻度与「天」这个自然单位对齐，不随加载时刻漂移
+  const mid0 = new Date().setHours(0, 0, 0, 0) / 1000
+  const out = []
+  for (let k = 0; k <= AUD_DAYS; k += 5) {
+    const t = mid0 - k * 86400
+    if (t < t0) break
+    const d = new Date(t * 1000)
+    out.push({
+      x: TL_L + (t - t0) / (now - t0) * (TL_W - TL_L - TL_R),
+      label: String(d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
+    })
+  }
+  return out
+})
+const tlEvents = computed(() => {
+  const now = Date.now() / 1000
+  const t0 = now - AUD_DAYS * 86400
+  const span = now - t0
+  return tlRaw.value.map(a => {
+    const m = TL_MAP[a.action] || { lane: 3, shape: 'c', cls: 'tl-dim' }
+    return {
+      x: TL_L + (Math.min(Math.max(a.ts, t0), now) - t0) / span * (TL_W - TL_L - TL_R),
+      y: tlLaneY(m.lane),
+      shape: m.shape,
+      r: m.shape === 'co' ? 3.6 : 4,
+      cls: m.cls,
+      tip: ts(a.ts) + ' · ' + actionText(a.action) + (a.detail ? '\n' + a.detail : '')
+    }
+  })
 })
 // ---- 功耗分析：时间区间选择（快捷档 + 自定义），选定即按区间重算 ----
 const PR_PRESETS = [
@@ -807,16 +916,20 @@ function stateText(x) {
   return (x.raw_state && x.raw_state !== x.state) ? t + '（抖动中）' : t
 }
 function actionBadge(a) {
-  if (a === 'poweroff' || a === 'action_error' || a === 'wake_error') return 'danger'
-  if (a === 'suspend' || a === 'idle_start') return 'warn'
+  const k = String(a || '').replace(/^action_/, '')
+  if (k === 'poweroff' || k === 'error' || a === 'wake_error' || a === 'mac_refresh_error') return 'danger'
+  if (k === 'suspend' || a === 'idle_start' || a === 'idle_break') return 'warn'
+  if (a === 'config' || a === 'power_report' || String(a || '').startsWith('mac_')) return 'dim'
   return 'ok'
 }
 function actionText(a) {
   return {
-    idle_start: '空闲开始', idle_break: '空闲中断', log: '记录 log', suspend: '挂起',
-    poweroff: '关机', wake: 'WOL 唤醒', mac_corrected: 'MAC 纠正',
-    mac_refresh: 'MAC 刷新', mac_refresh_error: 'MAC 刷新失败',
-    action_error: '动作失败', wake_error: '唤醒失败', idle_break_offline: '离线重置'
+    idle_start: '空闲开始', idle_break: '空闲中断', log: '记录 log', action_log: '记录 log',
+    suspend: '挂起', action_suspend: '挂起',
+    poweroff: '关机', action_poweroff: '关机',
+    action_error: '动作失败', wake: 'WOL 唤醒', wake_error: '唤醒失败',
+    mac_corrected: 'MAC 纠正', mac_refresh: 'MAC 刷新', mac_refresh_error: 'MAC 刷新失败',
+    idle_break_offline: '离线重置', config: '配置变更', power_report: '夜间报告'
   }[a] || a
 }
 function ok(v) { return v ? 'y' : 'n' }
@@ -865,6 +978,7 @@ async function loadAll() {
     applyPolicy(p)
   } catch (e) { console.error('[power] 加载失败', e) }
   loadActions()
+  loadTl()
 }
 
 async function loadHistory(w) {
@@ -1512,6 +1626,32 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .pr-head :deep(.el-date-editor--datetimerange) { flex: none; width: 300px; max-width: 300px; --el-date-editor-width: 300px; }
 .pr-head :deep(.el-range-input) { font-size: 12px; }
 .pr-win { font-size: 11px; margin: 2px 0 6px; }
+
+/* 审计时间轴（SVG 泳道）：一类一色，实心=发生，空心=反向/中性事件 */
+.audtl { margin: 2px 0 12px; }
+.audtl-cap { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 11px; margin-bottom: 2px; }
+.audtl-key { display: inline-flex; align-items: center; gap: 5px; color: var(--text-dim); }
+.audtl-key i { width: 9px; height: 9px; display: inline-block; }
+.audtl-key .k-idle { border-radius: 50%; background: var(--cyan); }
+.audtl-key .k-idle-o { border-radius: 50%; border: 1.5px solid var(--cyan); }
+.audtl-key .k-susp { border-radius: 2px; background: var(--amber); }
+.audtl-key .k-off { border-radius: 2px; background: var(--red); }
+.audtl-key .k-wake { border-radius: 50%; background: var(--green); }
+.audtl-key .k-cfg { border-radius: 50%; background: var(--text-faint); }
+.audtl-svg { width: 100%; height: auto; display: block; }
+.audtl-grid { stroke: var(--card-border); stroke-width: 1; }
+.audtl-base { stroke: rgba(143, 163, 200, 0.14); stroke-width: 1; }
+.audtl-lane { fill: var(--text-dim); font-size: 12px; }
+.audtl-tick { fill: var(--text-faint); font-size: 10px; }
+.audtl-svg circle, .audtl-svg rect { cursor: pointer; }
+.audtl-svg circle:hover, .audtl-svg rect:hover { stroke: #fff; stroke-width: 1; }
+.tl-idle { fill: var(--cyan); opacity: 0.85; }
+.tl-idle-o { fill: rgba(0, 229, 255, 0.08); stroke: var(--cyan); stroke-width: 1.4; }
+.tl-amber { fill: var(--amber); opacity: 0.9; }
+.tl-amber-o { fill: rgba(255, 197, 61, 0.08); stroke: var(--amber); stroke-width: 1.4; }
+.tl-red { fill: var(--red); opacity: 0.9; }
+.tl-green { fill: var(--green); opacity: 0.9; }
+.tl-dim { fill: var(--text-faint); opacity: 0.8; }
 
 /* 审计表 */
 .aud-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; font-size: 12px; }
