@@ -31,12 +31,9 @@
       </div>
 
       <div class="hgrid">
-        <!-- 左：实时态 -->
+        <!-- 信息层一行横铺，趋势图独占整卡宽（用户：红框放大成绿框，左半留白是浪费）。
+             估算功耗大字已在卡头右上，这里不再重复一行 -->
         <div class="hstate">
-          <div class="hrow">
-            <span class="dim">估算功耗</span>
-            <b class="mono">{{ h.est_w != null ? h.est_w + ' W' : '—' }}</b>
-          </div>
           <div class="hrow" v-if="h.details">
             <span class="dim">CPU</span><span class="mono">{{ fmtPct(h.details.cpu_pct) }}</span>
             <span class="dim">GPU 合计</span><span class="mono">{{ h.gpu_total_w != null ? h.gpu_total_w + ' W' : '—' }}</span>
@@ -552,8 +549,8 @@ const nowLocal = ref('—')
 const nowFrac = ref(0)          // 当前时刻在 24 小时轴上的位置
 const sch = ref(null)
 const win = ref(3600)
-// 图高随区间：今日/昨日/多天档 15~30 小时挤在 170px 里像条虫（用户「这一坨变大啊」）
-const chartH = computed(() => win.value > 6 * 3600 ? 280 : 170)
+// 图高随区间：图已独占整卡宽（用户「红框放大成绿框」），大跨度档给足高度
+const chartH = computed(() => win.value > 6 * 3600 ? 340 : 220)
 const series = ref([])
 const tier = ref('')
 
@@ -1332,17 +1329,16 @@ onBeforeUnmount(() => {
 /* 主机卡 */
 .hhead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .est { font-size: 16px; font-weight: 700; color: var(--cyan); }
-.hgrid { display: grid; grid-template-columns: minmax(280px, 1fr) 2fr; gap: 18px; }
-@media (max-width: 900px) { .hgrid { grid-template-columns: 1fr; } }
-.hstate { display: flex; flex-direction: column; gap: 10px; }
+.hgrid { display: flex; flex-direction: column; gap: 14px; }
+.hstate { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 10px 24px; }
 .hrow { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text-dim); }
 .hrow b { color: var(--text); }
 .cond { display: flex; flex-wrap: wrap; gap: 8px; }
 /* 功耗构成条：左列留白的填充物——拆解式与顶部估算式同口径 */
-.pw-comp { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+.pw-comp { display: flex; flex-direction: row; align-items: center; gap: 10px; margin-top: 0; }
 .pw-form { font-size: 11px; color: var(--text-dim); }
 .pw-form b { color: var(--text); font-weight: 500; }
-.pw-strip { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--inset-bg); max-width: 190px; }
+.pw-strip { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--inset-bg); width: 160px; flex: none; }
 .pw-strip i { min-width: 2px; }
 .pw-strip .s-base { background: var(--text-faint); opacity: 0.5; }
 .pw-strip .s-cpu { background: var(--amber); opacity: 0.7; }
