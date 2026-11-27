@@ -279,9 +279,12 @@ def test_parse_cpu_temp_multi_socket_takes_max_package():
     assert out["package"] == 63.0
 
 
-def test_parse_cpu_temp_no_package_falls_back_to_max_core():
-    out = parse_cpu_temp("Tdie|71000\nTctl|69000\n")
-    assert out["package"] == 71.0
+def test_parse_cpu_temp_amd_tctl_priority_and_fallbacks():
+    # AMD（0723348）：Tctl = BIOS 显示温度（=Tdie+热偏移）优先，Tdie 兜底
+    assert parse_cpu_temp("Tdie|71000\nTctl|69000\n")["package"] == 69.0
+    assert parse_cpu_temp("Tdie|71000\n")["package"] == 71.0
+    # 无任何汇总传感器才退最高核温
+    assert parse_cpu_temp("Core 0|55000\nCore 1|61000\n")["package"] == 61.0
 
 
 def test_parse_cpu_temp_empty():
@@ -417,7 +420,7 @@ def test_batch_cmd_renders_with_cpuvolt():
     from backend.pollers.ssh_host import BATCH_CMD
     rendered = BATCH_CMD.format(df_mounts="/", engine_port=8080,
                                 process_cmdline_q="x", process_name_q="x",
-                                systemd_unit_q="x")
+                                systemd_unit_q="x", bw_cmd="")
     assert "==CPUVOLT==" in rendered
 
 

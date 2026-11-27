@@ -15,9 +15,11 @@ class FakeStore:
     def __init__(self, now=None):
         self.now = now or int(time.time())
         t0 = self.now - 86400
-        # 行格式与 query_* 返回一致（不含 host_id）
+        # 行格式与 query_* 返回一致（不含 host_id）。raw 表 bw_read/bw_write/cpu_temp
+        # 三列插入后 gpu 压尾=14，与 backend/efficiency.py gpu_idx 同源，改列序两处必须同步
         self.ll = [(t, 10.0, None, None, None) for t in range(t0, self.now, 1)]
         self.hh = [(t, None, None, None, None, None, None, None, None, None, None,
+                    None, None, None,
                     json.dumps({"0": {"util": 50, "mem": 100, "temp": 60, "power": 100.0}}))
                    for t in range(t0, self.now, 2)]
 

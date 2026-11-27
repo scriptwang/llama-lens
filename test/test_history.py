@@ -8,8 +8,10 @@ def test_store_write_query(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
     store.write_engine([("h1", 1000, 10.0, 20.0, 100, None, None, 42.0, 1.0, 0.0, 0.25),
                        ("h1", 1001, 11.0, 21.0, 101, 0.9, 3.5, 72.5, 1.0, 2.0, 0.5)])
+    # 写入按表物理列序（host_id,ts,...,load_15,gpu,bw_read,bw_write,cpu_temp，ALTER 追加列在尾）
     store.write_host([("h1", 1000, 50.0, 1000.0, 100.0, 5.0, 1.0, 2.0,
-                       0.5, 0.4, 0.3, 0.2, json.dumps({"0": {"util": 90.0}}))])
+                       0.5, 0.4, 0.3, 0.2, json.dumps({"0": {"util": 90.0}}),
+                       3.0, None, 41.0)])
     rows = store.query_engine("h1", 999, 1002)
     assert len(rows) == 2
     # 新序列（kv_pct/req_running/req_waiting/cache_hit）读回（ts=1000 行 idx 6/7/8/9）
@@ -18,11 +20,12 @@ def test_store_write_query(tmp_path):
     assert r0[9] == 0.25
     hrows = store.query_host("h1", 999, 1002)
     assert len(hrows) == 1
-    assert json.loads(hrows[0][11])["0"]["util"] == 90.0
+    # raw 列序：ts,cpu,mem,buff,swap,rx,tx,proc,l1,l5,l15,bw_r,bw_w,temp,gpu（bw/temp 三列插入后 gpu=14）
+    assert json.loads(hrows[0][14])["0"]["util"] == 90.0
     # stride 下推
     for ts in range(1000, 1100, 2):
         store.write_host([("h1", ts, 1.0, None, None, None, None, None,
-                           None, None, None, None, None)])
+                           None, None, None, None, None, None, None, None)])
     assert len(store.query_host("h1", 1000, 1100, 10)) <= 11
     store.close()
 
@@ -43,7 +46,7 @@ def test_aggregate_minute(tmp_path):
     for i in range(60):
         store.write_engine([("h1", m + i, 10.0 + i, 20.0, 100 + i, None, 3.5 + i, 40.0, 2.0, 1.0, 0.4)])
         store.write_host([("h1", m + i, 50.0, 1000.0 + i, None, 1.0, 1.0,
-                           2.0, None, None, None, None, None)])
+                           2.0, None, None, None, None, None, 2.0, 4.0, 41.0)])
     store.aggregate_minute("h1", m)
     ll = store.query_engine_1m("h1", m, m + 60)
     assert len(ll) == 1
@@ -53,11 +56,12 @@ def test_aggregate_minute(tmp_path):
     assert abs(ll[0][10] - 0.4) < 1e-9     # cache_avg（1m 列序尾 idx 10）
     hh = store.query_host_1m("h1", m, m + 60)
     assert len(hh) == 1
-    # 列序: ts, cpu_avg, mem_used_max, swap_used_max, net_rx_sum, net_tx_sum, proc_cpu_avg, gpu
+    # 列序: ts, cpu_avg, mem_used_max, swap_used_max, net_rx_sum, net_tx_sum, proc_cpu_avg, gpu, bw_read_max, bw_write_max, cpu_temp_max
     assert hh[0][1] == 50.0              # cpu_avg
     assert hh[0][2] == 1059.0            # mem_used_max
     assert hh[0][3] == 1.0               # swap_used_max
     assert hh[0][4] == 60.0              # net_rx_sum = 60 × 1.0
+    assert hh[0][8] == 2.0 and hh[0][9] == 4.0 and hh[0][10] == 41.0  # bw/temp 聚合列
     # 空分钟不产生行
     store.aggregate_minute("h1", m + 60)
     assert len(store.query_engine_1m("h1", m + 60, m + 120)) == 0
@@ -67,7 +71,8 @@ def test_aggregate_minute(tmp_path):
 def test_1m_query_stride(tmp_path):
     store = HistoryStore(str(tmp_path / "h.db"))
     for i in range(120):
-        store.write_host_1m([("h1", 1800000000 + i * 60, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, None)])
+        store.write_host_1m([("h1", 1800000000 + i * 60, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+                              None, None, None, None)])
     assert len(store.query_host_1m("h1", 1800000000, 1800007200)) == 120
     assert len(store.query_host_1m("h1", 1800000000, 1800007200, 120)) == 60  # ts%120==0 → 偶数 i
     store.close()
@@ -110,7 +115,7 @@ def test_writer_flush_and_close(tmp_path):
     assert len(store.query_engine("h1", t0, t1)) == 1
     hrows = store.query_host("h1", t0, t1)
     assert len(hrows) == 1
-    assert json.loads(hrows[0][11])["0"]["util"] == 90.0
+    assert json.loads(hrows[0][14])["0"]["util"] == 90.0   # raw gpu 压尾=14
     assert len(store.query_events("h1")) == 1
     store.close()
 

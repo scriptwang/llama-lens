@@ -63,8 +63,9 @@ def _idle_metrics():
 class FakeHistory:
     def __init__(self):
         now = int(time.time())
+        # raw 表 bw/temp 三列插入后 gpu 压尾=14（backend/power/api.py gpu_idx 同源，两处必须同步）
         self._raw_rows = [(now - i * 120, 0.0, None, None, None, None, None,
-                           None, None, None, None,
+                           None, None, None, None, None, None, None,
                            json.dumps({"0": {"util": 2.0, "power": 20.0}}))
                           for i in range(300)]
         self._1m_rows = [(now - i * 3600, 0.0, None, None, None, None, None,

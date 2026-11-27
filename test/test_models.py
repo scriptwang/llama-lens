@@ -1,6 +1,5 @@
-"""P0-2 模型管理：纯函数单测（mmproj 配对 / 适配预估 / 根去重 / 占用映射）。"""
+"""P0-2 模型管理：纯函数单测（mmproj 配对 / 适配预估 / 占用映射）。根枚举已由 modelscan findmnt 取代（691ef84），旧 _dedupe_roots 随迁删除。"""
 from backend.ctl.routers.models import (
-    _dedupe_roots,
     _fit,
     _pair_mmproj,
     _service_model_map,
@@ -73,22 +72,22 @@ def test_fit_vram_only_and_cpu_only():
     assert _fit(1, None) == {"level": "unknown", "note": "无内存数据"}
 
 
-def test_dedupe_roots():
-    assert _dedupe_roots(["/share", "/share/AI", "/models", "/share/"]) == ["/share", "/models"]
-    assert _dedupe_roots(["", "  ", "/"]) == ["/"]
-    assert _dedupe_roots(["/a/b", "/a"]) == ["/a/b", "/a"]  # 顺序保留，互不包含才去重
-
-
 def test_service_model_map():
     services = [
         {"name": "s1.service", "execstart": "ExecStart=/bin/llama-server -m /m/a.gguf --mmproj /m/a-mm.gguf -ngl 99"},
         {"name": "s2.service", "execstart": "ExecStart=/bin/llama-server --model /m/b.gguf"},
         {"name": "s3.service", "execstart": ""},
     ]
-    in_use, mm_in_use = _service_model_map(services)
+    in_use, mm_in_use, svc_paths = _service_model_map(services)
     assert in_use["/m/a.gguf"] == ["s1.service"]
     assert in_use["/m/b.gguf"] == ["s2.service"]
     assert mm_in_use["/m/a-mm.gguf"] == ["s1.service"]
+    # 第三项：每服务出现过的全部绝对路径（vLLM/SGLang 目录模型、ComfyUI 权重做前缀匹配用）。
+    # 空 ExecStart 解析失败直接跳过——s3 不出现在第三项里，不编造空条目。
+    sp = dict(svc_paths)
+    assert sp["s1.service"] == {"/m/a.gguf", "/m/a-mm.gguf"}
+    assert sp["s2.service"] == {"/m/b.gguf"}
+    assert "s3.service" not in sp
 
 
 def test_auxiliary_hit_flags_non_model_gguf():

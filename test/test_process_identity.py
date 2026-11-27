@@ -83,6 +83,7 @@ def test_batch_cmd_formats_with_empty_identity():
         process_cmdline_q=shlex.quote(""),
         systemd_unit_q=shlex.quote(""),
         df_mounts="/",
+        bw_cmd="",                 # 内存带宽段由 _detect_bw 按平台注入；无 IMC 则空
     )
     assert "PORT=\"8080\"" in cmd
     assert "[ -n '' ]" in cmd                       # 判空走这里，恒为假 → 不做名字匹配
@@ -108,7 +109,7 @@ def test_port_lookup_finds_the_process_listening_on_the_port():
         script = BATCH_CMD.format(
             engine_port=port, process_name_q=shlex.quote(""),
             process_cmdline_q=shlex.quote(""), systemd_unit_q=shlex.quote(""),
-            df_mounts="/")
+            df_mounts="/", bw_cmd="")
         out = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
                              timeout=60).stdout
         sec = split_sections(out)

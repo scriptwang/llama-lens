@@ -21,14 +21,19 @@ def _static_out(speed: str, boot: str = "boot-1") -> str:
 
 
 class FakeSSH:
-    """按脚本弹出结果；顺带记录每次命令属于静态还是批量。"""
+    """按脚本弹出结果；顺带记录每次命令属于静态/带宽探测/批量。"""
 
     def __init__(self, script):
         self.script = list(script)
         self.calls = []
 
     async def exec_command(self, cmd: str, timeout=None) -> str:
-        kind = "STATIC" if "MEMDMID" in cmd else "BATCH"
+        if "MEMDMID" in cmd:
+            kind = "STATIC"
+        elif cmd == SshPoller.BW_PROBE_CMD:
+            kind = "PROBE"    # _detect_bw：每连接代一次，紧跟静态采集成功之后
+        else:
+            kind = "BATCH"    # 注意：BATCH 模板注释里也含 uncore_imc 字样，不能按子串分类
         self.calls.append(kind)
         expected_kind, out = self.script.pop(0)
         assert kind == expected_kind, "命令类型与脚本不符: %s vs %s" % (kind, expected_kind)
@@ -53,15 +58,18 @@ def _populated_speeds(p) -> list:
 def test_static_refixed_on_reconnect():
     fake = FakeSSH([
         ("STATIC", _static_out("2533")),   # 启动：首采
+        ("PROBE", ""),                     # _detect_bw：无 IMC → 空段
         ("BATCH", "==HOSTNAME==\ntvai\n"),
         ("BATCH", None),                   # 主机重启：断线
         ("BATCH", "==HOSTNAME==\ntvai\n"), # 重连成功 → 周期内应触发静态重采
         ("STATIC", _static_out("2400")),   # 重采后的新值
+        ("PROBE", ""),
         ("BATCH", "==HOSTNAME==\ntvai\n"), # 后续周期：不得再触发静态重采
     ])
     p = _make_poller(fake)
     asyncio.run(_drive(p))
-    assert fake.calls == ["STATIC", "BATCH", "BATCH", "BATCH", "STATIC", "BATCH"], fake.calls
+    assert fake.calls == ["STATIC", "PROBE", "BATCH", "BATCH",
+                          "BATCH", "STATIC", "PROBE", "BATCH"], fake.calls
     assert _populated_speeds(p) == ["2400 MT/s"]  # 2533 旧值已被 2400 替换
     assert p.metrics["reachable"] is True
     assert p._static_done and p._static_fresh
@@ -81,12 +89,13 @@ def test_static_not_doubled_at_startup():
     """启动路径静态采集一次后，首个成功周期不得二次采集。"""
     fake = FakeSSH([
         ("STATIC", _static_out("2400")),
+        ("PROBE", ""),
         ("BATCH", "==HOSTNAME==\ntvai\n"),
         ("BATCH", "==HOSTNAME==\ntvai\n"),
     ])
     p = _make_poller(fake)
     asyncio.run(_drive_startup(p))
-    assert fake.calls == ["STATIC", "BATCH", "BATCH"]
+    assert fake.calls == ["STATIC", "PROBE", "BATCH", "BATCH"]
 
 
 async def _drive_startup(p):
@@ -98,19 +107,20 @@ async def _drive_startup(p):
 def test_static_collected_when_host_down_at_startup():
     """启动时主机离线：static 每轮循环重试（start 路径）；上线后静态必须到位。"""
     fake = FakeSSH([
-        ("STATIC", None),    # 轮1：离线
+        ("STATIC", None),    # 轮1：离线（static 失败不发 PROBE）
         ("BATCH", None),
         ("STATIC", None),    # 轮2：仍离线
         ("BATCH", None),
         ("STATIC", None),    # 轮3：仍离线
         ("BATCH", None),
         ("STATIC", _static_out("2400")),  # 轮4：上线，静态首采成功
+        ("PROBE", ""),
         ("BATCH", "==HOSTNAME==\ntvai\n"),
     ])
     p = _make_poller(fake)
     asyncio.run(_drive_down(p))
     assert fake.calls == ["STATIC", "BATCH", "STATIC", "BATCH", "STATIC", "BATCH",
-                          "STATIC", "BATCH"], fake.calls
+                          "STATIC", "PROBE", "BATCH"], fake.calls
     assert _populated_speeds(p) == ["2400 MT/s"]
     assert p.metrics["reachable"] is True
 
@@ -139,10 +149,12 @@ def test_boot_id_change_invalidates_services_cache(monkeypatch):
                         lambda sql, params=(): sqls.append((sql, params)))
     fake = FakeSSH([
         ("STATIC", _static_out("2533", "boot-A")),
+        ("PROBE", ""),
         ("BATCH", "==HOSTNAME==\ntvai\n"),
         ("BATCH", None),                      # 重启：断线
         ("BATCH", "==HOSTNAME==\ntvai\n"),  # 重连 → 静态重采
         ("STATIC", _static_out("2533", "boot-B")),
+        ("PROBE", ""),
         ("BATCH", "==HOSTNAME==\ntvai\n"),
     ])
     p = _make_poller(fake)

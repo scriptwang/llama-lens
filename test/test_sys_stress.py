@@ -121,6 +121,10 @@ def client(tmp_path, monkeypatch):
     app.state.registry = FakeRegistry(mons)
     c._mons = mons
     yield c
+    # TestClient 必须 __exit__：blocking portal 的事件循环挂在共享 ThreadPoolExecutor
+    # 的 worker 线程上，不关 portal，解释器退出时 _python_exit join 那个 worker → 永久挂死
+    # （"假 40 分钟惨案"真身；691ef84 后 create_app lifespan 变重才暴露）
+    c.__exit__(None, None, None)
     stress_mod.sessions.clear()
     stress_mod._available_cache.clear()
 
