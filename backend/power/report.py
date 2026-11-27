@@ -9,6 +9,7 @@ ts_host_1m（1 分钟聚合）现算 est/energy。
 - 离线/挂起区间无采样点 → 不计能耗（挂起实际仍有 10~20W 底耗，为下限估计）。
 兼容 Python 3.9。
 """
+from bisect import bisect_right
 import json
 import logging
 from datetime import datetime, timedelta
@@ -49,6 +50,27 @@ def _fmt_dur(sec: float) -> str:
     return "%ds" % s
 
 
+def _est_idle(r: Tuple, cfg: Dict[str, Any]) -> Tuple[float, bool]:
+    """1m 行 → (估算功耗 W, 是否空闲)。夜间报告与区间分析共用这一条判定，
+    两处口径必须一模一样，否则同一主机两个数打架。"""
+    cpu_avg = r[1]
+    gpu_json = r[7]
+    powers: List[float] = []
+    if gpu_json:
+        try:
+            data = json.loads(gpu_json)
+        except (ValueError, TypeError):
+            data = {}
+        for g in data.values():
+            if g.get("power_avg") is not None:
+                powers.append(g["power_avg"])
+    est = estimate_w(cpu_avg, powers, cfg)
+    # 历史空闲口径：cpu ≤ 阈值 且 所有卡 power < 阈值（无 GPU 视为满足）
+    idle = (cpu_avg is not None and cpu_avg <= cfg["cpu_pct"]
+            and all(p < cfg["gpu_power_w"] for p in powers))
+    return est, idle
+
+
 def _host_row_stats(rows: List[Tuple], cfg: Dict[str, Any], w0: int) -> Dict[str, Any]:
     """1m 行 → 每主机统计（在线/空闲/繁忙/能耗/小时桶）。"""
     online_sec = 0
@@ -61,26 +83,12 @@ def _host_row_stats(rows: List[Tuple], cfg: Dict[str, Any], w0: int) -> Dict[str
     hourly_n = [0] * BUCKETS
     for r in rows:
         ts = r[0]
-        cpu_avg = r[1]
-        gpu_json = r[7]
-        powers: List[float] = []
-        if gpu_json:
-            try:
-                data = json.loads(gpu_json)
-            except (ValueError, TypeError):
-                data = {}
-            for g in data.values():
-                if g.get("power_avg") is not None:
-                    powers.append(g["power_avg"])
-        est = estimate_w(cpu_avg, powers, cfg)
+        est, idle = _est_idle(r, cfg)
         online_sec += 60
         energy_wh += est * 60.0 / 3600.0
         w_max = max(w_max, est)
         w_sum += est
         w_n += 1
-        # 历史空闲口径：cpu ≤ 阈值 且 所有卡 power < 阈值（无 GPU 视为满足）
-        idle = (cpu_avg is not None and cpu_avg <= cfg["cpu_pct"]
-                and all(p < cfg["gpu_power_w"] for p in powers))
         if idle:
             idle_sec += 60
         bucket = (ts - w0) // 3600
@@ -97,6 +105,65 @@ def _host_row_stats(rows: List[Tuple], cfg: Dict[str, Any], w0: int) -> Dict[str
         "w_avg": round(w_sum / w_n, 1) if w_n else 0.0,
         "hourly": hourly,
         "hourly_n": hourly_n,
+    }
+
+
+def _bucket_bounds(w0: int, w1: int) -> List[int]:
+    """自适应分桶起点（本地时间对齐）：≤49h 按小时，更长按本地午夜。
+    桶可首尾不完整（区间不从整点/零点开始时首尾桶偏窄），只影响柱宽不影响合计口径。"""
+    if w1 - w0 <= 49 * 3600:
+        d = datetime.fromtimestamp(w0).replace(minute=0, second=0, microsecond=0)
+        step = timedelta(hours=1)
+    else:
+        d = datetime.fromtimestamp(w0).replace(hour=0, minute=0, second=0, microsecond=0)
+        step = timedelta(days=1)
+    out: List[int] = []
+    while int(d.timestamp()) < w1:
+        out.append(int(d.timestamp()))
+        d += step
+        if len(out) >= 200:      # 90 天上限 + 冗余；防参数异常时无界循环
+            break
+    return out
+
+
+def range_stats(rows: List[Tuple], cfg: Dict[str, Any], w0: int, w1: int) -> Dict[str, Any]:
+    """任意区间 [w0,w1) 的 1m 行 → 在线/空闲/繁忙/能耗/均值/峰值 + 自适应桶。
+    判定口径与 _host_row_stats 完全一致（同一 estimate_w + 空闲条件），
+    只是分桶不再固定 13 小时：夜间报告与【功耗分析】共用一套数，不打架。"""
+    online_sec = 0
+    idle_sec = 0
+    energy_wh = 0.0
+    w_max = 0.0
+    w_sum = 0.0
+    w_n = 0
+    bounds = _bucket_bounds(w0, w1)
+    wh = [0.0] * len(bounds)
+    n = [0] * len(bounds)
+    for r in rows:
+        ts = r[0]
+        est, idle = _est_idle(r, cfg)
+        online_sec += 60
+        energy_wh += est * 60.0 / 3600.0
+        w_max = max(w_max, est)
+        w_sum += est
+        w_n += 1
+        if idle:
+            idle_sec += 60
+        i = bisect_right(bounds, ts) - 1
+        if 0 <= i < len(bounds):
+            wh[i] += est * 60.0 / 3600.0
+            n[i] += 1
+    busy_sec = online_sec - idle_sec
+    return {
+        "online_sec": online_sec,
+        "idle_sec": idle_sec,
+        "busy_sec": busy_sec,
+        "energy_wh": round(energy_wh, 1),
+        "w_max": round(w_max, 1),
+        "w_avg": round(w_sum / w_n, 1) if w_n else 0.0,
+        "granularity": "hour" if (w1 - w0) <= 49 * 3600 else "day",
+        "buckets": [{"ts": b, "wh": round(wh[i], 2), "n": n[i]}
+                    for i, b in enumerate(bounds)],
     }
 
 

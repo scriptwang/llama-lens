@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from ..ctl.routers.auth import get_current_user
 from ..store import downsample, insert_breaks
 from .estimator import estimate_w, normalize_cfg
-from .report import build_report, today_report_date
+from .report import build_report, range_stats, today_report_date
 from .store import in_window, parse_hhmm, PowerStore
 from .wol import normalize_mac, PROBE_MAC_CMD, send_wol, valid_mac
 
@@ -351,6 +351,37 @@ def _power_series_ring(mon, pstore: PowerStore, mid: str, window: int) -> Dict[s
         if pts:
             series[name] = {"ts": [t for t, _ in pts], "values": [v for _, v in pts]}
     return {"window": window, "tier": "memory", "series": series}
+
+
+# ----------------------------------------------------------------------
+# 功耗分析：任意时间区间的统计 + 自适应桶（前端【功耗分析】选定即出图）
+# 数据源与夜间报告同一条：ts_host_1m + estimate_w（_est_idle），口径不打架。
+# ----------------------------------------------------------------------
+@router.get("/hosts/{mid}/range")
+async def host_power_range(request: Request, mid: str,
+                           start: int = Query(...), end: int = Query(...),
+                           user: str = Depends(get_current_user)):
+    _monitor(request, mid)
+    store = request.app.state.history
+    if store is None:
+        raise HTTPException(status_code=400, detail="历史存储未启用，无法统计区间功耗")
+    now = int(time.time())
+    if int(end) - int(start) > 90 * 86400:
+        raise HTTPException(status_code=400, detail="时间范围太长（最多 90 天）")
+    t0 = max(int(start), now - 90 * 86400)
+    t1 = min(int(end), now)
+    if t1 - t0 < 60:
+        raise HTTPException(status_code=400, detail="时间范围太短（至少 1 分钟），或该区间尚未开始")
+    pstore = _pstore(request)
+    hcfg = _host_cfg_dict(pstore, mid)
+    rows = store.query_host_1m(mid, t0, t1)
+    st = range_stats(rows, hcfg, t0, t1)
+    raw_events = store.query_events_range(mid, t0, t1, limit=200) \
+        if hasattr(store, "query_events_range") else []
+    st["events"] = [{"ts": e["ts"], "type": e["type"], "msg": e.get("msg", "")}
+                    for e in raw_events if str(e.get("type", "")).startswith("power_")]
+    st["window"] = [t0, t1]
+    return st
 
 
 # ----------------------------------------------------------------------

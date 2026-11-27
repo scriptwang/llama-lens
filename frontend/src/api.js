@@ -94,6 +94,8 @@ export const api = {
     const qs = q.toString()
     return request('GET', `/api/power/hosts/${encodeURIComponent(id)}/history${qs ? '?' + qs : ''}`)
   },
+  // 功耗分析：任意区间的统计+自适应桶+事件（选完即时出图）
+  powerRange: (id, start, end) => request('GET', `/api/power/hosts/${encodeURIComponent(id)}/range?start=${start}&end=${end}`),
   powerWake: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/wake`),
   // MAC 刷新：SSH 读现网卡真实 MAC 落库（换网卡后旧 MAC 合法但发不出去，只有在线实测能纠正）
   powerMacRefresh: (id) => request('POST', `/api/power/hosts/${encodeURIComponent(id)}/mac-refresh`),
@@ -107,8 +109,4 @@ export const api = {
     if (opts.offset) q.set('offset', String(opts.offset))
     return request('GET', `/api/power/actions?${q.toString()}`)
   },
-  powerReports: () => request('GET', '/api/power/reports'),
-  powerReport: (date, mid) => request('GET',
-    `/api/power/reports/${encodeURIComponent(date)}` + (mid ? `?mid=${encodeURIComponent(mid)}` : '')),
-  powerRegenerateReport: (date) => request('POST', `/api/power/reports/${encodeURIComponent(date)}/regenerate`),
 }

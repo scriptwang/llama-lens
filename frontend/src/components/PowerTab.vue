@@ -297,87 +297,85 @@
       </details>
     </section>
 
-    <!-- ============ 夜间报告（仅本机 · 点开哪天一行，详情就在该行正下方） ============ -->
+    <!-- ============ 功耗分析（仅本机 · 选定时间区间，图与统计即时重算） ============ -->
     <section class="glass card">
-      <div class="card-head">
-        <h2>夜间报告（{{ hostLabel || hostId }}）</h2>
-        <span class="dim">前一日 21:00 → 当日 09:30 · 估算能耗（下限值）· 只显示本机</span>
+      <div class="card-head pr-head">
+        <h2>功耗分析（{{ hostLabel || hostId }}）</h2>
+        <span class="win-switch mono">
+          <button v-for="p in PR_PRESETS" :key="p.k" :class="{ on: prKind === p.k && !prCustom }"
+                  @click="pickPreset(p.k)">{{ p.label }}</button>
+          <button :class="{ on: !!prCustom }" @click="toggleCustom">自定义</button>
+        </span>
+        <el-date-picker v-if="prCustom" v-model="prCustom" type="datetimerange" size="small"
+                        range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
+                        @change="pickCustom" />
       </div>
-      <div class="rlist" v-if="reports.length">
-        <template v-for="r in reports" :key="r.date">
-          <div class="rrow" :class="{ on: reportDate === r.date }" @click="viewReport(r.date)">
-            <span class="mono">{{ r.date }}</span>
-            <span class="dim mono">{{ ts(r.generated_at) }}</span>
-            <button class="mini" @click.stop="regen(r.date)">重新生成</button>
+      <p class="dim mono pr-win" v-if="prWin">统计区间 {{ prWinText }} · 估算能耗（下限值）· 只显示本机</p>
+      <div class="nr" v-if="prData && prData.online_sec">
+        <div class="nr-kpis">
+          <div class="nr-kpi big">
+            <span class="nr-v mono">{{ prData.energy_wh.toFixed(1) }}</span>
+            <span class="nr-k">区间能耗 Wh（{{ (prData.energy_wh / 1000).toFixed(2) }} kWh）</span>
           </div>
-          <!-- 该天的详情：紧跟在被点行下方，不在列表底部 -->
-          <div v-if="reportDate === r.date && reportHost" class="nr">
-            <div class="nr-kpis">
-              <div class="nr-kpi big">
-                <span class="nr-v mono">{{ reportHost.energy_wh.toFixed(1) }}</span>
-                <span class="nr-k">夜间能耗 Wh（{{ (reportHost.energy_wh / 1000).toFixed(2) }} kWh）</span>
-              </div>
-              <div class="nr-kpi">
-                <span class="nr-v mono">{{ nrDur(reportHost.online_sec) }}</span>
-                <span class="nr-k">在线</span>
-              </div>
-              <div class="nr-kpi idle">
-                <span class="nr-v mono">{{ nrDur(reportHost.idle_sec) }}</span>
-                <span class="nr-k">空闲</span>
-              </div>
-              <div class="nr-kpi busy">
-                <span class="nr-v mono">{{ nrDur(reportHost.busy_sec) }}</span>
-                <span class="nr-k">繁忙</span>
-              </div>
-              <div class="nr-kpi">
-                <span class="nr-v mono">{{ Math.round(reportHost.w_avg) }} W</span>
-                <span class="nr-k">平均功耗</span>
-              </div>
-              <div class="nr-kpi">
-                <span class="nr-v mono">{{ Math.round(reportHost.w_max) }} W</span>
-                <span class="nr-k">峰值功耗</span>
-              </div>
-            </div>
-
-            <div class="nr-split">
-              <div class="nr-bar">
-                <i class="seg idle" :style="{ flex: reportHost.idle_sec || 0.001 }" :title="'空闲 ' + nrDur(reportHost.idle_sec)"></i>
-                <i class="seg busy" :style="{ flex: reportHost.busy_sec || 0.001 }" :title="'繁忙 ' + nrDur(reportHost.busy_sec)"></i>
-                <i class="seg off" :style="{ flex: nrOffline || 0.001 }" :title="'无采样（离线/挂起，不计能耗） ' + nrDur(nrOffline)"></i>
-              </div>
-              <div class="nr-legend">
-                <span><i class="dot idle"></i>空闲</span>
-                <span><i class="dot busy"></i>繁忙</span>
-                <span><i class="dot off"></i>无采样（离线/挂起，不计能耗）</span>
-              </div>
-            </div>
-
-            <div class="nr-chart-title">每小时能耗（21:00 → 09:30 · Wh，悬停看数值）</div>
-            <div class="nr-cols">
-              <div class="nr-col" v-for="(v, i) in nrHourly" :key="i"
-                   :title="nrBucket(i) + ' · ' + (v ? v.toFixed(1) + ' Wh' : '无采样')">
-                <span class="nr-col-v mono" v-if="v">{{ v >= 100 ? Math.round(v) : v.toFixed(0) }}</span>
-                <div class="nr-col-bar" :class="{ hole: !v }" :style="v ? { height: (v / nrMax * 100) + '%' } : {}"></div>
-                <span class="nr-col-x mono">{{ String((21 + i) % 24).padStart(2, '0') }}</span>
-              </div>
-            </div>
-
-            <div class="nr-chart-title" v-if="reportHost.events && reportHost.events.length">功耗事件</div>
-            <div class="nr-events" v-if="reportHost.events && reportHost.events.length">
-              <div class="nr-ev" v-for="(e, i) in reportHost.events" :key="i">
-                <span class="mono dim">{{ nrHM(e.ts) }}</span>
-                <span class="nr-ev-t" :class="'k-' + (e.type || '').replace(/_/g, '-')">{{ e.type }}</span>
-                <span class="nr-ev-m">{{ e.msg }}</span>
-              </div>
-            </div>
-            <p v-else class="dim">整夜无功耗事件（未触发空闲判定/动作）。</p>
-            <p class="dim nr-note">口径：功耗 = base + CPU 模型 + Σ GPU 实测（1 分钟聚合）；挂起/离线底耗未计。</p>
+          <div class="nr-kpi">
+            <span class="nr-v mono">{{ nrDur(prData.online_sec) }}</span>
+            <span class="nr-k">在线</span>
           </div>
-          <!-- 旧报告无结构化摘要且历史库不可用时回落 Markdown 全文（同样在该行下方） -->
-          <pre v-if="reportDate === r.date && reportContent" class="rmd mono">{{ reportContent }}</pre>
-        </template>
+          <div class="nr-kpi idle">
+            <span class="nr-v mono">{{ nrDur(prData.idle_sec) }}</span>
+            <span class="nr-k">空闲</span>
+          </div>
+          <div class="nr-kpi busy">
+            <span class="nr-v mono">{{ nrDur(prData.busy_sec) }}</span>
+            <span class="nr-k">繁忙</span>
+          </div>
+          <div class="nr-kpi">
+            <span class="nr-v mono">{{ Math.round(prData.w_avg) }} W</span>
+            <span class="nr-k">平均功耗</span>
+          </div>
+          <div class="nr-kpi">
+            <span class="nr-v mono">{{ Math.round(prData.w_max) }} W</span>
+            <span class="nr-k">峰值功耗</span>
+          </div>
+        </div>
+
+        <div class="nr-split">
+          <div class="nr-bar">
+            <i class="seg idle" :style="{ flex: prData.idle_sec || 0.001 }" :title="'空闲 ' + nrDur(prData.idle_sec)"></i>
+            <i class="seg busy" :style="{ flex: prData.busy_sec || 0.001 }" :title="'繁忙 ' + nrDur(prData.busy_sec)"></i>
+            <i class="seg off" :style="{ flex: prOffline || 0.001 }" :title="'无采样（离线/挂起，不计能耗） ' + nrDur(prOffline)"></i>
+          </div>
+          <div class="nr-legend">
+            <span><i class="dot idle"></i>空闲</span>
+            <span><i class="dot busy"></i>繁忙</span>
+            <span><i class="dot off"></i>无采样（离线/挂起，不计能耗）</span>
+          </div>
+        </div>
+
+        <div class="nr-chart-title">{{ prData.granularity === 'day' ? '每日能耗' : '每小时能耗' }}（{{ prWinText }} · Wh，悬停看数值）</div>
+        <div class="nr-cols">
+          <div class="nr-col" v-for="b in prBuckets" :key="b.ts"
+               :title="prBucketLbl(b) + ' · ' + (b.n ? b.wh.toFixed(1) + ' Wh' : '无采样')">
+            <span class="nr-col-v mono" v-if="b.n">{{ b.wh >= 100 ? Math.round(b.wh) : b.wh.toFixed(0) }}</span>
+            <div class="nr-col-bar" :class="{ hole: !b.n }" :style="b.n ? { height: (b.wh / prMax * 100) + '%' } : {}"></div>
+            <span class="nr-col-x mono">{{ prTick(b) }}</span>
+          </div>
+        </div>
+
+        <div class="nr-chart-title" v-if="prData.events && prData.events.length">区间功耗事件</div>
+        <div class="nr-events" v-if="prData.events && prData.events.length">
+          <div class="nr-ev" v-for="(e, i) in prData.events" :key="i">
+            <span class="mono dim">{{ nrHM(e.ts) }}</span>
+            <span class="nr-ev-t" :class="'k-' + (e.type || '').replace(/_/g, '-')">{{ e.type }}</span>
+            <span class="nr-ev-m">{{ e.msg }}</span>
+          </div>
+        </div>
+        <p v-else class="dim">区间内无功耗事件（未触发空闲判定/动作）。</p>
+        <p class="dim nr-note">口径：功耗 = base + CPU 模型 + Σ GPU 实测（1 分钟聚合）；挂起/离线底耗未计。与夜间报告同一套算法与数据源。</p>
       </div>
-      <p v-else class="dim">暂无报告（到「报告时刻」自动生成，也可对任意日期手动重新生成）。</p>
+      <p class="dim" v-else-if="prBusy">统计中…</p>
+      <p class="dim" v-else-if="prErr">{{ prErr }}</p>
+      <p class="dim" v-else>该区间没有采样数据（离线、挂起或尚未接入）。</p>
     </section>
 
     <!-- ============ 功耗审计（本机 · 服务端分页） ============ -->
@@ -539,11 +537,20 @@ watch([audLimit, () => props.hostId], () => {
   audPage.value = 1
   loadActions()
 })
-const reports = ref([])
-const reportDate = ref('')
-const reportContent = ref('')
-const reportHost = ref(null)      // 本机结构化视图（GET /reports/{date}?mid=）
-const reportWin = ref(null)       // 统计窗口 [w0, w1]（秒），离线段=窗口-在线
+// ---- 功耗分析：时间区间选择（快捷档 + 自定义），选定即按区间重算 ----
+const PR_PRESETS = [
+  { k: 'today', label: '今日' },
+  { k: 'yday', label: '昨日' },
+  { k: 'd24', label: '24h' },
+  { k: 'd7', label: '7d' },
+  { k: 'd30', label: '30d' }
+]
+const prKind = ref('today')      // 当前快捷档（默认当天）
+const prCustom = ref(null)       // [startMs, endMs]：非空 = 自定义区间
+const prData = ref(null)         // GET /range 返回（stats + buckets + events）
+const prWin = ref(null)          // 后端钳过的实际窗口 [w0, w1]（秒）
+const prErr = ref('')
+const prBusy = ref(false)
 const policySaving = ref(false)
 const cfgSaving = ref(false)
 const waking = ref(false)
@@ -851,12 +858,11 @@ async function loadAll() {
   try {
     // 策略按主机取（改一台只管一台）：这台没保存过自己的策略时，后端回退全局行，
     // 行为与旧版一致；一旦保存过，就与其他主机彻底解耦
-    const [o, p, rp] = await Promise.all([
-      api.powerOverview(), api.powerHostPolicy(props.hostId), api.powerReports()
+    const [o, p] = await Promise.all([
+      api.powerOverview(), api.powerHostPolicy(props.hostId)
     ])
     bindOverview(o)
     applyPolicy(p)
-    reports.value = rp
   } catch (e) { console.error('[power] 加载失败', e) }
   loadActions()
 }
@@ -1029,54 +1035,91 @@ async function manualAction(action) {
   }
 }
 
-async function viewReport(date) {
-  reportDate.value = date
-  reportHost.value = null
-  reportWin.value = null
-  reportContent.value = ''
-  try {
-    const r = await api.powerReport(date, props.hostId)
-    if (r.host) {
-      reportHost.value = r.host
-      reportWin.value = r.window
-    } else {
-      reportContent.value = r.content || '该报告不含本机数据（可能主机晚于报告日期接入）。'
-    }
-  } catch (e) { reportContent.value = '加载失败：' + e.message }
-}
-
-async function regen(date) {
-  try {
-    await api.powerRegenerateReport(date)
-    await loadAll()
-    viewReport(date)
-  } catch (e) { alert('重新生成失败：' + e.message) }
-}
-
-// ---- 夜间报告：每 13 个一小时桶的能耗竖柱（21:00 → 09:30，纯 CSS 不依赖 echarts） ----
-const NR_BUCKETS = 13
-const nrOffline = computed(() => {
-  const h = reportHost.value
-  if (!h) return 0
-  const win = reportWin.value && reportWin.value[1] > reportWin.value[0]
-    ? reportWin.value[1] - reportWin.value[0] : 45000   // 21:00→09:30 = 12.5h
-  return Math.max(0, win - (h.online_sec || 0))
-})
-const nrHourly = computed(() => {
-  const h = reportHost.value
-  const out = []
-  for (let i = 0; i < NR_BUCKETS; i++) {
-    const v = h ? (h.hourly || [])[i] : 0
-    out.push(v ? Math.round(v * 10) / 10 : 0)   // 0 = 无采样桶（画虚线洞，不当 0 用）
+function prBounds() {
+  const nowS = Math.floor(Date.now() / 1000)
+  if (prCustom.value) {
+    return [Math.floor(prCustom.value[0] / 1000), Math.floor(prCustom.value[1] / 1000)]
   }
-  return out
-})
-const nrMax = computed(() => Math.max(1, ...nrHourly.value))
-function nrBucket(i) {
-  const a = String((21 + i) % 24).padStart(2, '0') + ':00'
-  const b = i === NR_BUCKETS - 1 ? '09:30' : String((22 + i) % 24).padStart(2, '0') + ':00'
-  return a + '–' + b
+  const d = new Date()
+  const day0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000
+  if (prKind.value === 'today') return [day0, nowS]
+  if (prKind.value === 'yday') return [day0 - 86400, day0]
+  const days = prKind.value === 'd7' ? 7 : prKind.value === 'd30' ? 30 : 1
+  return [nowS - days * 86400, nowS]
 }
+
+async function loadRange() {
+  const b = prBounds()
+  if (!b) return
+  prBusy.value = true
+  prErr.value = ''
+  try {
+    const d = await api.powerRange(props.hostId, b[0], b[1])
+    prData.value = d
+    prWin.value = d.window
+  } catch (e) {
+    prData.value = null
+    prWin.value = null
+    prErr.value = '统计失败：' + (e.message || e)
+  } finally {
+    prBusy.value = false
+  }
+}
+
+function pickPreset(k) {
+  prCustom.value = null
+  prKind.value = k
+  loadRange()
+}
+
+function toggleCustom() {
+  if (prCustom.value) { prCustom.value = null; loadRange(); return }   // 再点「自定义」退回快捷档
+  const d = new Date()
+  const day0 = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  prCustom.value = [day0, Date.now()]   // 自定义默认铺开今天，改两端即生效
+  loadRange()
+}
+
+function pickCustom() {
+  if (prCustom.value && prCustom.value[0] != null && prCustom.value[1] != null) loadRange()
+}
+
+const prBuckets = computed(() => (prData.value && prData.value.buckets) || [])
+const prMax = computed(() => Math.max(1, ...prBuckets.value.map(b => b.wh)))
+const prOffline = computed(() => {
+  if (!prData.value || !prWin.value) return 0
+  return Math.max(0, prWin.value[1] - prWin.value[0] - (prData.value.online_sec || 0))
+})
+// x 轴最多 ~16 个刻度，桶多则抽稀（柱子本身每个都在，tooltip 全覆盖）
+const prTickEvery = computed(() => Math.max(1, Math.ceil(prBuckets.value.length / 16)))
+function prTick(b) {
+  const i = prBuckets.value.indexOf(b)
+  if (i % prTickEvery.value) return ''
+  const d = new Date(b.ts * 1000)
+  if (prData.value && prData.value.granularity === 'day') {
+    return (d.getMonth() + 1) + '/' + String(d.getDate()).padStart(2, '0')
+  }
+  return String(d.getHours()).padStart(2, '0')
+}
+function prBucketLbl(b) {
+  const p = (n) => String(n).padStart(2, '0')
+  const f = (d) => p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  const gran = prData.value && prData.value.granularity
+  const nominal = b.ts + (gran === 'day' ? 86400 : 3600)
+  // 桶可被区间边界切短（如 7d 档首尾是不完整的天）：label 按实际统计段写，不谎称全天
+  const lo = prWin.value ? Math.max(b.ts, prWin.value[0]) : b.ts
+  const hi = prWin.value ? Math.min(nominal, prWin.value[1]) : nominal
+  return f(new Date(lo * 1000)) + ' → ' + f(new Date(hi * 1000))
+}
+const prWinText = computed(() => {
+  if (!prWin.value) return ''
+  const p = (n) => String(n).padStart(2, '0')
+  const f = (s) => {
+    const d = new Date(s * 1000)
+    return (d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  }
+  return f(prWin.value[0]) + ' → ' + f(prWin.value[1])
+})
 function nrDur(sec) {
   sec = Math.max(0, Math.round(sec || 0))
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60)
@@ -1084,9 +1127,11 @@ function nrDur(sec) {
   if (m) return m + 'm' + String(sec % 60).padStart(2, '0') + 's'
   return sec + 's'
 }
+// 区间可跨天：事件时刻带上日期，只有 HH:MM 会分不清哪天的动作
 function nrHM(ts) {
   const d = new Date(ts * 1000)
-  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+  return String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') +
+    ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
 }
 
 function startPolling() {
@@ -1102,13 +1147,13 @@ function stopPolling() {
 }
 
 async function load() {
-  await Promise.all([loadAll(), loadCfg(), loadHistory(3600)])
+  await Promise.all([loadAll(), loadCfg(), loadHistory(3600), loadRange()])
 }
 
 watch(() => props.active, (v) => {
   if (v) { load(); startPolling() } else {
-    stopPolling(); reportContent.value = ''; reportDate.value = ''
-    reportHost.value = null; reportWin.value = null
+    stopPolling()
+    prData.value = null; prWin.value = null; prErr.value = ''
   }
 })
 onMounted(() => { if (props.active) load() })
@@ -1446,18 +1491,27 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .cfg-foot-btns { display: flex; gap: 8px; align-items: center; }
 
 /* 报告 */
-.rlist { display: flex; flex-direction: column; }
-.rrow {
-  display: flex; align-items: center; gap: 16px; padding: 8px 10px;
-  border-bottom: 1px solid var(--card-border); font-size: 13px; cursor: pointer;
+/* 功耗分析：时间区间快捷档（与历史趋势同款控件语言）+ 自定义 datetimerange */
+.pr-head { flex-wrap: wrap; gap: 10px; }
+.win-switch { display: inline-flex; gap: 4px; margin-left: auto; }
+.win-switch button {
+  background: transparent;
+  border: 1px solid var(--card-border);
+  color: var(--text-dim);
+  font-size: 11px;
+  padding: 2px 10px;
+  border-radius: 12px;
+  cursor: pointer;
 }
-.rrow:hover, .rrow.on { background: var(--card-inset); }
-.rrow .mini { margin-left: auto; }
-.rmd {
-  background: var(--inset-bg); border: 1px solid var(--card-border); border-radius: 8px;
-  padding: 14px 16px; font-size: 12px; line-height: 1.7; color: var(--text-dim);
-  white-space: pre-wrap; word-break: break-all; max-height: 420px; overflow: auto; margin: 12px 0 0;
+.win-switch button.on {
+  color: var(--cyan);
+  border-color: rgba(0, 229, 255, 0.5);
+  background: rgba(0, 229, 255, 0.08);
 }
+/* el-date-picker 根节点不带 scoped 属性，必须 :deep() 从父级穿透（同 HostDetailView 的坑） */
+.pr-head :deep(.el-date-editor--datetimerange) { flex: none; width: 300px; max-width: 300px; --el-date-editor-width: 300px; }
+.pr-head :deep(.el-range-input) { font-size: 12px; }
+.pr-win { font-size: 11px; margin: 2px 0 6px; }
 
 /* 审计表 */
 .aud-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; font-size: 12px; }
