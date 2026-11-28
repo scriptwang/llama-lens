@@ -32,6 +32,48 @@ def test_req_preview_only_last_user_msg():
     assert "旧问题" not in p and "旧回答" not in p   # 历史不落库
 
 
+def test_req_preview_skips_dsh_runtime_inject():
+    """DSH 把运行时上下文作为独立 user 条目追加在真话之后——跳过取前一条。
+    prod 2026-11-28 实锤：req_preview 存成 259 字符注入块，用户话丢失。"""
+    inject = ("Time sampled while preparing turn 50, step 1: 2026-11-28T21:13:46+08:00"
+              "[Asia/Shanghai]\nBrowser time zone for this request: Asia/Shanghai. "
+              "Interpret otherwise-unqualified dates and times in this zone.\n"
+              "Elapsed since the preceding model-visible message: 22m 53s.")
+    body = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+        {"role": "user", "content": "介绍下自己"},
+        {"role": "user", "content": inject},
+    ]}).encode()
+    p = gwr._req_preview(body)
+    assert p == "介绍下自己"                     # 注入块不算本轮用户消息
+    assert "Time sampled" not in p
+
+
+def test_req_preview_concat_form_keeps_user_text_lead():
+    """正文在前、注入尾随的同条目拼接形态：行首不命中 → 整条保留（话在头部）。"""
+    body = json.dumps({"messages": [
+        {"role": "user", "content": "你好\n\nCurrent runtime context (check whether"
+                                    " this is a continuation or the first turn of a task):"},
+    ]}).encode()
+    assert gwr._req_preview(body).startswith("你好")
+
+
+def test_req_preview_inject_with_image_falls_to_prior():
+    """注入条目是 parts 形态且无图 → 跳过；真话+图在更早条目。"""
+    body = json.dumps({"messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "看这张"},
+            {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Elapsed since the preceding model-visible message: 5s."},
+        ]},
+    ]}).encode()
+    p = gwr._req_preview(body)
+    assert p.startswith("看这张") and "[image: url]" in p
+
+
 def test_req_preview_user_msg_with_image_meta():
     body = json.dumps({"messages": [
         {"role": "user", "content": "旧图"},

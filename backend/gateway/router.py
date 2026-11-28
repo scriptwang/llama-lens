@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import random
 import threading
 import time
@@ -407,9 +408,19 @@ def _scrub_media(obj):
     return obj
 
 
+# DSH harness 会把运行时上下文作为**独立 role==user 条目**追加在用户真话之后
+# （Time sampled…/Browser time zone…/Elapsed since…）。审计要存用户本轮的话：
+# 纯注入条目跳过，继续往前取。正文在前、注入尾随的拼接条目行首不命中判定，
+# 整条保留（用户话在头部，展示对得上）。
+_INJECT_HEAD = re.compile(
+    r"^\s*(Time sampled while preparing|Current runtime context"
+    r"|Browser time zone for this request|Elapsed since the preceding)"
+)
+
+
 def _last_user_text(obj):
-    """chat messages / responses input → 本轮用户消息文本（多模态带 [image:…] 元数据）。
-    找不到返回 None（调用方兜底）。"""
+    """chat messages / responses input → 本轮用户消息文本（多模态带 [image:…] 元数据；
+    DSH 运行时注入条目跳过）。找不到返回 None（调用方兜底）。"""
     items = None
     if isinstance(obj.get("messages"), list):
         items = obj["messages"]
@@ -422,6 +433,8 @@ def _last_user_text(obj):
             continue
         c = msg.get("content")
         if isinstance(c, str) and c.strip():
+            if _INJECT_HEAD.match(c):
+                continue
             return c
         if isinstance(c, list):
             parts = []
@@ -436,7 +449,10 @@ def _last_user_text(obj):
                     if isinstance(u, str):
                         parts.append(_media_meta(u) if _is_big_data_uri(u) else "[image: url]")
             if parts:
-                return "\n".join(parts)
+                joined = "\n".join(parts)
+                if len(parts) == 1 and _INJECT_HEAD.match(joined):
+                    continue
+                return joined
     return None
 
 
