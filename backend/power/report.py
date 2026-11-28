@@ -168,22 +168,24 @@ def range_stats(rows: List[Tuple], cfg: Dict[str, Any], w0: int, w1: int) -> Dic
 
 
 def build_report(history, pstore, hosts: List[Dict[str, Any]],
-                 date_str: str) -> Tuple[str, Dict[str, Any]]:
+                 date_str: str, tz=None) -> Tuple[str, Dict[str, Any]]:
     """生成报告 Markdown + 摘要。
 
     history: HistoryStore（query_host_1m / query_events_range）
     pstore: PowerStore
     hosts: [{mid, name, cfg, policy}]（policy 可缺省，缺省回退全局策略）
+    tz: 生成时间显示的时区（与判窗同源）；None=系统本地（旧行为）
     """
     w0, w1 = report_window(date_str)
-    gen_at = datetime.now()
+    gen_at = datetime.now(tz)
     total_wh = 0.0
     sections: List[str] = []
 
     lines: List[str] = []
     lines.append("# 夜间功耗报告 %s" % date_str)
     lines.append("")
-    lines.append("- 生成时间：%s（本地时区）" % gen_at.strftime("%Y-%m-%d %H:%M:%S"))
+    lines.append("- 生成时间：%s%s" % (gen_at.strftime("%Y-%m-%d %H:%M:%S"),
+                                       (" " + str(gen_at.tzname())) if gen_at.tzinfo else "（本地时区）"))
     # 窗口起始以报告日期 date_str 为准（历史日期重生成时不能用生成时间）
     start_date = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     lines.append("- 统计窗口：%s 21:00 → %s 09:30" % (start_date, date_str))

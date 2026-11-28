@@ -28,7 +28,7 @@ from typing import Any, Dict, Optional
 from .estimator import normalize_cfg
 from .idle import SETTLE_IDLE_TICKS, PowerDetector
 from .report import build_report, today_report_date
-from .store import in_window, parse_hhmm
+from .store import in_window, parse_hhmm, resolve_tz
 
 log = logging.getLogger("llmlens.power")
 
@@ -66,15 +66,20 @@ class PowerScheduler:
     """asyncio 单任务调度；由 main.py lifespan 启停。"""
 
     def __init__(self, registry, pstore, history,
-                 event_sink=None, settle_idle_ticks: int = SETTLE_IDLE_TICKS):
+                 event_sink=None, settle_idle_ticks: int = SETTLE_IDLE_TICKS,
+                 timezone: str = ""):
         """registry: MonitorRegistry；history: HistoryStore（报告用，可 None）；
         event_sink(mid, ev): 把 power_* 事件写入 history events 的回调（可 None）；
-        settle_idle_ticks: 进入 idle 所需连续 tick 数（防抖，测试可缩短）。"""
+        settle_idle_ticks: 进入 idle 所需连续 tick 数（防抖，测试可缩短）；
+        timezone: 判窗/报告时区（IANA 名，如 Asia/Shanghai）。空=跟随系统——
+        prod 曾因容器 TZ=UTC 把 00:00-09:00 窗口执行成北京白天（2026-11-28），
+        部署时必须显式配置，见 config.yaml power.timezone。"""
         self.registry = registry
         self.pstore = pstore
         self.history = history
         self.event_sink = event_sink
         self.settle_idle_ticks = settle_idle_ticks
+        self.tz = resolve_tz(timezone)
         self.detectors: Dict[str, PowerDetector] = {}
         self.monitor_peers = self._build_monitor_peers()
         self.last_tick = 0.0
@@ -163,7 +168,7 @@ class PowerScheduler:
     async def tick_once(self) -> None:
         gpolicy = self.pstore.get_policy()
         now = time.time()
-        now_local = datetime.fromtimestamp(now)
+        now_local = datetime.fromtimestamp(now, self.tz)
 
         # 实时态评估始终执行（功耗页常态可见）；策略启用才累计空闲/执行动作。
         # 空闲判定按主机各自的策略（power_host_policy；未保存过的主机回退全局行），
@@ -220,7 +225,7 @@ class PowerScheduler:
                 self._break_idle(mid, d, now, "主机离线")
             return
 
-        if not in_window(policy["window_start"], policy["window_end"], now):
+        if not in_window(policy["window_start"], policy["window_end"], now, self.tz):
             if d.idle_since:
                 self._break_idle(mid, d, now, "离开检测窗口 %s-%s" % (
                     policy["window_start"], policy["window_end"]))
@@ -445,7 +450,7 @@ class PowerScheduler:
                           "cfg": self._host_cfg(mid),
                           "policy": self.pstore.get_host_policy(mid)})
         content, stats = await asyncio.get_running_loop().run_in_executor(
-            None, build_report, self.history, self.pstore, hosts, date_str)
+            None, build_report, self.history, self.pstore, hosts, date_str, self.tz)
         self.pstore.save_report(date_str, content, stats)
         self._emit(hosts[0]["mid"] if hosts else "-", "info", "power_report",
                    "夜间报告已生成: %s（总 %.1f Wh）" % (date_str, stats["total_wh"]))

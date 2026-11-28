@@ -269,6 +269,7 @@ import GatewayTab from '../components/GatewayTab.vue'
 import PowerTab from '../components/PowerTab.vue'
 import EfficiencyCard from '../components/EfficiencyCard.vue'
 import AutoBrowseBar from '../components/AutoBrowseBar.vue'
+import { useAuthStore } from '../stores/auth'
 
 const props = defineProps({ id: { type: String, required: true } })
 
@@ -288,6 +289,10 @@ const TAB_DEFS = [
   { key: 'gateway', label: '网关' },
   { key: 'power', label: '功耗' },
 ]
+// 管理员独有页签（r4-G6）：终端后端 WS 只放 admin（权限页文案同款承诺）；
+// 功耗接口组对普通用户整体 403——入口不隐藏就是"点开的坏页面"。
+const ADMIN_ONLY_TABS = new Set(['terminal', 'power'])
+const auth = useAuthStore()
 // UI 功能开关（config.yaml ui 段）：TAB 显隐 + 自动浏览默认开关
 const uiCfg = ref({ tabs: { monitor: true, service: true, terminal: true, files: true, model: true, playground: true, gateway: true, power: true }, auto_browse: { enabled: false } })
 async function loadUiCfg() {
@@ -314,10 +319,12 @@ async function resolveFilesDbId() {
     filesDbId.value = h?.db_id || null
   } catch { filesDbId.value = null }
 }
-const visibleTabs = computed(() => TAB_DEFS.filter((t) => uiCfg.value.tabs && uiCfg.value.tabs[t.key] !== false))
+const visibleTabs = computed(() => TAB_DEFS.filter((t) => uiCfg.value.tabs && uiCfg.value.tabs[t.key] !== false
+  && (auth.isAdmin || !ADMIN_ONLY_TABS.has(t.key))))
 const tab = computed(() => {
+  // URL 直链也要过可见性：普通用户 ?tab=terminal 回落监控，不渲染必拒的入口
   const t = route.query.tab
-  if (t === 'service' || t === 'terminal' || t === 'files' || t === 'model' || t === 'playground' || t === 'gateway' || t === 'power') return t
+  if (visibleTabs.value.some((x) => x.key === t)) return t
   return 'monitor'
 })
 // 当前 Tab：路由指定的 Tab 被配置隐藏时，回退到第一个可见 Tab
@@ -1069,6 +1076,9 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(4, 1fr);
   gap: 12px;
 }
+/* grid item 的 auto 最小尺寸 = min-content：模型卡长路径/标签会撑爆 1fr 等分，
+   把邻列挤窄。min-width:0 让列严格四等分，卡内自带 ellipsis/break-all 兜底。 */
+.gauge-row > * { min-width: 0; }
 .task-row {
   display: grid;
   grid-template-columns: minmax(0, 640px) minmax(0, 1fr);
@@ -1150,5 +1160,11 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 640px) {
   .gauge-row { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 900px) {
+  /* 窄屏 Tab 不等宽挤压（字竖排），改横向滚动保证全部页签可达 */
+  .tabs { padding: 4px 8px 0; overflow-x: auto; scrollbar-width: thin; }
+  .tabs button { flex: 0 0 auto; }
 }
 </style>

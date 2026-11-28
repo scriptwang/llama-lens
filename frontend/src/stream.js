@@ -60,9 +60,9 @@ export function useHostStream(hostId) {
       if (ws && ws.readyState === WebSocket.OPEN) {
         try { ws.send(JSON.stringify({ type: 'ping' })) } catch (e) { /* ignore */ }
         missedPongs += 1
-        if (missedPongs >= 3) { try { ws.close() } catch (e) { /* ignore */ } }
+        if (missedPongs >= 2) { try { ws.close() } catch (e) { /* ignore */ } }
       }
-    }, 10000)
+    }, 6000)
   }
 
   // 后台标签页的定时器会被浏览器节流（Chrome 约 5 分钟后 1 次/分钟）。
@@ -148,10 +148,15 @@ export function useHostStream(hostId) {
 export function usePortalStream() {
   const hosts = ref([])
   const connected = ref(false)
+  // 重连 3 次仍失败 → 转轮询兜底：把降级态暴露出去，别让徽章永远停在「WS 实时」
+  const degraded = ref(false)
+  // 首包是否已到：未到之前页面显示「加载中」，不显示「未注册主机」（曾误导用户）
+  const loaded = ref(false)
 
   let ws = null
   let pollTimer = null
   let pingTimer = null
+  let retryTimer = null
   let failCount = 0
   let missedPongs = 0
   let closedByUser = false
@@ -162,6 +167,7 @@ export function usePortalStream() {
       try {
         hosts.value = await api.hosts()
         connected.value = true
+        loaded.value = true
       } catch (e) {
         connected.value = false
       }
@@ -175,9 +181,9 @@ export function usePortalStream() {
       if (ws && ws.readyState === WebSocket.OPEN) {
         try { ws.send(JSON.stringify({ type: 'ping' })) } catch (e) { /* ignore */ }
         missedPongs += 1
-        if (missedPongs >= 3) { try { ws.close() } catch (e) { /* ignore */ } }
+        if (missedPongs >= 2) { try { ws.close() } catch (e) { /* ignore */ } }
       }
-    }, 10000)
+    }, 6000)
   }
 
   // 同 useHostStream：切回前台立刻补一次心跳，绕开后台标签页的定时器节流
@@ -201,6 +207,7 @@ export function usePortalStream() {
     ws.onopen = () => {
       connected.value = true
       failCount = 0
+      degraded.value = false
       startPing()
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
     }
@@ -209,6 +216,7 @@ export function usePortalStream() {
         const data = JSON.parse(e.data)
         if (data && data.type === 'pong') { missedPongs = 0; return }
         hosts.value = data
+        loaded.value = true
       } catch (err) { /* ignore */ }
     }
     ws.onclose = () => {
@@ -216,8 +224,13 @@ export function usePortalStream() {
       connected.value = false
       if (!closedByUser) {
         failCount += 1
-        if (failCount >= 3) startPoll()
-        else setTimeout(connect, Math.min(1000 * 2 ** (failCount - 1), 4000))
+        if (failCount >= 3) {
+          degraded.value = true
+          startPoll()
+          if (!retryTimer) retryTimer = setTimeout(() => { retryTimer = null; connect() }, 30000)
+        } else {
+          setTimeout(connect, Math.min(1000 * 2 ** (failCount - 1), 4000))
+        }
       }
     }
     ws.onerror = () => { try { ws.close() } catch (e) { /* ignore */ } }
@@ -232,8 +245,9 @@ export function usePortalStream() {
     closedByUser = true
     if (pollTimer) clearInterval(pollTimer)
     if (pingTimer) clearInterval(pingTimer)
+    if (retryTimer) clearTimeout(retryTimer)
     if (ws) { try { ws.onclose = null; ws.close() } catch (e) { /* ignore */ } }
   })
 
-  return { hosts, connected }
+  return { hosts, connected, degraded, loaded }
 }

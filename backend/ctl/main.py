@@ -28,7 +28,8 @@ def init_ctl() -> None:
     db.init_db()
     if db.query_one("SELECT COUNT(*) AS c FROM users")["c"] == 0:
         pwd = settings.admin_password or secrets.token_urlsafe(8)
-        db.execute("INSERT INTO users (username, password_hash) VALUES (?,?)", (settings.admin_user, hash_password(pwd)))
+        db.execute("INSERT INTO users (username, password_hash, role) VALUES (?,?, 'admin')",
+                   (settings.admin_user, hash_password(pwd)))
         print(f"\n[llmlens.ctl] 初始管理员账号: {settings.admin_user} / {pwd}")
         print("[llmlens.ctl] （初始密码仅打印一次；如需重置可删除 data/llama_ctl.db 后重启）\n")
     if db.query_one("SELECT 1 FROM settings WHERE key = 'scan_rules'") is None:

@@ -16,7 +16,7 @@
 
       <el-form v-if="authEnabled" label-position="top" @submit.prevent="doLogin">
         <el-form-item label="用户名">
-          <el-input v-model="form.username" placeholder="admin" size="large" />
+          <el-input v-model="form.username" placeholder="admin" size="large" @keyup.enter="doLogin" />
         </el-form-item>
         <el-form-item label="密码">
           <el-input v-model="form.password" type="password" show-password size="large" @keyup.enter="doLogin" />
@@ -31,6 +31,7 @@
 
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import http from '../api/client'
 import { useAuthStore } from '../stores/auth'
@@ -60,11 +61,16 @@ onMounted(async () => {
 
 // 登录成功后直接进门户；主机在门户【主机管理】中维护
 async function doLogin() {
+  // 空输入前端先收口：不发请求，不给出误导性的「账号或密码错误」
+  if (!form.username.trim() || !form.password) {
+    ElMessage.warning('请输入账号和密码')
+    return
+  }
   loading.value = true
   try {
     await store.login(form.username, form.password)
     home()
-  } finally {
+  } catch (e) { /* 错误 toast 已由 http 拦截器统一给出 */ } finally {
     loading.value = false
   }
 }

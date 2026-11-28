@@ -9,6 +9,7 @@ import backend.gateway.router as gwr
 from backend.ctl import config as ctl_config
 from backend.gateway import keys as keys_mod
 from backend.main import create_app
+from _gwtest import wait_requests
 
 
 class _Llama:
@@ -438,6 +439,15 @@ def test_stats_and_audit_filters(monkeypatch):
         assert [x["id"] for x in r.json()["data"]["requests"]] == ["r3"]
         r = client.get("/api/gateway/requests?since=%f" % (now - 95))
         assert sorted(x["id"] for x in r.json()["data"]["requests"]) == ["r2", "r3"]
+        # 页码分页：total 恒为过滤后总数，page 越界返回空页不报错
+        d = client.get("/api/gateway/requests?limit=2&page=1").json()["data"]
+        assert d["total"] == 3 and len(d["requests"]) == 2
+        ids_p1 = [x["id"] for x in d["requests"]]
+        d2 = client.get("/api/gateway/requests?limit=2&page=2").json()["data"]
+        assert d2["total"] == 3 and [x["id"] for x in d2["requests"]] != ids_p1
+        assert len(d2["requests"]) == 1
+        d3 = client.get("/api/gateway/requests?limit=2&page=9").json()["data"]
+        assert d3["total"] == 3 and d3["requests"] == []
 
 
 # ---------- 配额 429 / 兜底透传 / 重试 / span 完整性 ----------
@@ -548,12 +558,9 @@ def test_retry_on_connect_error(monkeypatch):
                         json={"model": "qwen3.8", "messages": [{"role": "user", "content": "hi"}]},
                         headers=_key_headers(app))
         assert r.status_code == 200
-        # 审计里 retries=2（writer 异步，直接查 store 前手动 flush）
+        # 审计里 retries=2（writer 异步落库，轮询等待）
         gw = app.state.gateway
-        while not gw["writer"]._queue.empty():
-            pass
-        time.sleep(2.5)  # 等 writer 刷盘
-        rows = gw["store"].query_requests(limit=1)
+        rows = wait_requests(gw["store"], 1)
         assert rows[0]["retries"] == 2
         assert rows[0]["status"] == 200
 
@@ -567,8 +574,7 @@ def test_retry_on_5xx(monkeypatch):
                         json={"model": "qwen3.8", "messages": [{"role": "user", "content": "hi"}]},
                         headers=_key_headers(app))
         assert r.status_code == 200
-        time.sleep(2.5)
-        rows = app.state.gateway["store"].query_requests(limit=1)
+        rows = wait_requests(app.state.gateway["store"], 1)
         assert rows[0]["retries"] == 1
 
 
@@ -581,8 +587,7 @@ def test_span_completeness(monkeypatch):
                         json={"model": "qwen3.8", "messages": [{"role": "user", "content": "hi"}]},
                         headers=_key_headers(app))
         assert r.status_code == 200
-        time.sleep(2.5)
-        rows = app.state.gateway["store"].query_requests(limit=1)
+        rows = wait_requests(app.state.gateway["store"], 1)
         assert rows, "审计应有记录"
         spans = app.state.gateway["store"].query_spans(rows[0]["id"])
         names = [s["name"] for s in spans]
@@ -594,8 +599,7 @@ def test_span_completeness(monkeypatch):
                         json={"model": "qwen3.8", "messages": []},
                         headers={"Authorization": "Bearer ll-bad"})
         assert r.status_code == 401
-        time.sleep(2.5)
-        rows = app.state.gateway["store"].query_requests(limit=1)
+        rows = wait_requests(app.state.gateway["store"], 2)
         assert rows[0]["status"] == 401
         names = [s["name"] for s in app.state.gateway["store"].query_spans(rows[0]["id"])]
         assert "received" in names and "auth" in names
@@ -616,8 +620,7 @@ def test_prices_patch_persists_and_charges(monkeypatch):
                         json={"model": "qwen3.8", "messages": [{"role": "user", "content": "hi"}]},
                         headers=h)
         assert r.status_code == 200
-        time.sleep(2.5)
-        rows = app.state.gateway["store"].query_requests(limit=1)
+        rows = wait_requests(app.state.gateway["store"], 1)
         assert rows[0]["cost"] == 0.0
         # 配置单价（1 元/1k）→ 立即生效
         r = client.patch("/api/gateway/prices",
@@ -634,8 +637,8 @@ def test_prices_patch_persists_and_charges(monkeypatch):
                         json={"model": "qwen3.8", "messages": [{"role": "user", "content": "hi"}]},
                         headers=h)
         assert r.status_code == 200
-        time.sleep(2.5)
-        rows = app.state.gateway["store"].query_requests(limit=1)
+        # 同一 store 第二笔：行数等到 2，避免拿旧行断言新值
+        rows = wait_requests(app.state.gateway["store"], 2)
         assert abs(rows[0]["cost"] - 0.015) < 1e-9
         # 非法单价拒绝（ctl 约定：HTTP 200 + 信封 code 4001）
         r = client.patch("/api/gateway/prices", json={"model_prices": {"x": "abc"}})
@@ -753,3 +756,33 @@ def test_upstream_auth_absent_when_engine_has_no_key(monkeypatch):
                         headers=_key_headers(app))
         assert r.status_code == 200
         assert "Authorization" not in dict(FakeClient.captured["headers"])
+
+
+def test_topology_nodes_and_client_ip_linkage(monkeypatch):
+    """链路拓扑汇聚（客户端/网关/上游节点统计）+ 点击联动 = client_ip 审计过滤。"""
+    app = _json_app(monkeypatch)
+    with TestClient(app) as client:
+        app.state.gateway["registry"] = _Reg([_Mon("ai", "qwen3.8")])
+        for _ in range(2):
+            r = client.post("/v1/chat/completions",
+                            json={"model": "qwen3.8",
+                                  "messages": [{"role": "user", "content": "hi"}]},
+                            headers=_key_headers(app))
+            assert r.status_code == 200
+        wait_requests(app.state.gateway["store"], 2)
+        d = client.get("/api/gateway/topology").json()["data"]
+        assert d["gw"]["n"] == 2 and d["gw"]["err"] == 0
+        assert d["gw"]["avg_ms"] is not None
+        hosts = {h["id"]: h for h in d["hosts"]}
+        assert set(hosts) == {r["target_host"]
+                              for r in app.state.gateway["store"].query_requests(limit=5)}
+        assert sum(h["n"] for h in hosts.values()) == 2
+        clients = d["clients"]
+        assert clients and clients[0]["n"] == 2, "客户端 IP 节点应聚合全部请求"
+        ip = clients[0]["id"]
+        # 拓扑点节点 → 审计过滤（同一语义：received span 的 ip）
+        assert client.get("/api/gateway/requests?client_ip=" + ip).json()["data"]["total"] == 2
+        assert client.get("/api/gateway/requests?client_ip=9.9.9.9").json()["data"]["total"] == 0
+        # 时间窗外：拓扑与计数同样为空
+        fut = client.get("/api/gateway/topology?start=%f" % (time.time() + 3600)).json()["data"]
+        assert fut["gw"]["n"] == 0 and not fut["hosts"] and not fut["clients"]

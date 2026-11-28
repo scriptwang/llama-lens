@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.ctl import database as db
+from backend.ctl import config as ctl_config
 from backend.ctl import security
 from backend.ctl.routers import hosts as hosts_mod
 from backend.main import create_app
@@ -32,7 +33,7 @@ def client(monkeypatch):
 
 
 def _headers():
-    return {"Authorization": "Bearer %s" % security.create_token("admin")}
+    return {"Authorization": "Bearer %s" % security.create_token(ctl_config.settings.admin_user)}
 
 
 def _connect(client, **over):

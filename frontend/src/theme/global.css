@@ -321,3 +321,54 @@ a:hover { text-decoration: underline; }
 .model-pop .pop-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; max-height: 320px; overflow-y: auto; font-size: 11px; }
 .model-pop .pk { color: var(--text-dim); white-space: nowrap; }
 .model-pop .pv { color: var(--text); word-break: break-all; text-align: right; }
+
+/* ── 分页条统一样式（全页面共用 .pager-row）：居中、暗色玻璃钮、青色激活 ── */
+.pager-row { display: flex; justify-content: center; align-items: center; margin: 10px 0 4px; }
+.pager-row .el-pagination {
+  justify-content: center;
+  --el-pagination-bg-color: transparent;
+  --el-pagination-text-color: var(--text-dim);
+  --el-pagination-font-size: 12px;
+  --el-pagination-button-color: var(--text);
+  --el-pagination-button-bg-color: rgba(255, 255, 255, 0.03);
+  --el-pagination-button-min-width: 28px;
+  --el-pagination-button-height: 26px;
+  --el-pagination-hover-color: var(--cyan);
+}
+.pager-row .el-pagination .el-pager li,
+.pager-row .el-pagination .btn-prev,
+.pager-row .el-pagination .btn-next {
+  border-radius: 6px; margin: 0 2px;
+  border: 1px solid var(--card-border);
+  background: rgba(255, 255, 255, 0.03);
+}
+.pager-row .el-pagination .el-pager li.is-active,
+.pager-row .el-pagination.is-background .el-pager li.is-active {
+  background: rgba(0, 229, 255, 0.14); color: var(--cyan);
+  border-color: var(--card-border-hover); font-weight: 600;
+}
+.pager-row .el-pagination .el-pager li:hover:not(.is-active),
+.pager-row .el-pagination.is-background .el-pager li:hover:not(.is-active),
+.pager-row .el-pagination button:hover { color: var(--cyan); }
+.pager-row .el-pagination .el-input__wrapper {
+  background: rgba(255, 255, 255, 0.03); border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--card-border) inset;
+}
+.pager-row .el-pagination .el-input__wrapper.is-focus { box-shadow: 0 0 0 1px var(--cyan) inset; }
+.pager-row .el-pagination__total, .pager-row .el-pagination__jump { color: var(--text-dim); }
+
+/* 日期时间控件（datetime-local）：
+   - color-scheme 显式跟随主题——原生日历弹层/分段编辑不再白底（color-scheme 不可继承，
+     html 上的声明不自动落到控件）
+   - .sel 的 select 箭头图对日期控件无意义（UA 自带日历按钮），去掉以免叠图标 */
+html.dark input[type="datetime-local"] { color-scheme: dark; }
+html:not(.dark) input[type="datetime-local"] { color-scheme: light; }
+input[type="datetime-local"] { color: var(--text); }
+input[type="datetime-local"].sel { background-image: none; padding-right: 8px; }
+
+/* ≤900px（D1）：宽表格横向滚动而非撑爆页面（数据表定位桌面，保可用不做重排） */
+@media (max-width: 900px) {
+  table.keys, table.users { display: block; overflow-x: auto; max-width: 100%; }
+  table.keys thead, table.keys tbody, table.users thead, table.users tbody { min-width: max-content; }
+  .el-pagination { flex-wrap: wrap; row-gap: 4px; justify-content: center; }
+}

@@ -12,8 +12,16 @@ import stat as statmod
 
 import pytest
 
+from backend.ctl import database as ctl_db
 from backend.ctl import errors
 from backend.ctl.routers import terminal as tm
+
+
+@pytest.fixture(autouse=True)
+def _ctl_db_ready():
+    """本文件不建 app，直接用全局连接——自己保证 schema 存在。
+    （过去靠全量串行时别的文件先 init_db，单跑/并行必挂。）"""
+    ctl_db.init_db()
 
 
 # ------------------------------------------------------------------ 替身

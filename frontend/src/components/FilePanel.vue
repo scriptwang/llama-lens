@@ -1645,6 +1645,13 @@ defineExpose({ reload: () => fpGoCols(fpPath.value), reset: fpReset, path: () =>
                  :title="(markOf(fpPath.value || '/')?.starred ? '取消收藏' : '收藏') + '当前目录（存服务器，跨设备共享）'">
         <el-icon><Star /></el-icon>
       </el-button>
+      <!-- 列视图排序入口（r4-G3）：fpSetSort/偏好持久化早已存在，只没入口 -->
+      <el-button v-for="sk in [['name', '名称'], ['size', '大小'], ['mtime', '时间']]" :key="sk[0]"
+                 size="small" :type="fpSort.key === sk[0] ? 'primary' : 'default'" :plain="fpSort.key !== sk[0]"
+                 :title="'按' + sk[1] + '排序（再点反向）；偏好按浏览器记忆'"
+                 @click="fpSetSort(sk[0])">{{ sk[1] }}{{ fpSort.key === sk[0] ? (fpSort.dir === 1 ? ' ↑' : ' ↓') : '' }}</el-button>
+      <el-button size="small" :type="fpDirFirst ? 'primary' : 'default'" :plain="!fpDirFirst"
+                 title="目录是否始终排在文件前" @click="fpToggleDirFirst">目录优先</el-button>
     </div>
     <div class="fp-crumb">
       <button class="fp-crumb-seg" @click="fpCdRoot" title="根目录">/</button>
@@ -2340,4 +2347,12 @@ a.fcm-item { text-decoration: none; }
 .fp-toc-ar.col { transform: rotate(-90deg); }
 .fp-toc-ar-ph { flex: 0 0 12px; }
 .fp-toc-tx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 900px) {
+  /* 窄屏文件面板：工具栏折行、预览列转纵向堆叠（inline flex-basis 需 !important 覆盖） */
+  .fp-bar { flex-wrap: wrap; row-gap: 4px; }
+  .fp-main { flex-direction: column; }
+  .fp-side { flex-basis: auto !important; width: auto; max-height: 46vh; }
+  .fp-col { flex-basis: 170px; width: 170px; }
+}
 </style>

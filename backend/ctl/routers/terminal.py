@@ -27,6 +27,8 @@ from .. import modelscan
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
+from .. import perm
+from ..config import settings
 from ..errors import ApiError, FILE_NOT_FOUND, SSH_UNREACHABLE, VALIDATION_FAILED, ok
 from ..routers.auth import get_current_user
 from ..routers.hosts import get_host_row, host_to_conn_dict
@@ -34,6 +36,12 @@ from ..security import decode_token
 from ..ssh_pool import exec_cmd, pool, sftp_exists
 
 router = APIRouter(prefix="/api/hosts", tags=["terminal"])
+# WS 端点必须走这个 router：main.py 给 HTTP router 统一挂 Depends(perm.guard)，
+# 而 FastAPI 的 router-level dependency 同样作用于 websocket 路由——guard(request)
+# 在 WS 路由拿不到 Request，直接 TypeError → 握手 500（2026-11-28 r4-G4：
+# auth 开启后终端/磁盘占用 WS 全员断）。WS 鉴权改为 handler 内联（同 ws.py 模式），
+# 且必须同时补角色/可见性——只拆 guard 会留下 r4-G5 越权侧门。
+ws_router = APIRouter(prefix="/api/hosts", tags=["terminal-ws"])
 log = logging.getLogger("llmlens.terminal")
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3  # 单文件上传上限 2GB
@@ -43,6 +51,8 @@ DU_TIMEOUT = 60  # du 上限：再大的目录也不该让前端一直转
 
 
 def _ws_user(token: Optional[str]) -> str:
+    if not settings.auth_enabled:
+        return "local"   # 与 get_current_user 同款语义：auth 关闭无需 token
     if not token:
         raise ApiError(3001, "缺少 token")
     try:
@@ -50,6 +60,25 @@ def _ws_user(token: Optional[str]) -> str:
     except Exception:
         raise ApiError(3001, "token 无效或已过期")
     return payload.get("sub") or ""
+
+
+def _ws_guard(user: str, host_id, kind: str) -> None:
+    """WS 内联权限（guard 挂不到 WS 路由，见 ws_router 注释）。
+
+    - terminal：admin 独有——权限页文案承诺「写操作/终端/用户管理永远是管理员的」，
+      后端必须与文案一致（r4-G5：此前只验登录，任何账号可对任意 host_id 开交互 shell）。
+    - du_stream：与 HTTP GET files 同款「host 可见」语义（guard 对 GET /api/hosts/{id}/files
+      做 can_page(host)+host_visible，WS 不能比 HTTP 宽）。
+    auth 关闭 = 单用户 dev 语义，直通（与 perm.guard 一致）。
+    """
+    if not settings.auth_enabled:
+        return
+    if kind == "terminal":
+        if not perm.is_admin(user):
+            raise ApiError(3001, "终端仅限管理员使用")
+    else:
+        if not perm.can_page(user, "host") or not perm.host_visible(user, host_id):
+            raise ApiError(3001, "无权查看该主机")
 
 
 # ---------------- 会话保持（tmux） ----------------
@@ -107,7 +136,7 @@ def _norm_path(path: str) -> str:
     return p
 
 
-@router.websocket("/{host_id}/terminal/ws")
+@ws_router.websocket("/{host_id}/terminal/ws")
 async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
                       session: Optional[str] = None):
     token = token or ws.cookies.get("llmlens_session", "")   # 浏览器同源 ws 自动带 httpOnly cookie
@@ -140,7 +169,7 @@ async def terminal_ws(ws: WebSocket, host_id: int, token: Optional[str] = None,
             pass
 
     try:
-        _ws_user(token)
+        _ws_guard(_ws_user(token), host_id, "terminal")
         row = get_host_row(host_id)
         client = await asyncio.to_thread(pool.create_client, host_to_conn_dict(row))
     except Exception as e:
@@ -659,7 +688,7 @@ def file_du_tree(host_id: int, path: str, timeout_s: int = 30, user: str = Depen
 
 
 # ---------------- 磁盘占用流式扫描（SpaceSniffer 式逐块生长）----------------
-@router.websocket("/{host_id}/files/du_stream")
+@ws_router.websocket("/{host_id}/files/du_stream")
 async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int = 900,
                           token: Optional[str] = None):
     """du --max-depth=2 逐行流推：一行到达=该子树已完整，前端即时成块。
@@ -677,7 +706,7 @@ async def files_du_stream(ws: WebSocket, host_id: int, path: str, timeout_s: int
             stop.set()
 
     try:
-        _ws_user(token)
+        _ws_guard(_ws_user(token), host_id, "du")
         p = _norm_path(path)
         # 界面不暴露超时：扫到完为止（15 分钟仅为防僵尸 ssh 的后台安全网，非产品概念）
         T = max(1, min(int(timeout_s or 900), 1800))

@@ -6,7 +6,17 @@ async function getJson(url) {
     throw new Error(`${url} → 401`)
   }
   if (!resp.ok) throw new Error(`${url} → ${resp.status}`)
-  return resp.json()
+  return unwrap(await resp.json(), url)
+}
+
+// ctl 信封 {code,msg,data}：HTTP 200 也可能 code!=0（如权限 3003）。
+// 不查 code 会把业务失败当成功（写操作假 toast）。信封签名统一解包+抛错。
+function unwrap(j, url) {
+  if (j && typeof j === 'object' && 'code' in j && 'msg' in j) {
+    if (j.code !== 0) throw new Error(j.msg || `${url} → 业务码 ${j.code}`)
+    return 'data' in j ? j.data : j
+  }
+  return j && typeof j === 'object' && 'data' in j ? j.data : j
 }
 
 async function request(method, url, body) {
@@ -27,8 +37,7 @@ async function request(method, url, body) {
     } catch (e) { /* 非 JSON 响应（如 HTML 错误页）忽略 */ }
     throw new Error(detail || `${url} → ${resp.status}`)
   }
-  const j = await resp.json()
-  return j && typeof j === 'object' && 'data' in j ? j.data : j
+  return unwrap(await resp.json(), url)
 }
 
 export const api = {
@@ -42,11 +51,8 @@ export const api = {
     return getJson(`/api/hosts/${encodeURIComponent(id)}/history?${q}`)
   },
   events: (id, limit = 50) => getJson(`/api/hosts/${encodeURIComponent(id)}/events?limit=${limit}`),
-  // /api/ui 是 ctl 接口（{code,msg,data} 信封），需解包
-  uiConfig: async () => {
-    const j = await getJson('/api/ui')
-    return j && typeof j === 'object' && 'data' in j ? j.data : j
-  },
+  // /api/ui 是 ctl 接口（{code,msg,data} 信封），getJson 已统一解包
+  uiConfig: () => getJson('/api/ui'),
   // 集群卡顺序：ctl settings 表存储，跨浏览器一致（request 已解 data 信封）
   cardOrder: () => request('GET', '/api/ui/card-order'),
   saveCardOrder: (order) => request('PUT', '/api/ui/card-order', { order }),
@@ -65,6 +71,29 @@ export const api = {
     return request('GET', `/api/gateway/requests${qs ? '?' + qs : ''}`)
   },
   gatewayTrace: (id) => request('GET', `/api/gateway/requests/${encodeURIComponent(id)}/trace`),
+  gatewayTopology: (params = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) q.set(k, v) })
+    const qs = q.toString()
+    return request('GET', `/api/gateway/topology${qs ? '?' + qs : ''}`)
+  },
+  gatewayParams: () => request('GET', '/api/gateway/params'),
+  gatewayParamsPut: (body) => request('PUT', '/api/gateway/params', body),
+  gatewayArchives: (params = {}) => {
+    const qs = Object.entries(params)
+      .filter(([, v]) => v !== '' && v != null)
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
+    return request('GET', '/api/gateway/archives' + (qs ? '?' + qs : ''))
+  },
+  gatewayRollover: () => request('POST', '/api/gateway/archives/rollover'),
+  gatewayDeleteArchive: (id) => request('DELETE', `/api/gateway/archives/${encodeURIComponent(id)}`),
+  gatewayArchiveRequests: (id, params = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => { if (v !== '' && v != null) q.set(k, v) })
+    const qs = q.toString()
+    return request('GET', `/api/gateway/archives/${encodeURIComponent(id)}/requests${qs ? '?' + qs : ''}`)
+  },
+  gatewayArchiveDetail: (id, rid) => request('GET', `/api/gateway/archives/${encodeURIComponent(id)}/requests/${encodeURIComponent(rid)}`),
   gatewayHosts: () => request('GET', '/api/gateway/hosts'),
   gatewayStats: (params = {}) => {
     const q = new URLSearchParams()
@@ -74,6 +103,16 @@ export const api = {
   },
   gatewaySetStrategy: (body) => request('PATCH', '/api/gateway/strategy', body),
   gatewaySetPrices: (body) => request('PATCH', '/api/gateway/prices', body),
+  gatewaySetLimits: (body) => request('PATCH', '/api/gateway/limits', body),
+  gatewayUserUsage: () => request('GET', '/api/gateway/user_usage'),
+  gatewayAnalytics: (start, end) => request('GET', `/api/gateway/analytics?start=${start}&end=${end}`),
+  gatewayAnalyticsRefresh: () => request('POST', '/api/gateway/analytics/refresh', {}),
+  gatewayContent: (params = {}) => {
+    const qs = Object.entries(params).filter(([, v]) => v !== '' && v != null)
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')
+    return request('GET', '/api/gateway/content' + (qs ? '?' + qs : ''))
+  },
+  gatewayContentRefresh: () => request('POST', '/api/gateway/content/refresh', {}),
   gatewaySetHostExcluded: (id, excluded) => request('PATCH', `/api/gateway/hosts/${encodeURIComponent(id)}`, { excluded }),
   // 功耗（主机详情「功耗」Tab，详见 docs/02 功耗模块）
   powerOverview: () => request('GET', '/api/power/overview'),

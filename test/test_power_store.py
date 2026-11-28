@@ -193,3 +193,35 @@ def test_report_summary_roundtrip_and_legacy_column(tmp_path):
     # 不带 summary 的 save（旧调用方兼容）：列清空而不是残留旧摘要
     ps.save_report("2026-11-02", "md3")
     assert ps.get_report("2026-11-02")["summary"] is None
+
+
+# ---------------------------------------------------------------------------
+# 判窗时区（2026-11-28 prod 事故回归：容器 TZ=UTC → 00:00-09:00 窗口执行成
+# 北京白天 08:00-17:00，白天把 2080ai poweroff / tvai suspend）
+# ---------------------------------------------------------------------------
+
+def test_in_window_tz_beijing_day_utc_window():
+    """prod 事故时刻（北京 11-28 16:45 = UTC 08:45）：按 UTC 判在窗内（误杀路径），
+    按上海判窗外（16:45 不在 00:00-09:00）。"""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    ts = datetime(2026, 11, 28, 8, 45, tzinfo=timezone.utc).timestamp()
+    assert in_window("00:00", "09:00", ts, ZoneInfo("UTC")) is True       # 事故态
+    assert in_window("00:00", "09:00", ts, ZoneInfo("Asia/Shanghai")) is False  # 修复态
+
+
+def test_in_window_tz_cross_midnight_follows_tz():
+    """跨午夜窗口同样按传入时区判：北京 23:30 = UTC 15:30，窗口 22:00-06:00。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    ts = datetime(2026, 11, 28, 23, 30, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+    assert in_window("22:00", "06:00", ts, ZoneInfo("Asia/Shanghai")) is True
+    assert in_window("22:00", "06:00", ts, ZoneInfo("UTC")) is False
+
+
+def test_resolve_tz_semantics():
+    from backend.power.store import resolve_tz
+    assert resolve_tz("") is None                 # 空=系统本地（旧行为不变）
+    assert resolve_tz("  ") is None
+    assert resolve_tz("Asia/Shanghai") is not None
+    assert resolve_tz("Not/AZone") is None        # 坏名=告警+回退，不炸调度器

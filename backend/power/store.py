@@ -131,11 +131,26 @@ def parse_hm_end(s: str) -> int:
     return parse_hhmm(v)
 
 
-def in_window(window_start: str, window_end: str, ts: Optional[float] = None) -> bool:
+def resolve_tz(name: str):
+    """把配置里的时区名解析为 tzinfo；空=跟随系统（旧行为），坏名=None+告警。
+    存在理由（2026-11-28 prod 事故）：容器 TZ=UTC 时窗口 00:00-09:00 实际盖住北京
+    白天 08:00-17:00，白天 suspend/poweroff 误杀。判窗时区必须显式，不赌宿主/容器。"""
+    if not name or not str(name).strip():
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(str(name).strip())
+    except Exception:
+        log.warning("[power] 无效时区 %r，功耗判窗回退系统本地时区", name)
+        return None
+
+
+def in_window(window_start: str, window_end: str, ts: Optional[float] = None,
+              tz=None) -> bool:
     """当前时刻是否处于 [start, end) 窗口；支持跨午夜（22:00 → 06:00）
-    与全天（00:00 → 24:00）。"""
+    与全天（00:00 → 24:00）。tz=None=系统本地（旧行为）。"""
     from datetime import datetime
-    cur = datetime.fromtimestamp(ts or time.time())
+    cur = datetime.fromtimestamp(ts or time.time(), tz)
     cur_min = cur.hour * 60 + cur.minute
     s, e = parse_hhmm(window_start), parse_hm_end(window_end)
     if s <= e:

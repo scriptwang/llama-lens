@@ -67,18 +67,74 @@
       <p class="dim hint">单价为元 / 1k tokens（prompt + completion）。配置后请求才会计费，API Key 的「费用额度」才会生效；未配置时费用记 0。</p>
       <div class="prices">
         <div class="price-row head">
-          <span>模型</span><span>单价（元/1k tokens）</span><span></span>
+          <span>模型</span><span>输入（元/1k）</span><span>输出（元/1k）</span><span></span>
         </div>
         <div v-for="(p, i) in priceRows" :key="i" class="price-row">
           <input v-model="p.name" class="sel grow" placeholder="模型名（如 qwen3.8，支持部分匹配）" />
-          <input v-model.number="p.price" type="number" min="0" step="0.01" class="sel num" placeholder="0" />
+          <input v-model.number="p.pin" type="number" min="0" step="0.01" class="sel num" placeholder="0" />
+          <input v-model.number="p.pout" type="number" min="0" step="0.01" class="sel num" placeholder="0" />
           <button class="mini" @click="priceRows.splice(i, 1)">删除</button>
         </div>
+        <div class="price-row"><button class="mini" @click="priceRows.push({ name: '', pin: 0, pout: 0 })">+ 加一条</button></div>
         <p v-if="!priceRows.length" class="dim">未配置单价（费用均记 0，费用额度不生效）</p>
       </div>
       <div class="fb-head">
         <span class="dim hint">匹配规则：模型 basename 相等或包含（忽略大小写）；config.yaml gateway.model_prices 为初始值</span>
         <button class="mini" :disabled="priceBusy" @click="savePrices">保存单价</button>
+      </div>
+    </section>
+
+    <!-- 每用户单价覆盖（低于全局：给特定用户的协议价） -->
+    <section class="glass card">
+      <h2>每用户单价覆盖</h2>
+      <p class="dim hint">按用户名整条覆盖某模型的单价；该用户的 key 计费走覆盖价，其余走全局。</p>
+      <div class="prices">
+        <div class="price-row head">
+          <span>用户</span><span>模型</span><span>输入</span><span>输出</span><span></span>
+        </div>
+        <div v-for="(r, i) in overrideRows" :key="i" class="price-row">
+          <input v-model="r.user" class="sel" style="width:140px" placeholder="用户名" />
+          <input v-model="r.name" class="sel grow" placeholder="模型名" />
+          <input v-model.number="r.pin" type="number" min="0" step="0.01" class="sel num" placeholder="0" />
+          <input v-model.number="r.pout" type="number" min="0" step="0.01" class="sel num" placeholder="0" />
+          <button class="mini" @click="overrideRows.splice(i, 1)">删除</button>
+        </div>
+        <div class="price-row"><button class="mini" @click="overrideRows.push({ user: '', name: '', pin: 0, pout: 0 })">+ 加一条</button></div>
+        <p v-if="!overrideRows.length" class="dim">无覆盖（所有用户按全局单价）</p>
+      </div>
+    </section>
+
+    <!-- 用户月度额度 + 速率限制 -->
+    <section class="glass card">
+      <h2>额度与速率限制</h2>
+      <p class="dim hint">月度按用户聚合（自然月，元 / tokens，0 = 不限）；速率是每 key 令牌桶（rps，0 = 不限）。超限返回 429 并入审计。</p>
+      <div class="prices">
+        <div class="price-row head">
+          <span>用户（default=所有）</span><span>月度 tokens</span><span>月度费用（元）</span><span></span>
+        </div>
+        <div v-for="(r, i) in monthlyRows" :key="i" class="price-row">
+          <input v-model="r.user" class="sel grow" placeholder="用户名 或 default" />
+          <input v-model.number="r.tokens" type="number" min="0" step="1000" class="sel num" placeholder="0" />
+          <input v-model.number="r.cost" type="number" min="0" step="1" class="sel num" placeholder="0" />
+          <button class="mini" @click="monthlyRows.splice(i, 1)">删除</button>
+        </div>
+        <div class="price-row"><button class="mini" @click="monthlyRows.push({ user: '', tokens: 0, cost: 0 })">+ 加一条</button></div>
+      </div>
+      <div class="price-row" style="margin-top:10px">
+        <span class="dim hint">每 key 速率 rps</span>
+        <input v-model.number="rate.rps" type="number" min="0" step="1" class="sel num" placeholder="0=不限" />
+        <span class="dim hint">突发 burst</span>
+        <input v-model.number="rate.burst" type="number" min="0" step="1" class="sel num" placeholder="=rps" />
+      </div>
+      <table v-if="userUsage.length" class="keys" style="margin-top:12px">
+        <thead><tr><th>本月用户用量</th><th>Tokens</th><th>费用（元）</th></tr></thead>
+        <tbody><tr v-for="u in userUsage" :key="u.username">
+          <td>{{ u.username }}</td><td>{{ fmtNum(u.tokens) }}</td><td>{{ u.cost.toFixed(4) }}</td>
+        </tr></tbody>
+      </table>
+      <div class="fb-head">
+        <span class="dim hint">限额配置即时生效；用量为自然月累计（gateway_monthly）</span>
+        <button class="mini" :disabled="limitBusy" @click="saveLimits">保存限额</button>
       </div>
     </section>
 
@@ -153,7 +209,7 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
 
@@ -279,25 +335,49 @@ function fbRules() {
 }
 
 // ---- 模型单价（费用/费用额度的计费依据） ----
+function normPair(v) {
+  if (v && typeof v === 'object') return { pin: Number(v.in) || 0, pout: Number(v.out) || 0 }
+  const p = Number(v) || 0
+  return { pin: p, pout: p }
+}
 const priceRows = ref([])
+const overrideRows = ref([])
 const priceBusy = ref(false)
 watch(() => props.status, (s) => {
   if (!s) return
-  const prices = s.model_prices || {}
-  priceRows.value = Object.entries(prices).map(([name, price]) => ({ name, price }))
+  priceRows.value = Object.entries(s.model_prices || {}).map(([name, price]) => ({ name, ...normPair(price) }))
+  overrideRows.value = []
+  for (const [user, m] of Object.entries(s.model_prices_user || {})) {
+    for (const [name, price] of Object.entries(m)) overrideRows.value.push({ user, name, ...normPair(price) })
+  }
+  const ml = s.monthly_limits || {}
+  monthlyRows.value = []
+  if (ml.default && (ml.default.tokens || ml.default.cost)) monthlyRows.value.push({ user: 'default', tokens: ml.default.tokens || 0, cost: ml.default.cost || 0 })
+  for (const [user, v] of Object.entries(ml.users || {})) monthlyRows.value.push({ user, tokens: v.tokens || 0, cost: v.cost || 0 })
+  const rl = s.rate_limit || {}
+  rate.value = { rps: rl.rps || 0, burst: rl.burst || 0 }
 }, { immediate: true })
 async function savePrices() {
   const prices = {}
   for (const r of priceRows.value) {
     const name = (r.name || '').trim()
     if (!name) continue
-    const p = Number(r.price)
-    if (!isFinite(p) || p < 0) { ElMessage.error('单价需为非负数字：' + name); return }
-    prices[name] = p
+    const pin = Number(r.pin), pout = Number(r.pout)
+    if (!isFinite(pin) || !isFinite(pout) || pin < 0 || pout < 0) { ElMessage.error('单价需为非负数字：' + name); return }
+    prices[name] = { in: pin, out: pout }
+  }
+  const overrides = {}
+  for (const r of overrideRows.value) {
+    const user = (r.user || '').trim(), name = (r.name || '').trim()
+    if (!user || !name) continue
+    const pin = Number(r.pin), pout = Number(r.pout)
+    if (!isFinite(pin) || !isFinite(pout) || pin < 0 || pout < 0) { ElMessage.error('覆盖单价需为非负数字：' + user + '/' + name); return }
+    if (!overrides[user]) overrides[user] = {}
+    overrides[user][name] = { in: pin, out: pout }
   }
   priceBusy.value = true
   try {
-    await api.gatewaySetPrices({ model_prices: prices })
+    await api.gatewaySetPrices({ model_prices: prices, user_overrides: overrides })
     ElMessage.success('模型单价已保存')
   } catch (e) {
     ElMessage.error(e.message)
@@ -306,6 +386,42 @@ async function savePrices() {
     emit('refresh')
   }
 }
+
+// ---- 额度与速率 ----
+const monthlyRows = ref([])
+const rate = ref({ rps: 0, burst: 0 })
+const limitBusy = ref(false)
+const userUsage = ref([])
+const fmtNum = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n))
+async function loadUsage() {
+  try {
+    const d = await api.gatewayUserUsage()
+    userUsage.value = Object.entries(d || {}).map(([username, v]) => ({ username, tokens: v.tokens || 0, cost: v.cost || 0 }))
+  } catch { userUsage.value = [] }
+}
+async function saveLimits() {
+  const monthly = { users: {} }
+  for (const r of monthlyRows.value) {
+    const user = (r.user || '').trim()
+    if (!user) continue
+    const tokens = Number(r.tokens) || 0, cost = Number(r.cost) || 0
+    if (tokens < 0 || cost < 0) { ElMessage.error('限额不能为负：' + user); return }
+    if (user === 'default') monthly.default = { tokens, cost }
+    else monthly.users[user] = { tokens, cost }
+  }
+  limitBusy.value = true
+  try {
+    await api.gatewaySetLimits({ monthly, rate: { rps: Number(rate.value.rps) || 0, burst: Number(rate.value.burst) || 0 } })
+    ElMessage.success('限额已保存')
+    loadUsage()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    limitBusy.value = false
+    emit('refresh')
+  }
+}
+onMounted(loadUsage)
 
 // ---- 调用示例（参数自动填入） ----
 const shortBase = computed(() => {

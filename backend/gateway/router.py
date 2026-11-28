@@ -13,8 +13,10 @@ import asyncio
 import json
 import logging
 import random
+import threading
 import time
 import uuid
+from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Request
@@ -94,7 +96,73 @@ def _auth(request: Request, body: bytes = None):
     if err:
         code = 429 if err == keys_mod.ERR_QUOTA else 401
         return None, _err(code, err), code
+    # P3 限额：先速率（内存 token bucket），后月度（gateway_monthly 60s 缓存）
+    lim_err = _limit_check(gw, row)
+    if lim_err:
+        return row, _err(429, lim_err), 429
     return row, None, 0
+
+
+ERR_RATE = "请求速率超出限制（rate limited）"
+ERR_MONTHLY = "本月额度已用尽（monthly limit）"
+
+
+class _Buckets:
+    """每 key 内存 token bucket：rps<=0 不限。进程级近似，重启清零——
+    限流是护栏不是账本，月度硬额度走 gateway_monthly 落库。"""
+
+    def __init__(self):
+        self._b = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key_id, rps: float, burst: float, now: Optional[float] = None) -> bool:
+        """now 可注入固定时钟——仅供测试消除调度抖动（生产调用不传，行为不变）。"""
+        if rps <= 0:
+            return True
+        now = time.time() if now is None else now
+        with self._lock:
+            if len(self._b) > 4096:   # 惰性清理闲置桶
+                self._b = {k: v for k, v in self._b.items() if now - v[1] < 300}
+            cap = max(1.0, float(burst or rps))
+            tokens, last = self._b.get(key_id, (cap, now))
+            tokens = min(cap, tokens + (now - last) * rps)
+            if tokens < 1.0:
+                self._b[key_id] = (tokens, now)
+                return False
+            self._b[key_id] = (tokens - 1.0, now)
+            return True
+
+
+def _limit_check(gw, key_row) -> str:
+    """返回拒绝原因或 None。配置在 gateway_kv：rate_limit / monthly_limits。"""
+    cfg = gw.get("rate_limit") or {}
+    rps = float(cfg.get("rps", 0) or 0)
+    per = cfg.get("per_key") or {}
+    kid = key_row.get("id")
+    if kid in per:
+        rps = float(per[kid] or 0)
+    if rps > 0 and not gw.setdefault("buckets", _Buckets()).allow(kid, rps, cfg.get("burst", 0)):
+        return ERR_RATE
+    owner = (key_row.get("owner_user_id") or "").strip()
+    if not owner:
+        return None
+    limits = gw.get("monthly_limits") or {}
+    lim = (limits.get("users") or {}).get(owner) or limits.get("default") or {}
+    max_cost = float(lim.get("cost", 0) or 0)
+    max_tokens = int(lim.get("tokens", 0) or 0)
+    if max_cost <= 0 and max_tokens <= 0:
+        return None
+    now = time.time()
+    cache = gw.get("monthly")
+    if cache is None or now - gw.get("monthly_ts", 0.0) > 60:
+        cache = gw["store"].monthly_usage(time.strftime("%Y-%m"))
+        gw["monthly"], gw["monthly_ts"] = cache, now
+    used = cache.get(owner) or {}
+    if max_cost > 0 and float(used.get("cost") or 0) >= max_cost:
+        return ERR_MONTHLY
+    if max_tokens > 0 and int(used.get("tokens") or 0) >= max_tokens:
+        return ERR_MONTHLY
+    return None
 
 
 def _reject(request: Request, request_id: str, key_row, body: bytes, err_resp, status: int):
@@ -107,7 +175,10 @@ def _reject(request: Request, request_id: str, key_row, body: bytes, err_resp, s
         if writer is None:
             return
         try:
-            err_msg = json.loads(err_resp.body())["error"]["message"]
+            raw = getattr(err_resp, "body", b"")
+            if callable(raw):
+                raw = raw()
+            err_msg = json.loads(raw)["error"]["message"]
         except Exception:
             err_msg = "rejected"
         model = _body_model(body)
@@ -127,23 +198,32 @@ def _reject(request: Request, request_id: str, key_row, body: bytes, err_resp, s
 
 
 class _SseUsage:
-    """边转发边解析 SSE，提取 usage + 响应内容预览（不改变透传内容）。
+    """边转发边解析 SSE，提取 usage + 全量原始报文（不改变透传内容）。
 
-    思考模型（如 Qwen3）会先输出 reasoning_content 再输出 content；
-    max_tokens 不够时可能只有思考没有回复——两者都捕获，链路不留黑盒。"""
-    __slots__ = ("buf", "prompt", "completion", "content", "reasoning")
-    CAP = 4000
-    REASONING_CAP = 2000
+    全量铁律（P1）：响应不截断。存**原始 SSE 报文**而非重组文本——
+    tool_calls/元数据零丢失，重组需要拼大字符串（O(n²) 拷贝 + 语义有损），
+    改为按 chunk append（O(1)），落库时一次 join。"""
+    __slots__ = ("buf", "prompt", "completion", "parts", "dead")
 
     def __init__(self):
         self.buf = b""
         self.prompt = 0
         self.completion = 0
-        self.content = ""
-        self.reasoning = ""
+        self.parts = []
+        self.dead = False
 
     def feed(self, chunk: bytes):
+        self.parts.append(chunk)
+        if self.dead:
+            return
         self.buf += chunk
+        # 护栏：正常 SSE 行百字节级，buf 只残留未完结的半行；残留超 2MB =
+        # 无换行的病态流——停行解析（防 O(n²) 拷贝吃事件循环拖慢透传），
+        # 原始报文照存不丢（铁律只管存储；usage 本就不在这种流里）。
+        if len(self.buf) > 2_000_000:
+            self.dead = True
+            self.buf = b""
+            return
         while b"\n" in self.buf:
             line, self.buf = self.buf.split(b"\n", 1)
             line = line.strip()
@@ -168,21 +248,9 @@ class _SseUsage:
                     self.prompt = int(u["input_tokens"])
                 if u.get("output_tokens") is not None:
                     self.completion = int(u["output_tokens"])
-            # 响应内容预览：chat delta.content / responses output_text.delta
-            piece = None
-            ch = obj.get("choices")
-            if isinstance(ch, list) and ch and isinstance(ch[0], dict):
-                d = ch[0].get("delta")
-                if isinstance(d, dict):
-                    if isinstance(d.get("content"), str):
-                        piece = d["content"]
-                    r = d.get("reasoning_content", d.get("reasoning"))
-                    if isinstance(r, str) and r and len(self.reasoning) < self.REASONING_CAP:
-                        self.reasoning = (self.reasoning + r)[:self.REASONING_CAP]
-            elif obj.get("type") == "response.output_text.delta" and isinstance(obj.get("delta"), str):
-                piece = obj["delta"]
-            if piece and len(self.content) < self.CAP:
-                self.content = (self.content + piece)[:self.CAP]
+
+    def raw_text(self) -> str:
+        return b"".join(self.parts).decode("utf-8", "replace")
 
 
 def _resp_headers(resp):
@@ -194,28 +262,51 @@ def _resp_headers(resp):
     return out
 
 
+def _price_pair(p):
+    """单价值 → (输入价, 输出价)：{in,out} 新格式；数字 = 旧格式（输入输出同价）。"""
+    if isinstance(p, dict):
+        try:
+            return (float(p.get("in", 0) or 0), float(p.get("out", 0) or 0))
+        except (TypeError, ValueError):
+            return 0.0, 0.0
+    try:
+        v = float(p)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    return v, v
+
+
+def _prices_for(gw, owner: str) -> dict:
+    """全局单价 + 该用户的覆盖（按模型名整条覆盖）。"""
+    base = gw.get("model_prices") or {}
+    ov = (gw.get("model_prices_user") or {}).get(owner or "")
+    if not ov:
+        return base
+    merged = dict(base)
+    merged.update(ov)
+    return merged
+
+
 def _calc_cost(model: str, prompt_tokens: int, completion_tokens: int, prices: dict) -> float:
-    """token 单价口径（docs/07 §8.3 model_prices: {model: price_per_1k}）。
+    """token 单价口径（model_prices: {model: price_per_1k}，输入/输出分价或同价）。
 
     按模型名匹配（basename 相等或包含，忽略大小写）；未配置价格记 0。
     """
     if not prices or not model:
         return 0.0
     base = model.rsplit("/", 1)[-1].strip().lower()
-    price = None
+    pair = None
     for name, p in prices.items():
         n = str(name).rsplit("/", 1)[-1].strip().lower()
         if not n:
             continue
         if base == n or n in base or base in n:
-            try:
-                price = float(p)
-            except (TypeError, ValueError):
-                price = None
+            pair = _price_pair(p)
             break
-    if price is None or price <= 0:
+    if pair is None or (pair[0] <= 0 and pair[1] <= 0):
         return 0.0
-    return round((int(prompt_tokens or 0) + int(completion_tokens or 0)) / 1000.0 * price, 6)
+    return round((int(prompt_tokens or 0) / 1000.0 * pair[0]
+                  + int(completion_tokens or 0) / 1000.0 * pair[1]), 6)
 
 
 def _json_usage(raw: bytes):
@@ -237,103 +328,22 @@ def _json_usage(raw: bytes):
         return 0, 0
 
 
-def _req_preview(body: bytes, cap: int = 2000) -> str:
-    """请求内容预览：chat messages / responses input；解析失败退回原文。"""
+def _req_preview(body: bytes) -> str:
+    """请求原始报文全量（P1 铁律：不截断）。
+
+    原文照存——含多模态 base64；单请求可到 MB 级，
+    内存/磁盘上界由 GatewayWriter 字节预算队列 + 换库归档兜底，不靠截断。
+    """
     if not body:
         return ""
-    try:
-        data = json.loads(body)
-    except Exception:
-        return body.decode("utf-8", "replace")[:cap]
-    if not isinstance(data, dict):
-        return ""
-    msgs = data.get("messages")
-    if isinstance(msgs, list):
-        parts = []
-        for m in msgs:
-            if not isinstance(m, dict):
-                continue
-            role = m.get("role") or "?"
-            c = m.get("content")
-            if isinstance(c, str):
-                text = c
-            elif isinstance(c, list):
-                text = " ".join(p.get("text", "") for p in c
-                                if isinstance(p, dict) and p.get("type") == "text")
-                if any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
-                    text += " [图片]"
-            else:
-                text = ""
-            parts.append("[%s] %s" % (role, text.strip()))
-        return "\n".join(parts)[:cap]
-    inp = data.get("input")
-    if isinstance(inp, str):
-        return inp[:cap]
-    if isinstance(inp, list):
-        parts = []
-        for it in inp:
-            if isinstance(it, str):
-                parts.append(it)
-            elif isinstance(it, dict):
-                c = it.get("content")
-                if isinstance(c, str):
-                    parts.append(c)
-                elif isinstance(c, list):
-                    parts.append(" ".join(str(p.get("text", "")) for p in c
-                                          if isinstance(p, dict) and p.get("text")))
-                elif isinstance(it.get("text"), str):
-                    parts.append(it["text"])
-        return "\n".join(parts)[:cap]
-    return ""
+    return body.decode("utf-8", "replace")
 
 
-def _resp_preview(raw: bytes, cap: int = 4000) -> str:
-    """非流式响应内容预览：chat choices[0].message.content / responses output。"""
+def _resp_preview(raw: bytes) -> str:
+    """非流式响应原始报文全量（原文照存）。"""
     if not raw:
         return ""
-    try:
-        obj = json.loads(raw)
-    except Exception:
-        return raw.decode("utf-8", "replace")[:cap]
-    if not isinstance(obj, dict):
-        return ""
-    ch = obj.get("choices")
-    if isinstance(ch, list) and ch and isinstance(ch[0], dict):
-        msg = ch[0].get("message") or {}
-        r = msg.get("reasoning_content", msg.get("reasoning"))
-        c = msg.get("content")
-        return _join_preview(
-            (r[:2000] if isinstance(r, str) else ""),
-            (c[:cap] if isinstance(c, str) else "")) or ""
-    out = obj.get("output_text")
-    if isinstance(out, str):
-        return out[:cap]
-    out = obj.get("output")
-    if isinstance(out, list):
-        parts = []
-        for it in out:
-            if not isinstance(it, dict):
-                continue
-            if isinstance(it.get("text"), str):
-                parts.append(it["text"])
-                continue
-            c = it.get("content")
-            if isinstance(c, list):
-                parts.append(" ".join(str(p.get("text", "")) for p in c
-                                       if isinstance(p, dict) and p.get("text")))
-        if parts:
-            return "\n".join(parts)[:cap]
-    return ""
-
-
-def _join_preview(reasoning: str, content: str) -> str:
-    """响应预览 = [思考] 前缀的思考内容 + 正式回复（思考模型截断时不留黑盒）。"""
-    parts = []
-    if reasoning:
-        parts.append("[思考] " + reasoning)
-    if content:
-        parts.append(content)
-    return "\n".join(parts)
+    return raw.decode("utf-8", "replace")
 
 
 def _record(gw, writer, request_id, key_row, request, model, target_host, served_by,
@@ -343,9 +353,17 @@ def _record(gw, writer, request_id, key_row, request, model, target_host, served
     if writer is None:
         return
     key_id = key_row.get("id") if key_row else None
+    owner = (key_row.get("owner_user_id") or "") if key_row else ""
     tokens = (prompt_tokens or 0) + (completion_tokens or 0)
-    cost = _calc_cost(model, prompt_tokens, completion_tokens, gw.get("model_prices") or {})
-    writer.enqueue_usage(key_id, tokens, cost)
+    cost = _calc_cost(model, prompt_tokens, completion_tokens, _prices_for(gw, owner))
+    writer.enqueue_usage(key_id, tokens, cost, owner)
+    if owner:
+        # 就地累计月度缓存：落库要等刷盘，缓存要当场对得上（护栏语义，允许极小竞差）
+        m = gw.get("monthly")
+        if m is not None:
+            e = m.setdefault(owner, {"tokens": 0, "cost": 0.0})
+            e["tokens"] += tokens
+            e["cost"] += cost
     writer.enqueue_request((
         request_id, key_id, time.time(), request.url.path, model or "",
         target_host, served_by, int(degraded), int(status),
@@ -543,7 +561,7 @@ async def _proxy(request: Request, body: bytes, normalize: bool,
                                    host_id, host_id, degraded_flag, resp.status_code,
                                    usage.prompt, usage.completion, ttft_ms, total,
                                    retries, None, spans, req_preview=req_preview,
-                                   resp_preview=_join_preview(usage.reasoning, usage.content) or None)
+                                   resp_preview=usage.raw_text() or None)
 
         return StreamingResponse(gen(), status_code=resp.status_code,
                                  headers=resp_headers)

@@ -22,11 +22,11 @@ def _now_iso() -> str:
 
 
 def create_key(store, name: str = "", quota_tokens: int = 0, quota_cost: float = 0.0,
-               allowed_models: str = "", expires_at: str = ""):
+               allowed_models: str = "", expires_at: str = "", owner: str = ""):
     key_id = uuid.uuid4().hex[:12]
     row = (key_id, generate_key(), name or "", 1, int(quota_tokens or 0),
            float(quota_cost or 0.0), 0, 0.0, allowed_models or "",
-           expires_at or None, _now_iso())
+           expires_at or None, _now_iso(), owner or "")
     store.upsert_key(row)
     return store.get_key(key_id)
 
@@ -77,12 +77,14 @@ def validate(store, token: str, model: str = None):
     row = store.get_key_by_token(token)
     if row is None:
         return None, "无效的 API key"
+    # key 存在但因策略被拒：把 row 一并返回——审计行归属到 key，
+    # 用户在「观测」里能看到自己被拒的记录（否则 api_key_id 为空，查不到）
     if not row.get("enabled", 1):
-        return None, "API key 已禁用"
+        return row, "API key 已禁用"
     if _expired(row):
-        return None, "API key 已过期"
+        return row, "API key 已过期"
     if quota_exceeded(row):
-        return None, ERR_QUOTA
+        return row, ERR_QUOTA
     if model and not _model_allowed(row, model):
-        return None, "API key 不允许访问模型 %s" % model
+        return row, "API key 不允许访问模型 %s" % model
     return row, None

@@ -68,6 +68,18 @@ def _engine_label(mon) -> str:
     return (engine_of(mon.snapshot()).get("display") or "引擎")
 
 
+def _strict_model_engine(mon) -> Optional[str]:
+    """Strata/Basalt 的 serve 层严格校验 model 字段——tvai Basalt 0.3.0 实测
+    不带 model 回 404 {"error":{"message":"model is required"}}（2026-11-28 QA）。
+    这类引擎只回自己快照里的已加载模型名，无别名错配风险；llama.cpp/vLLM/SGLang
+    维持不带：llama.cpp 默认用已加载模型，vLLM/SGLang 的 served-model-name
+    别名可能不同于加载名，带了反而 404。"""
+    eng = engine_of(mon.snapshot())
+    if (eng.get("type") or "") in ("strata", "basalt"):
+        return (eng.get("model") or {}).get("name") or None
+    return None
+
+
 def _upstream_headers(mon) -> dict:
     """带引擎 API Key 的请求头（主机配置里 engine.api_key 解密后的值）。
 
@@ -79,8 +91,8 @@ def _upstream_headers(mon) -> dict:
 
 @router.post("/{host_id}/chat")
 async def chat(host_id: str, req: ChatReq, request: Request, user: str = Depends(get_current_user)):
-    """SSE 代理引擎的 /v1/chat/completions。不传 model 字段（多数引擎默认用已加载模型，
-    避免名称不匹配 404）。"""
+    """SSE 代理引擎的 /v1/chat/completions。默认不带 model 字段（多数引擎默认用
+    已加载模型，避免别名不匹配 404）；Strata/Basalt 例外，见 _strict_model_engine。"""
     if not req.messages or len(req.messages) > MAX_MESSAGES:
         return StreamingResponse(
             iter([_sse("error", {"msg": "messages 为空或超过 %d 条" % MAX_MESSAGES})]),
@@ -100,6 +112,9 @@ async def chat(host_id: str, req: ChatReq, request: Request, user: str = Depends
     }
     if req.max_tokens > 0:
         body["max_tokens"] = req.max_tokens
+    _m = _strict_model_engine(mon)
+    if _m:
+        body["model"] = _m
 
     async def gen():
         start = time.time()
@@ -219,6 +234,9 @@ async def stress(host_id: str, req: StressReq, request: Request,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    _m = _strict_model_engine(mon)
+    if _m:
+        body["model"] = _m
 
     async def gen():
         if not engine_of(mon.snapshot()).get("online"):

@@ -23,6 +23,8 @@
 ![alt text](docs/image-2.png)
 ## 当前状态
 
+✅ **v2.1.1**（2026-11-28）—— 功耗判窗时区显式化：`config.yaml` 顶层 `power.timezone`（如 `Asia/Shanghai`），空闲窗口/夜间报告全程按配置时区，空=旧行为。prod 曾因容器 TZ=UTC 把 `00:00→09:00` 夜间窗口执行成北京白天，误 suspend/poweroff（详见 docs/02 §14.1）。
+
 ✅ **v2.1.0**（2026-10-09）—— 多引擎抽象层重构（彻底解耦）：EngineSpec 规格表 + 能力声明 + `snapshot_block()` 归一层；
 后端上层（alerts / events / history / api / gateway / playground / hosts）去引擎化，快照唯一出口 `snap["engine"]`；
 前端 `useEngineCaps()` 按能力渲染，引擎名下拉来自 `GET /api/hosts/engines`；
@@ -107,6 +109,7 @@ docker compose up -d --build                      # http://<主机>:8000
 3. 老用户：`config/config.yaml` 含 `hosts:` 段且数据库为空时首次启动自动导入主机
 
 详细步骤见下文[使用教程](#使用教程)（含被监控主机的 systemd 配置）。
+本机常驻/开机自启：见 [3.3 systemd 服务](#33-systemd-服务开机自启--崩溃被杀自动拉起)。
 
 ## 使用教程
 
@@ -448,6 +451,60 @@ docker ps                            # 查看 (healthy) 状态
   （如 `-v ~/.ssh/id_ed25519:/secrets/id_ed25519:ro` + `key_path: /secrets/id_ed25519`）
 - 日志：`docker logs llamalens`，或挂载目录下的 `logs/llamalens.log`
 - 健康检查：镜像内置 HEALTHCHECK（`/api/health`），`docker ps` 可见 (healthy)
+
+#### 3.3 systemd 服务（开机自启 + 崩溃/被杀自动拉起）
+
+把 `run-dev.sh`（后端 :8000 + Vite :5173）注册为 systemd 服务，不再手敲脚本 + `tail` 盯日志。
+创建 `/etc/systemd/system/llmlens.service`（路径按实际部署修改）：
+
+```ini
+[Unit]
+Description=LLMLens dev stack (run-dev.sh: FastAPI :8000 + Vite :5173)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/data/case/llamalens1/LlamaLens
+ExecStart=/data/case/llamalens1/LlamaLens/run-dev.sh
+# 崩溃 / 被 kill / 任一子进程（uvicorn 或 vite）退出 → run-dev.sh 整体退出 → systemd 拉起整套。
+Restart=always
+RestartSec=3
+# run-dev.sh 的 cleanup trap 会先TERM再wait子进程，给足退出时间，超时才 SIGKILL。
+TimeoutStopSec=30
+StandardOutput=append:/data/case/llamalens1/LlamaLens/logs/llmlens-service.log
+StandardError=append:/data/case/llamalens1/LlamaLens/logs/llmlens-service.log
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启用（开机自启 + 立即启动）：
+
+```bash
+systemctl daemon-reload
+systemctl enable --now llmlens
+systemctl status llmlens                    # Active: active (running)
+tail -f logs/llmlens-service.log        # 服务日志（追加式）
+```
+
+- 自恢复语义：`Restart=always` 覆盖正常退出、异常崩溃、被 `kill -9` 杀掉三种情况，3 秒后重启；
+  uvicorn 或 vite 任一单独挂掉，`run-dev.sh` 的 `wait -n` 会让整个服务退出，由 systemd 拉起完整一套
+  （不会只剩半套）；`RestartSec` 同时兜住「起来就崩」的无限快速重启
+- 手动管理：`systemctl stop|start|restart llmlens`；`journalctl -u llmlens -f` 看 journal 侧输出
+- 取消开机自启：`systemctl disable llmlens`
+- 端口冲突：服务已占用 :8000/:5173 时再手动跑 `./run-dev.sh` 会因 `--strictPort` 直接失败；
+  临时调试先 `systemctl stop llmlens`
+- 生产/常驻建议把 `ExecStart` 换成 `run.sh`（单进程 :8000 托管 `frontend/dist`，不暴露 5173 的 Vite HMR）；
+  本 unit 以 `run-dev.sh` 为例
+- 日志为追加式单文件，不会轮转；长期运行配 logrotate 或定期清理
+- 挂起后「秒醒」排查（ai.lan 实测案例 2026-11-15）：journal 出现 `Preparing to enter S3` 与
+  `Waking up from S3` 同一秒 = 有设备在 S3 里举手。`/proc/acpi/wakeup` 逐个 toggle 排除法定位到
+  **PCIe 第三方 USB 卡（ASMedia ASM1042A）**——它不在 ACPI 唤醒表里，`/proc/acpi/wakeup` 管不到，
+  要写 `echo disabled > /sys/devices/.../0000:11:00.0/power/wakeup`（持久化用 udev 规则）
+- **坑**：`echo GLAN > /proc/acpi/wakeup` 关掉网卡的 ACPI 唤醒源后，即使 `ethtool` 仍显示 `Wake-on: g`，
+  WOL 魔法包也会失效（网卡挂起时直接断电）；恢复该唤醒源前不要再按【唤醒】
 
 ### 4. 使用面板
 

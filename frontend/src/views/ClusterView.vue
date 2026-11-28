@@ -1,15 +1,18 @@
 <template>
   <div class="cluster">
-    <BrandBar :hosts="hosts" :connected="connected" />
+    <BrandBar :hosts="hosts" :connected="connected" :degraded="degraded" />
 
-    <!-- 集群视角板块：总览 / 接入 / API Keys / 观测（网关是集群视角的一部分，不是全部） -->
+    <!-- 网关视角板块：总览 / 接入 / API Keys / 观测 / 归档（接入与归档仅管理员） -->
+    <datalist id="model-dl">
+      <option v-for="m in modelFilterOpts" :key="m" :value="m"></option>
+    </datalist>
     <nav class="tabs">
       <button v-for="t in tabs" :key="t.key" :class="{ on: tab === t.key }" @click="tab = t.key">{{ t.label }}</button>
     </nav>
 
     <main class="body">
       <!-- ============ 总览 ============ -->
-      <div v-show="tab === 'overview'" class="tab-pane">
+      <div v-if="tabPerms.overview" v-show="tab === 'overview'" class="tab-pane">
         <!-- 网关概览 -->
         <div class="stat-cards ov-cards">
           <div class="stat-card">
@@ -97,7 +100,7 @@
           <section class="glass card">
             <div class="card-head">
               <h2>路由策略</h2>
-              <button class="mini" @click="tab = 'access'">去调整</button>
+              <button v-if="auth.isAdmin" class="mini" @click="tab = 'access'">去调整</button>
             </div>
             <div class="strat-list">
               <div class="strat-item" :class="{ on: status && status.strategy.affinity }">
@@ -121,18 +124,18 @@
       </div>
 
       <!-- ============ 接入 ============ -->
-      <div v-show="tab === 'access'" class="tab-pane">
+      <div v-if="tabPerms.access" v-show="tab === 'access'" class="tab-pane">
         <AccessTab :hosts="hosts" :status="status" :keys="keys"
           @refresh="load" @goto-keys="tab = 'keys'" />
       </div>
 
       <!-- ============ 测试 ============ -->
-      <div v-show="tab === 'test'" class="tab-pane">
+      <div v-if="tabPerms.test" v-show="tab === 'test'" class="tab-pane">
         <GatewayTestTab :keys="keys" @trace="openTraceById" />
       </div>
 
       <!-- ============ API Keys ============ -->
-      <div v-show="tab === 'keys'" class="tab-pane">
+      <div v-if="tabPerms.keys" v-show="tab === 'keys'" class="tab-pane">
         <div class="stat-cards">
           <div class="stat-card">
             <span class="sc-k">Key 总数</span>
@@ -185,23 +188,24 @@
       </div>
 
       <!-- ============ 观测 ============ -->
-      <div v-show="tab === 'observe'" class="tab-pane">
+      <div v-if="tabPerms.observe" v-show="tab === 'observe'" class="tab-pane">
+        <!-- 时间带：与功耗页同款（页级 sticky，滚动时钉在 Tab 条下）。
+             成本统计与请求审计共用这一条时间口径——审计卡内不再有独立时间筛选 -->
+        <div class="time-bar">
+          <span class="tb-label">时间范围</span>
+          <span class="win-switch mono">
+            <button v-for="p in SS_PRESETS" :key="p.k" :class="{ on: statWin === p.k && !statCustom }"
+                    @click="pickStatWin(p.k)">{{ p.label }}</button>
+            <button :class="{ on: !!statCustom }" @click="toggleStatCustom">自定义</button>
+          </span>
+          <el-date-picker v-if="statCustom" v-model="statCustom" type="datetimerange" size="small"
+                          range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
+                          :shortcuts="sShortcuts" @change="loadStats" />
+          <span class="dim mono tb-range">{{ statRangeText }}</span>
+        </div>
         <section class="glass card">
           <div class="card-head">
-            <h2>成本统计</h2>
-          </div>
-          <!-- 时间带：与功耗页/监控页同款控件（.time-bar 三处同步义务见 PowerTab 注释） -->
-          <div class="time-bar">
-            <span class="tb-label">时间范围</span>
-            <span class="win-switch mono">
-              <button v-for="p in SS_PRESETS" :key="p.k" :class="{ on: statWin === p.k && !statCustom }"
-                      @click="pickStatWin(p.k)">{{ p.label }}</button>
-              <button :class="{ on: !!statCustom }" @click="toggleStatCustom">自定义</button>
-            </span>
-            <el-date-picker v-if="statCustom" v-model="statCustom" type="datetimerange" size="small"
-                            range-separator="~" start-placeholder="开始时间" end-placeholder="结束时间"
-                            :shortcuts="sShortcuts" @change="loadStats" />
-            <span class="dim mono tb-range">{{ statRangeText }}</span>
+            <h2>成本统计（在线库）</h2>
           </div>
           <div class="stat-cards">
             <div class="stat-card"><span class="sc-k">请求</span><b class="sc-v">{{ fmtNum(statSummary.requests) }}</b></div>
@@ -243,37 +247,39 @@
 
         <section class="glass card">
           <div class="card-head">
+            <h2>链路拓扑</h2>
+            <span class="dim">客户端 → 网关 → 上游 · 窗口内聚合 · 点节点联动下方审计</span>
+          </div>
+          <TopoGraph :data="topo" :active="topoActive" @pick="topoPick" />
+        </section>
+
+        <section ref="auditSec" class="glass card">
+          <div class="card-head">
             <h2>请求审计</h2>
             <div class="filters">
-              <select v-model="f.key" class="sel" @change="loadRequests">
+              <select v-model="f.key" class="sel" @change="reqFilterChanged()">
                 <option value="">全部 Key</option>
                 <option v-for="k in keys" :key="k.id" :value="k.id">{{ k.name || k.id }}</option>
               </select>
-              <select v-model="f.host" class="sel" @change="loadRequests">
+              <select v-model="f.host" class="sel" @change="reqFilterChanged()">
                 <option value="">全部主机</option>
                 <option v-for="h in hosts" :key="h.id" :value="h.id">{{ h.name }}</option>
               </select>
-              <select v-model="f.degraded" class="sel" @change="loadRequests">
+              <select v-model="f.degraded" class="sel" @change="reqFilterChanged()">
                 <option value="">降级:全部</option>
                 <option value="1">仅降级</option>
                 <option value="0">仅正常</option>
               </select>
-              <select v-model="f.status" class="sel" @change="loadRequests">
+              <select v-model="f.status" class="sel" @change="reqFilterChanged()">
                 <option value="">状态:全部</option>
                 <option value="200">2xx</option>
                 <option value="401">401</option>
                 <option value="429">429</option>
                 <option value="500">5xx</option>
               </select>
-              <input v-model="f.model" class="sel" placeholder="模型" @change="loadRequests" />
-              <select v-model="f.range" class="sel" @change="loadRequests">
-                <option value="">全部时间</option>
-                <option value="1">近 1 小时</option>
-                <option value="24">近 24 小时</option>
-                <option value="168">近 7 天</option>
-                <option value="720">近 30 天</option>
-              </select>
-              <button class="mini" @click="loadRequests">刷新</button>
+              <input v-model="f.model" class="sel" list="model-dl" placeholder="模型" @change="reqFilterChanged()" />
+              <input v-model="f.ip" class="sel ip-in" placeholder="客户端 IP" @change="reqFilterChanged()" />
+              <button class="mini" @click="loadRequests()">刷新</button>
             </div>
           </div>
           <table class="keys reqs">
@@ -293,30 +299,145 @@
                 <td>{{ r.total_ms != null ? r.total_ms.toFixed(0) + 'ms' : '—' }}</td>
                 <td>{{ r.retries || 0 }}</td>
                 <td>{{ r.degraded ? '是' : '' }}</td>
-                <td class="ops"><button class="mini" @click.stop="openTrace(r)">链路</button></td>
+                <td class="ops"><button class="mini" @click.stop="openTrace(r)">详情</button></td>
               </tr>
               <tr v-if="!requests.length"><td colspan="12" class="empty">暂无请求记录</td></tr>
             </tbody>
           </table>
-          <p class="dim hint">所有经网关的请求（含 Codex 等 API 调用）都会记录在此；点「链路」查看内容详情与 span 时间线。
-            审计数据保留 {{ status ? status.audit_days : '—' }} 天（更早的已自动清理）</p>
+          <div v-if="reqTotal" class="pager-row">
+            <el-pagination v-model:current-page="reqPage" v-model:page-size="reqSize"
+                           :page-sizes="[10, 20, 50, 100, 200, 500]" layout="total, sizes, prev, pager, next, jumper"
+                           :total="reqTotal" size="small" background
+                           @current-change="loadRequests()" @size-change="reqSizeChanged()" />
+          </div>
+          <p class="dim hint">所有经网关的请求（含 Codex 等 API 调用）都会记录在此；点行或「详情」打开抽屉：链路透视 + 全量报文。
+            <template v-if="status && status.audit_days === 0">审计与报文<b>永久保留</b>（不截断）；更早的数据在「归档」页按档查询。</template>
+            <template v-else>审计数据保留 {{ status ? status.audit_days : '—' }} 天（更早的已自动清理）</template></p>
         </section>
+      </div>
+
+      <!-- ============ 归档 ============ -->
+      <div v-if="tabPerms.archive && tab === 'archive'">
+        <section class="panel">
+          <div class="p-head">
+            <h2>换库归档</h2>
+            <div class="p-tools">
+              <span class="dim">阈值</span>
+              <input v-model.number="ap.threshold_mb" class="sel num" type="number" min="16" max="4096" />
+              <span class="dim">MB · 在线库 {{ status ? status.db_size_mb : '—' }} MB</span>
+              <span v-if="status && status.queue_dropped" class="warn-text dim">旁路丢弃 {{ status.queue_dropped }} 条</span>
+              <button class="mini" @click="saveArchiveParams">保存</button>
+              <button class="mini" :disabled="rolling" @click="rolloverNow">{{ rolling ? '归档中…' : '立即归档' }}</button>
+            </div>
+          </div>
+          <p class="dim hint">在线库达阈值整库换出为归档文件（SQLite，报文完整不截断、只读查询）；换库瞬间秒级，不影响在线业务。</p>
+          <div class="filters" style="margin-bottom:8px">
+            <span class="dim">归档时间</span>
+            <input type="datetime-local" v-model="alStart" class="sel" @change="alFilterChanged()" />
+            <span class="dim">—</span>
+            <input type="datetime-local" v-model="alEnd" class="sel" @change="alFilterChanged()" />
+            <button class="mini" @click="alClearTime()">清除</button>
+            <span class="dim">（按档内报文时间范围与窗口是否重叠筛选）</span>
+          </div>
+          <table class="keys">
+            <thead>
+              <tr><th>归档</th><th>报文时间范围</th><th>请求</th><th>链路</th><th>大小</th><th>校验(sha256)</th><th>状态</th><th></th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="a in archives" :key="a.id" class="clickable" @click="pickArchive(a)">
+                <td><code class="mono">{{ a.id }}</code></td>
+                <td class="nowrap">{{ a.t_min ? fmtTs(a.t_min) + ' ~ ' + fmtTs(a.t_max) : '—' }}</td>
+                <td>{{ a.n_requests }}</td>
+                <td>{{ a.n_spans }}</td>
+                <td>{{ (a.size_bytes / 1048576).toFixed(1) }} MB</td>
+                <td class="mono dim">{{ a.sha256 ? a.sha256.slice(0, 12) : '—' }}</td>
+                <td><span v-if="a.file_exists" class="ok">完好</span><span v-else class="err-text">文件缺失</span></td>
+                <td class="ops"><button class="mini" @click.stop="delArchive(a)">删除</button></td>
+              </tr>
+              <tr v-if="!archives.length"><td colspan="8" class="empty">暂无归档（在线库未达阈值，或所选时间内无归档）</td></tr>
+            </tbody>
+          </table>
+          <div v-if="alTotal" class="pager-row">
+            <el-pagination v-model:current-page="alPage" v-model:page-size="alSize"
+                           :page-sizes="[10, 20, 50, 100, 200, 500]" layout="total, sizes, prev, pager, next, jumper"
+                           :total="alTotal" size="small" background
+                           @current-change="loadArchives()" @size-change="alSizeChanged()" />
+          </div>
+        </section>
+
+        <section v-if="picked" class="panel">
+          <div class="p-head">
+            <h2>归档查询 · <code class="mono">{{ picked.id }}</code></h2>
+            <div class="p-tools">
+              <select v-model="af.key" class="sel" @change="arFilterChanged()">
+                <option value="">全部 Key</option>
+                <option v-for="k in keys" :key="k.id" :value="k.id">{{ k.name || k.id }}</option>
+              </select>
+              <select v-model="af.status" class="sel" @change="arFilterChanged()">
+                <option value="">状态:全部</option>
+                <option value="200">2xx</option>
+                <option value="429">429</option>
+                <option value="500">5xx</option>
+              </select>
+              <input v-model="af.model" class="sel" list="model-dl" placeholder="模型" @change="arFilterChanged()" />
+              <input type="datetime-local" v-model="af.start" class="sel" @change="arFilterChanged()" />
+              <span class="dim">—</span>
+              <input type="datetime-local" v-model="af.end" class="sel" @change="arFilterChanged()" />
+            </div>
+          </div>
+          <table class="keys reqs">
+            <thead>
+              <tr><th>时间</th><th>Key</th><th>模型</th><th>目标</th><th>状态</th><th>Tokens</th><th>费用</th><th>TTFT</th><th>总耗时</th><th></th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in arRows" :key="r.id" class="clickable" @click="openArchiveTrace(r)">
+                <td class="nowrap">{{ fmtTs(r.ts) }}</td>
+                <td>{{ keyName(r.api_key_id) }}</td>
+                <td><code class="mono">{{ r.req_model }}</code></td>
+                <td>{{ r.target_host || '—' }}</td>
+                <td :class="r.status >= 200 && r.status < 300 ? 'ok' : 'err'">{{ r.status || '—' }}</td>
+                <td>{{ r.prompt_tokens + r.completion_tokens }}</td>
+                <td>{{ r.cost > 0 ? '¥' + r.cost.toFixed(4) : '—' }}</td>
+                <td>{{ r.ttft_ms != null ? r.ttft_ms.toFixed(0) + 'ms' : '—' }}</td>
+                <td>{{ r.total_ms != null ? r.total_ms.toFixed(0) + 'ms' : '—' }}</td>
+                <td class="ops"><button class="mini" @click.stop="openArchiveTrace(r)">详情</button></td>
+              </tr>
+              <tr v-if="!arRows.length"><td colspan="10" class="empty">该档内暂无符合条件的请求</td></tr>
+            </tbody>
+          </table>
+          <div v-if="arTotal" class="pager-row">
+            <el-pagination v-model:current-page="arPage" v-model:page-size="arSize"
+                           :page-sizes="[10, 20, 50, 100, 200, 500]" layout="total, sizes, prev, pager, next, jumper"
+                           :total="arTotal" size="small" background
+                           @current-change="loadArchiveReqs()" @size-change="arSizeChanged()" />
+          </div>
+        </section>
+      </div>
+
+      <!-- ============ 分析 ============ -->
+      <div v-if="tabPerms.analytics && tab === 'analytics'">
+        <AnalyticsTab />
       </div>
     </main>
 
     <!-- 新建 / 编辑 Key 对话框 -->
     <el-dialog v-model="showKeyDialog" :title="editing ? '编辑 API Key' : '新建 API Key'" width="460px">
       <el-form label-width="110px">
-        <el-form-item label="名称"><el-input v-model="form.name" placeholder="如 Codex-ai" /></el-form-item>
+        <el-form-item label="名称"><el-input v-model="form.name" placeholder="必填，如 Codex-ai" maxlength="64" /></el-form-item>
         <el-form-item label="额度(tokens)"><el-input-number v-model="form.quota_tokens" :min="0" /></el-form-item>
         <el-form-item label="费用额度(元)"><el-input-number v-model="form.quota_cost" :min="0" :precision="2" /></el-form-item>
-        <el-form-item label="允许模型"><el-input v-model="form.allowed_models" placeholder="逗号分隔，空=不限（如 qwen3.8,llama，支持部分匹配）" /></el-form-item>
+        <el-form-item label="允许模型">
+        <el-select v-model="form.allowed_models_arr" multiple filterable allow-create default-first-option
+          placeholder="留空=不限；勾选在用模型，或输入通配后回车" style="width: 100%">
+          <el-option v-for="m in modelOpts" :key="m" :value="m" :label="m" />
+        </el-select>
+      </el-form-item>
         <el-form-item label="有效期"><el-date-picker v-model="form.expires_at" type="date" value-format="YYYY-MM-DD"
           placeholder="空 = 永久" clearable style="width: 100%" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="showKeyDialog = false">取消</el-button>
-        <el-button type="primary" @click="saveKey">{{ editing ? '保存' : '创建' }}</el-button>
+        <el-button type="primary" :disabled="!form.name.trim() || keySaving" @click="saveKey">{{ keySaving ? '提交中…' : (editing ? '保存' : '创建') }}</el-button>
       </template>
     </el-dialog>
 
@@ -382,39 +503,19 @@
           <p class="ex-title">内容详情</p>
           <div v-if="traceReq.req_preview" class="td-block">
             <span class="td-k">请求<button class="mini" @click="copy(traceReq.req_preview)">复制</button></span>
-            <pre class="mono td-pre">{{ traceReq.req_preview }}</pre>
+            <PayloadView :raw="traceReq.req_preview" />
           </div>
           <div v-if="traceReq.resp_preview" class="td-block">
             <span class="td-k">响应<button class="mini" @click="copy(traceReq.resp_preview)">复制</button></span>
-            <pre class="mono td-pre">{{ traceReq.resp_preview }}</pre>
+            <PayloadView :raw="traceReq.resp_preview" />
           </div>
         </div>
 
-        <!-- span 瀑布（中文名） -->
-        <div v-if="traceSpans.length" class="wf">
-          <p class="ex-title">链路时间线</p>
-          <div class="wf-axis">
-            <span>0ms</span><span>{{ Math.round(maxSpanEnd) }}ms</span>
-          </div>
-          <div v-for="(sp, i) in traceSpans" :key="i" class="wf-row">
-            <div class="wf-name">{{ spanName(sp.name) }}</div>
-            <div class="wf-track">
-              <div class="wf-bar" :class="barClass(sp)"
-                   :style="{ left: (sp.start_ms / maxSpanEnd * 100) + '%', width: Math.max(0.8, (sp.end_ms - sp.start_ms) / maxSpanEnd * 100) + '%' }"></div>
-            </div>
-            <div class="wf-time">{{ sp.start_ms.toFixed(0) }}→{{ sp.end_ms.toFixed(0) }}ms</div>
-            <div v-if="sp.meta" class="wf-meta-lines">
-              <div v-for="(kv, j) in metaLines(sp.meta)" :key="j" class="wf-meta-line">
-                <span class="wk">{{ kv.k }}</span><span class="wv">{{ kv.v }}</span>
-              </div>
-            </div>
-          </div>
-          <div class="wf-legend">
-            <span><i class="lg gw"></i>网关</span><span><i class="lg up"></i>上游</span>
-            <span><i class="lg retry"></i>重试</span><span><i class="lg deg"></i>降级</span>
-          </div>
+        <!-- span 瀑布 + 拓扑（与审计联动区同一组件） -->
+        <div class="wf">
+          <p class="ex-title">链路透视</p>
+          <TracePanel :req="traceReq" :spans="traceSpans" />
         </div>
-        <p v-else class="dim">无 span 记录</p>
       </div>
     </el-drawer>
   </div>
@@ -423,29 +524,51 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { themeState } from '../theme'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import BrandBar from '../components/BrandBar.vue'
 import GatewayTestTab from '../components/GatewayTestTab.vue'
 import AccessTab from '../components/AccessTab.vue'
+import TopoGraph from '../components/TopoGraph.vue'
+import AnalyticsTab from '../components/AnalyticsTab.vue'
 import { usePortalStream } from '../stream'
 import { api } from '../api'
 import { fmtNum } from '../utils'
+import { useAuthStore } from '../stores/auth'
 
-const tabs = [
+const auth = useAuthStore()
+
+const allTabs = [
   { key: 'overview', label: '总览' },
   { key: 'access', label: '接入' },
   { key: 'test', label: '测试' },
   { key: 'keys', label: 'API Keys' },
   { key: 'observe', label: '观测' },
+  { key: 'archive', label: '归档' },
+  { key: 'analytics', label: '分析' },
 ]
+// 子页签 = 二级页面点（gateway/<key>）：授了哪个点才显示并挂载哪个 pane——
+// 未授权的 pane 不 mount（v-if），避免 403 弹窗风暴；后端 guard 是同一矩阵的墙。
+const tabPerms = computed(() => Object.fromEntries(allTabs.map((t) => [t.key, auth.canPage('gateway/' + t.key)])))
+const tabs = computed(() => allTabs.filter((t) => tabPerms.value[t.key]))
 const tab = ref('overview')
+// 刷新保持所选页签（会话级；无权限的存档值由 onMounted 兜底回退）
+{ const saved = sessionStorage.getItem('gw-tab')
+  if (saved) tab.value = saved }
 
-const { hosts, connected } = usePortalStream()
+const { hosts, connected, degraded } = usePortalStream()
 const status = ref(null)
 const keys = ref([])
 const showKeyDialog = ref(false)
 const editing = ref(null)
-const form = reactive({ name: '', quota_tokens: 0, quota_cost: 0, allowed_models: '', expires_at: '' })
+const form = reactive({ name: '', quota_tokens: 0, quota_cost: 0, allowed_models_arr: [], expires_at: '' })
+// 模型下拉数据源：现有主机在跑的模型（去重）；allow-create 保留通配能力
+const modelOpts = computed(() => [...new Set(hosts.value.map((h) => h.model_name).filter(Boolean))])
+// 筛选用候选：在用模型 ∪ 当前已加载报文里出现过的模型（观测/归档 datalist 共用）
+const modelFilterOpts = computed(() => [...new Set([
+  ...modelOpts.value,
+  ...requests.value.map((r) => r.req_model),
+  ...arRows.value.map((r) => r.req_model),
+].filter(Boolean))])
 
 // 近 N 天用量按逻辑模型名挂到模型行（观测 stats 的 req_model 与聚合名宽松匹配）
 function usageOf(name) {
@@ -556,12 +679,16 @@ const statSummary = reactive({ requests: 0, tokens: 0, cost: 0, degraded: 0, err
 let statsLoaded = false
 async function loadStats() {
   const [start, end] = statSecs()
+  // 时间带是全页唯一时间入口：统计一刷，审计（若已加载过）同步跟刷
+  if (reqLoaded) loadRequests()
   try {
-    const [byKey, byModel, byDay] = await Promise.all([
+    const [byKey, byModel, byDay, topoD] = await Promise.all([
       api.gatewayStats({ group_by: 'key', start, end }),
       api.gatewayStats({ group_by: 'model', start, end }),
       api.gatewayStats({ group_by: 'day', start, end }),
+      api.gatewayTopology({ start, end }),
     ])
+    topo.value = topoD || {}
     statsByKey.value = byKey.stats || []
     statsByModel.value = byModel.stats || []
     statsByDay.value = byDay.stats || []
@@ -626,19 +753,157 @@ async function renderObs() {
   obsChart.setOption(opt, true)
 }
 
-// ---- 观测：审计列表 ----
+// ---- 观测：审计列表（页码分页；时间口径 = 页顶时间带，与成本统计共用）----
 const requests = ref([])
-const f = reactive({ key: '', host: '', degraded: '', status: '', model: '', range: '' })
+const reqPage = ref(1)
+const reqSize = ref(10)
+const reqTotal = ref(0)
+const f = reactive({ key: '', host: '', degraded: '', status: '', model: '', ip: '' })
 let reqLoaded = false
+const auditSec = ref(null)
+// 链路拓扑汇聚（与统计共用页级时间带）；topoActive = 当前点中的节点
+const topo = ref({})
+const topoActive = ref(null)
 async function loadRequests() {
   try {
-    const params = { limit: 200, api_key_id: f.key, target_host: f.host, degraded: f.degraded, model: f.model }
+    const [st, en] = statSecs()
+    const params = { limit: reqSize.value, page: reqPage.value,
+                     api_key_id: f.key, target_host: f.host, degraded: f.degraded,
+                     model: f.model, since: st, until: en }
     if (f.status !== '') params.status = f.status
-    if (f.range !== '') params.since = Date.now() / 1000 - Number(f.range) * 3600
+    if (f.ip) params.client_ip = f.ip
     const d = await api.gatewayRequests(params)
     requests.value = d.requests
+    reqTotal.value = d.total || 0
   } catch (e) {
     ElMessage.error('加载请求记录失败：' + e.message)
+  }
+}
+// 任何筛选/时间变化都回第 1 页（否则停留的旧页码在新结果集里可能越界）
+function reqFilterChanged() { reqPage.value = 1; loadRequests() }
+function reqSizeChanged() { reqPage.value = 1; loadRequests() }
+
+// 拓扑节点点击 → 变成审计过滤条件（再点同一节点取消）→ 滚到审计表
+function topoPick(p) {
+  const same = topoActive.value && topoActive.value.kind === p.kind
+               && topoActive.value.value === p.value
+  topoActive.value = same ? null : p
+  f.host = (!same && p.kind === 'host') ? p.value : ''
+  f.ip = (!same && p.kind === 'client') ? p.value : ''
+  reqFilterChanged()
+  nextTick(() => auditSec.value && auditSec.value.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+}
+
+// ---- 归档（换库归档 + 按档查询，不与在线联查）----
+const archives = ref([])
+const ap = reactive({ threshold_mb: 256 })
+const picked = ref(null)
+const arRows = ref([])
+const af = reactive({ key: '', status: '', model: '', start: '', end: '' })
+let archLoaded = false
+// 归档索引：时间过滤（档内报文范围与窗口重叠）+ 页码分页
+const alStart = ref('')
+const alEnd = ref('')
+const alPage = ref(1)
+const alSize = ref(10)
+const alTotal = ref(0)
+function toLocalInput(ts) {
+  const d = new Date(ts * 1000)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
+}
+async function loadArchives() {
+  try {
+    const params = { limit: alSize.value, page: alPage.value }
+    if (alStart.value) { const t = Date.parse(alStart.value); if (!Number.isNaN(t)) params.start = t / 1000 }
+    if (alEnd.value) { const t = Date.parse(alEnd.value); if (!Number.isNaN(t)) params.end = t / 1000 }
+    const d = await api.gatewayArchives(params)
+    archives.value = d.archives || []
+    alTotal.value = d.total || 0
+    const pd = await api.gatewayParams()
+    ap.threshold_mb = pd.threshold_mb
+  } catch (e) {
+    ElMessage.error('加载归档列表失败：' + e.message)
+  }
+}
+function alFilterChanged() { alPage.value = 1; loadArchives() }
+function alSizeChanged() { alPage.value = 1; loadArchives() }
+function alClearTime() { alStart.value = ''; alEnd.value = ''; alFilterChanged() }
+async function saveArchiveParams() {
+  try {
+    await api.gatewayParamsPut({ threshold_mb: ap.threshold_mb })
+    ElMessage.success('归档阈值已保存')
+  } catch (e) {
+    ElMessage.error('保存失败：' + e.message)
+  }
+}
+const rolling = ref(false)
+async function rolloverNow() {
+  if (rolling.value) return   // 实测双击连发两个 rollover：在飞期间禁用
+  rolling.value = true
+  try {
+    await api.gatewayRollover()
+    ElMessage.success('换库已排期（下一个刷盘周期执行）')
+    setTimeout(async () => { await loadArchives(); await load() }, 3000)
+  } catch (e) {
+    ElMessage.error('换库排期失败：' + e.message)
+  } finally {
+    rolling.value = false
+  }
+}
+function pickArchive(a) {
+  picked.value = a
+  arRows.value = []
+  arPage.value = 1
+  // 时间窗预填该档报文范围（可自由改）；换档不残留上一档的窗口
+  af.start = a.t_min ? toLocalInput(a.t_min) : ''
+  af.end = a.t_max ? toLocalInput(a.t_max) : ''
+  loadArchiveReqs()
+}
+// 归档查询：页码分页（与在线审计同一机制、同一分页条形态）
+const arPage = ref(1)
+const arSize = ref(10)
+const arTotal = ref(0)
+async function loadArchiveReqs() {
+  if (!picked.value) return
+  try {
+    const params = { limit: arSize.value, page: arPage.value, api_key_id: af.key, model: af.model }
+    if (af.status !== '') params.status = af.status
+    if (af.start) { const t = Date.parse(af.start); if (!Number.isNaN(t)) params.since = t / 1000 }
+    if (af.end) { const t = Date.parse(af.end); if (!Number.isNaN(t)) params.until = t / 1000 }
+    const d = await api.gatewayArchiveRequests(picked.value.id, params)
+    arRows.value = d.requests
+    arTotal.value = d.total || 0
+  } catch (e) {
+    ElMessage.error('归档查询失败：' + e.message)
+  }
+}
+function arFilterChanged() { arPage.value = 1; loadArchiveReqs() }
+function arSizeChanged() { arPage.value = 1; loadArchiveReqs() }
+async function openArchiveTrace(r) {
+  traceReq.value = { ...r }
+  traceSpans.value = []
+  showTrace.value = true
+  try {
+    const d = await api.gatewayArchiveDetail(picked.value.id, r.id)
+    if (d.request) traceReq.value = d.request
+    traceSpans.value = d.spans || []
+  } catch (e) {
+    ElMessage.error('加载归档详情失败：' + e.message)
+  }
+}
+async function delArchive(a) {
+  try {
+    await ElMessageBox.confirm(`删除归档 ${a.id}？永久保留的数据，删除不可恢复。`,
+      '确认', { type: 'warning', confirmButtonText: '删除', confirmButtonClass: 'el-button--danger' })
+  } catch (e) { return }
+  try {
+    await api.gatewayDeleteArchive(a.id)
+    if (picked.value && picked.value.id === a.id) picked.value = null
+    await loadArchives()
+    ElMessage.success('已删除')
+  } catch (e) {
+    ElMessage.error('删除失败：' + e.message)
   }
 }
 
@@ -646,28 +911,6 @@ async function loadRequests() {
 const showTrace = ref(false)
 const traceReq = ref(null)
 const traceSpans = ref([])
-const SPAN_NAMES = {
-  received: '接收 (received)', auth: '鉴权 (auth)', route: '路由 (route)',
-  normalize: '规范化 (normalize)', forward: '转发 (forward)',
-  ttft: '首字 (ttft)', done: '完成 (done)', retry: '重试 (retry)',
-}
-const META_KEYS = {
-  path: '路径', model: '模型', ip: '来源IP', api_key: 'Key', ok: '结果',
-  error: '错误', host: '主机', upstream: '上游', explicit: '显式指定',
-  new_model: '实际模型', degraded: '降级原因', status: '状态码',
-  tokens: 'Tokens', ms: '耗时(ms)', attempt: '重试次数', wait: '等待(s)',
-  changes: '变更',
-}
-function spanName(n) { return SPAN_NAMES[n] || n }
-function metaLines(meta) {
-  try {
-    const obj = JSON.parse(meta)
-    return Object.entries(obj).map(([k, v]) => ({
-      k: META_KEYS[k] || k,
-      v: typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v),
-    }))
-  } catch { return [{ k: '', v: meta }] }
-}
 async function openTrace(r) {
   traceReq.value = { ...r }
   traceSpans.value = []
@@ -694,16 +937,6 @@ async function openTraceById(payload) {
     } catch { /* 重试 */ }
     await new Promise((r) => setTimeout(r, 1200))
   }
-}
-const maxSpanEnd = computed(() => Math.max(1, traceSpans.value.reduce((m, s) => Math.max(m, s.end_ms), 1)))
-function barClass(sp) {
-  if (sp.name === 'retry') return 'retry'
-  if (sp.name === 'route' && sp.meta && sp.meta.includes('"degraded": "')) return 'deg'
-  if (sp.name === 'forward') return 'up'
-  return 'gw'
-}
-function prettyMeta(meta) {
-  try { return JSON.stringify(JSON.parse(meta), null, 2) } catch { return meta }
 }
 
 // ---- Key 详情 ----
@@ -782,7 +1015,7 @@ async function load() {
 }
 function openCreate() {
   editing.value = null
-  form.name = ''; form.quota_tokens = 0; form.quota_cost = 0; form.allowed_models = ''; form.expires_at = ''
+  form.name = ''; form.quota_tokens = 0; form.quota_cost = 0; form.allowed_models_arr = []; form.expires_at = ''
   showKeyDialog.value = true
 }
 function openEdit(k) {
@@ -790,13 +1023,18 @@ function openEdit(k) {
   form.name = k.name || ''
   form.quota_tokens = k.quota_tokens || 0
   form.quota_cost = k.quota_cost || 0
-  form.allowed_models = k.allowed_models || ''
+  form.allowed_models_arr = (k.allowed_models || '').split(',').map((x) => x.trim()).filter(Boolean)
   form.expires_at = k.expires_at ? k.expires_at.slice(0, 10) : ''
   showKeyDialog.value = true
 }
+const keySaving = ref(false)
 async function saveKey() {
+  if (keySaving.value) return   // 实测双击连发两个 POST：在飞期间禁用
+  keySaving.value = true
   try {
-    const payload = { ...form, expires_at: form.expires_at ? form.expires_at + 'T23:59:59Z' : '' }
+    const { allowed_models_arr, ...rest } = form
+    const payload = { ...rest, allowed_models: allowed_models_arr.join(','),
+                      expires_at: form.expires_at ? form.expires_at + 'T23:59:59Z' : '' }
     if (editing.value) {
       await api.gatewayUpdateKey(editing.value.id, payload)
       ElMessage.success('已保存')
@@ -807,18 +1045,37 @@ async function saveKey() {
     showKeyDialog.value = false
     await load()
   } catch (e) { ElMessage.error(e.message) }
+  finally { keySaving.value = false }
 }
 async function toggle(k) {
   try { await api.gatewayUpdateKey(k.id, { enabled: !k.enabled }); await load() }
   catch (e) { ElMessage.error(e.message) }
 }
 async function remove(k) {
+  // key 被外部集成使用，误删即断流且不可恢复：必须二次确认（与归档/用户删除一致）
+  try {
+    await ElMessageBox.confirm(
+      `删除 Key「${k.name || k.id}」？该 key 立即失效、外部集成即断流，不可恢复。`,
+      '确认', { type: 'warning', confirmButtonText: '删除', confirmButtonClass: 'el-button--danger' })
+  } catch (e) { return }
   try { await api.gatewayDeleteKey(k.id); await load() }
   catch (e) { ElMessage.error(e.message) }
 }
+// 页签数据按需加载（watch 对初始值不触发——记忆页签后必须手动补一次，否则空表）
+function activateTab(v) {
+  sessionStorage.setItem('gw-tab', v)
+  if (v === 'observe') {
+    if (!reqLoaded) { reqLoaded = true; loadRequests() }
+    if (!statsLoaded) loadStats(); else nextTick(renderObs)
+  }
+  if (v === 'archive' && !archLoaded) { archLoaded = true; loadArchives() }
+}
 onMounted(() => {
+  // 默认落点/记忆值校验：当前页签无权限则落到第一个有权限的子页签
+  if (!tabPerms.value[tab.value] && tabs.value.length) tab.value = tabs.value[0].key
   load()
-  loadStats()
+  if (tabPerms.value.observe) loadStats()
+  activateTab(tab.value)
   window.addEventListener('resize', onObsResize)
 })
 onBeforeUnmount(() => {
@@ -827,16 +1084,13 @@ onBeforeUnmount(() => {
 })
 function onObsResize() { if (obsChart && !obsChart.isDisposed()) obsChart.resize() }
 watch(themeState, () => { renderObs() })
-// 观测 tab 首次切入时加载
-watch(tab, (v) => {
-  if (v === 'observe') {
-    if (!reqLoaded) { reqLoaded = true; loadRequests() }
-    if (!statsLoaded) loadStats(); else nextTick(renderObs)
-  }
-})
+// tab 切入按需加载（与 onMounted 共用 activateTab）
+watch(tab, activateTab)
 </script>
 
 <style scoped>
+.num { width: 84px; }
+
 /* 与主机详情页 Tab 条同档：紧凑、单行、sticky。改这里要同步 HostDetailView .tabs */
 .tabs {
   position: sticky;
@@ -1034,11 +1288,17 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 .sc-foot { font-size: 11px; color: var(--text-faint); margin-top: 2px; }
 .sc-url { font-size: 16px; word-break: break-all; font-weight: 500; letter-spacing: 0; }
 .sc-host { font-size: 18px; }
-/* 观测页时间带：与功耗页同款控件（卡内不 sticky）。.time-bar 样式三处副本同步义务见 PowerTab */
+/* 观测页时间带：页级 sticky——滚动时钉在 Tab 条（top 56 + 条约 28 高）之下常驻。
+   样式与功耗页 .time-bar 同款（PowerTab 副本），改这里同步那边 */
 .time-bar {
+  position: sticky;
+  top: 84px;
+  z-index: 15;
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin: 0 0 14px; padding: 8px 12px;
-  border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
+  border: 1px solid var(--card-border); border-radius: 9px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  backdrop-filter: blur(12px);
 }
 .tb-label { font-size: 12px; color: var(--text-dim); font-weight: 600; }
 .tb-range { margin-left: auto; font-size: 11px; }
@@ -1071,28 +1331,7 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
 /* 链路瀑布图 */
 .trace .row { margin: 8px 0; }
 .wf { margin-top: 16px; }
-.wf-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-faint); margin-bottom: 4px; padding-left: 118px; padding-right: 84px; }
-.wf-row { margin-bottom: 8px; }
-.wf-row .wf-name, .wf-row .wf-track, .wf-row .wf-time { display: inline-block; vertical-align: middle; }
-.wf-name { width: 112px; font-size: 11px; color: var(--cyan); font-weight: 600; white-space: nowrap; }
-.wf-track {
-  position: relative; width: calc(100% - 202px); height: 12px; margin: 0 6px;
-  background: var(--track-bg); border: 1px solid var(--card-border); border-radius: 3px;
-}
-.wf-bar { position: absolute; top: 1px; bottom: 1px; border-radius: 2px; }
-.wf-bar.gw { background: rgba(0, 150, 255, 0.75); }
-.wf-bar.up { background: rgba(0, 255, 136, 0.65); }
-.wf-bar.retry { background: rgba(255, 180, 84, 0.8); }
-.wf-bar.deg { background: rgba(255, 107, 107, 0.8); }
-.wf-time { width: 78px; font-size: 10px; color: var(--text-faint); text-align: right; }
-.wf-meta-lines {
-  display: block; width: 100%; box-sizing: border-box; margin: 4px 0 0 118px;
-  background: var(--inset-bg); border: 1px solid var(--card-border); border-radius: 6px;
-  padding: 6px 10px; font-size: 11px;
-}
-.wf-meta-line { display: flex; gap: 8px; line-height: 1.7; }
-.wk { color: var(--cyan); min-width: 64px; flex-shrink: 0; }
-.wv { color: var(--text-dim); word-break: break-all; }
+table.users tr.sel td, table.reqs tr.sel td { background: rgba(0, 229, 255, 0.07); }
 /* 内容详情 */
 .td-sec { margin: 14px 0; }
 .td-block { margin-bottom: 10px; }
@@ -1107,10 +1346,16 @@ code.mono { background: rgba(0, 229, 255, 0.08); padding: 2px 6px; border-radius
   white-space: pre-wrap; word-break: break-word; margin: 0;
   max-height: 220px; overflow-y: auto;
 }
-.wf-legend { display: flex; gap: 14px; margin-top: 10px; font-size: 11px; color: var(--text-faint); }
-.wf-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
-.lg.gw { background: rgba(0, 150, 255, 0.75); }
-.lg.up { background: rgba(0, 255, 136, 0.65); }
-.lg.retry { background: rgba(255, 180, 84, 0.8); }
-.lg.deg { background: rgba(255, 107, 107, 0.8); }
+
+@media (max-width: 900px) {
+  /* 窄屏 Tab 不等宽挤压（字竖排），改横向滚动保证全部页签可达 */
+  .tabs { padding: 4px 8px 0; overflow-x: auto; scrollbar-width: thin; }
+  .tabs button { flex: 0 0 auto; }
+  /* 主机行量表不再挤爆文档宽：折行，模型胶囊收缩让位 */
+  .hl-row { flex-wrap: wrap; row-gap: 6px; }
+  .hl-meters { margin-left: 0; flex-wrap: wrap; gap: 6px 14px; flex: 0 1 auto; min-width: 0; }
+  .hl-model { min-width: 0; max-width: 40vw; }
+  /* 分页行窄屏居中折行，不撑文档宽 */
+  .pager-row { flex-wrap: wrap; row-gap: 4px; }
+}
 </style>

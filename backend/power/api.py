@@ -588,6 +588,11 @@ async def get_report(request: Request, date: str,
             "host": host, "content": None}
 
 
+def _tz(request: Request):
+    """判窗/报告同源时区（config power.timezone，挂在 scheduler 上）；缺省 None=系统本地。"""
+    return getattr(getattr(request.app.state, "power", None), "tz", None)
+
+
 async def _rebuild_summary(request: Request, date: str) -> Optional[Dict[str, Any]]:
     """旧报告（无 summary）按现配置重算结构化摘要并回填。失败回 None，不造假。"""
     import asyncio
@@ -607,7 +612,7 @@ async def _rebuild_summary(request: Request, date: str) -> Optional[Dict[str, An
         return None
     try:
         content, stats = await asyncio.get_running_loop().run_in_executor(
-            None, build_report, store, pstore, hosts, date)
+            None, build_report, store, pstore, hosts, date, _tz(request))
     except Exception:
         log.exception("[power] 报告 summary 重算失败: %s", date)
         return None
@@ -638,7 +643,7 @@ async def regen_report(request: Request, date: str,
         raise HTTPException(status_code=400, detail="无在线主机配置")
     try:
         content, stats = await asyncio.get_running_loop().run_in_executor(
-            None, build_report, store, pstore, hosts, date)
+            None, build_report, store, pstore, hosts, date, _tz(request))
     except Exception as e:
         log.exception("[power] 报告重新生成失败")
         raise HTTPException(status_code=500, detail="报告生成失败: %s" % e)

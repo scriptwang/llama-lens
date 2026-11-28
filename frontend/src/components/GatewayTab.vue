@@ -2,7 +2,7 @@
   <div class="tab-pane gw-scope">
     <div class="gw-toolbar">
       <span class="gw-title">网关</span>
-      <span class="gw-sub">该主机在统一网关（集群视角）里的状态与流量切片；全局路由策略在「集群」页配置</span>
+      <span class="gw-sub">该主机在统一网关（网关视角）里的状态与流量切片；全局路由策略在「网关」页配置</span>
       <span class="gw-spacer" />
       <el-button size="small" @click="load">刷新</el-button>
     </div>
@@ -192,7 +192,7 @@ function fmtTs(ts) {
   return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false })
 }
 
-// ---- 链路抽屉（与集群页同款：span 瀑布 + 内容详情） ----
+// ---- 链路抽屉（与网关页同款：span 瀑布 + 内容详情） ----
 const showTrace = ref(false)
 const traceReq = ref(null)
 const traceSpans = ref([])

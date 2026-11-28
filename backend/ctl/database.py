@@ -70,7 +70,17 @@ CREATE TABLE IF NOT EXISTS users (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   username      TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'user',
   created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS user_grants (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind       TEXT    NOT NULL CHECK (kind IN ('page','host','model','scope')),
+  pattern    TEXT    NOT NULL,
+  created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (user_id, kind, pattern)
 );
 
 CREATE TABLE IF NOT EXISTS session_logs (
@@ -337,6 +347,13 @@ def _cleanup_orphan_chat_sessions(conn) -> int:
     return cur.rowcount or 0
 
 
+# 旧库迁移：users 新增 role 列。加列后立即回填：role 列出现之前这是单管理员面板，
+# 库里已有的账号全部视为 admin——否则升级那一刻所有存量账号（含 root）被默认拒绝锁死。
+_USERS_MIGRATIONS = {
+    "role": "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'",
+}
+
+
 def init_db() -> None:
     conn = get_conn()
     # file_marks.dir：标记时记录「是目录吗」（1/0，-1 未知）。老库幂等补列
@@ -345,6 +362,12 @@ def init_db() -> None:
         conn.execute("ALTER TABLE file_marks ADD COLUMN dir INTEGER NOT NULL DEFAULT -1")
     with _lock:
         conn.executescript(SCHEMA)
+        ucols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        for col, ddl in _USERS_MIGRATIONS.items():
+            if col not in ucols:
+                conn.execute(ddl)
+                if col == "role":
+                    conn.execute("UPDATE users SET role = 'admin'")
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(hosts)").fetchall()]
         for col, ddl in _HOSTS_MIGRATIONS.items():
             if col not in cols:

@@ -21,7 +21,8 @@ http.interceptors.response.use(
         markSessionDead()
         router.push('/login')
       }
-      if (!res.config?.silent) ElMessage.error(body.msg || '请求失败')
+      // grouping：同文案错误合并为一条带计数，防连点/错误风暴时 toast 堆叠糊屏
+      if (!res.config?.silent) ElMessage({ message: body.msg || '请求失败', type: 'error', grouping: true })
       return Promise.reject(new Error(body.msg))
     }
     return body
@@ -32,7 +33,7 @@ http.interceptors.response.use(
       markSessionDead()
       router.push('/login')
     }
-    if (!err.config?.silent) ElMessage.error(body?.msg || err.message || '网络错误')
+    if (!err.config?.silent) ElMessage({ message: body?.msg || err.message || '网络错误', type: 'error', grouping: true })
     return Promise.reject(err)
   },
 )

@@ -58,6 +58,16 @@ gateway:
     same_model_lb: false          # 档2 同模型 LB（默认关）
     cross_model_fallback: false   # 档3 跨模型降级（默认关）
   model_prices: {}                # token 单价口径（可选）{model: price_per_1k}
-  audit_retention_days: 30
-  trace_retention_days: 7
+  # 保留策略：0 = 永久保留（全量报文 + 换库归档：数据只增不删，在线库恒定小）
+  audit_retention_days: 0
+  trace_retention_days: 0
   db_path: data/gateway.db
+  archive_dir: data/archive       # 换库归档目录（达阈值整库换出为 gateway-YYYYmmdd-HHMMSS.db）
+  archive_threshold_mb: 256       # 在线库达此阈值触发换库归档
+  queue_budget_bytes: 67108864    # 审计旁路内存预算；超限丢最老审计条目并计数，绝不阻塞透传
+
+# 功耗模块（面板开关在 ui.tabs.power；这里是引擎侧）
+power:
+  timezone: ""                  # 空闲窗口判定/夜间报告时区，IANA 名，如 Asia/Shanghai。
+                                # 空=跟随进程环境——容器 TZ=UTC 会把「夜间」窗口执行成
+                                # 北京白天（2026-11-28 prod 误杀事故）。有功耗策略就必须显式写。

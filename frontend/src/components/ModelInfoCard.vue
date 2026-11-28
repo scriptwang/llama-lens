@@ -110,7 +110,7 @@ const metaRows = computed(() => {
 .k { color: var(--text-dim); flex: 0 0 66px; }
 .v { color: var(--text); min-width: 0; word-break: break-all; }
 .v.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; word-break: normal; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; column-gap: 14px; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; }
 .mod-row { margin-top: 2px; }
 .meta-trigger {
   font-size: 10px; color: var(--cyan);

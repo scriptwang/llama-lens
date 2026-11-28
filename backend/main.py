@@ -15,19 +15,21 @@ import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
 from .api import router as api_router
 from .efficiency import router as efficiency_router
 from .playground import router as playground_router
 from .config import AppConfig, GlobalConfig, load_config
+from .ctl import perm
 from .ctl.errors import ApiError, api_error_handler
 from .ctl.hostsync import import_from_yaml_if_empty, load_hosts_from_db
 from .ctl.main import ctl_routers, init_ctl, shutdown_ctl
 from .history import HistoryStore, HistoryWriter
 from .monitor import MonitorRegistry
 from .ws import router as ws_router
+from .ctl.routers.terminal import ws_router as ctl_terminal_ws_router
 from .gateway import data_router as gateway_data_router, admin_router as gateway_admin_router
 from .power import PowerScheduler
 from .power.api import router as power_router
@@ -167,11 +169,16 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
             gw_db = app_cfg.gateway.db_path
             if not os.path.isabs(gw_db):
                 gw_db = os.path.join(base_dir, gw_db)
+            gw_archive_dir = app_cfg.gateway.archive_dir
+            if not os.path.isabs(gw_archive_dir):
+                gw_archive_dir = os.path.join(base_dir, gw_archive_dir)
             try:
-                gw_store = GatewayStore(gw_db)
+                gw_store = GatewayStore(gw_db, archive_dir=gw_archive_dir)
                 gw_writer = GatewayWriter(gw_store, flush_interval=2.0,
+                                          budget_bytes=app_cfg.gateway.queue_budget_bytes,
                                           audit_days=app_cfg.gateway.audit_retention_days,
-                                          trace_days=app_cfg.gateway.trace_retention_days)
+                                          trace_days=app_cfg.gateway.trace_retention_days,
+                                          threshold_mb=app_cfg.gateway.archive_threshold_mb)
                 from .ctl import database as ctl_db
                 excluded = {r["mid"] for r in
                             ctl_db.query("SELECT mid FROM hosts WHERE gateway_excluded = 1 AND mid != ''")}
@@ -199,6 +206,11 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
                     "excluded": excluded,
                     "strategy": strategy,
                     "model_prices": model_prices,
+                    "model_prices_user": gw_store.get_kv("model_prices_user") or {},
+                    "monthly_limits": gw_store.get_kv("monthly_limits") or {},
+                    "rate_limit": gw_store.get_kv("rate_limit") or {},
+                    "monthly": None, "monthly_ts": 0.0,
+                    "analytics_path": os.path.join(gw_archive_dir, "analytics.db"),
                 }
                 log.info("统一网关已启用: %s (default_host=%s)",
                          gw_db, app_cfg.gateway.default_host or "(无)")
@@ -219,7 +231,8 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
                     history_writer.enqueue_event(mid, ev)
 
             power_scheduler = PowerScheduler(registry, power_store, history_store,
-                                             event_sink=_power_event_sink)
+                                             event_sink=_power_event_sink,
+                                             timezone=app_cfg.power.timezone)
         except Exception:
             log.exception("功耗模块初始化失败，功耗功能不可用")
         app.state.power = power_scheduler
@@ -273,15 +286,25 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
             log.info("LLMLens 已停止")
 
     app = FastAPI(title="LLMLens", lifespan=lifespan)
-    app.include_router(api_router)
-    app.include_router(efficiency_router)
-    app.include_router(playground_router)
+    # P2 权限守卫：UI 面全部过 perm.guard（auth 关闭时零开销直通）。
+    # 不挂：ws_router（WS 信封不同，ws.py 内联 can_page/host_visible）、
+    # gateway_data（数据面走 API key，不经会话权限）。
+    # ctl_terminal_ws_router：terminal.py 里的两个 WS 端点（终端 shell / du 流）。
+    # guard 是 HTTP 依赖（签名要 Request），挂到 WS 路由会 TypeError→握手 500（r4-G4）；
+    # 权限在 handler 内联（terminal=admin，du=host 可见，r4-G5），别把它挪回 guard 组。
+    # gateway_admin 必须挂：guard 对 /api/gateway/* 按二级页面点收口
+    #（网关 keys/观测/归档/分析各组接口），handler 层 key 归属与 _require_admin 是第二层墙。
+    _guard = [Depends(perm.guard)]
+    app.include_router(api_router, dependencies=_guard)
+    app.include_router(efficiency_router, dependencies=_guard)
+    app.include_router(playground_router, dependencies=_guard)
     app.include_router(ws_router)
+    app.include_router(ctl_terminal_ws_router)
     app.include_router(gateway_data_router)
-    app.include_router(gateway_admin_router)
-    app.include_router(power_router)
+    app.include_router(gateway_admin_router, dependencies=_guard)
+    app.include_router(power_router, dependencies=_guard)
     for r in ctl_routers:
-        app.include_router(r)
+        app.include_router(r, dependencies=_guard)
     app.add_exception_handler(ApiError, api_error_handler)
 
     dist = os.path.join(base_dir, "frontend", "dist")

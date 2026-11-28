@@ -324,7 +324,7 @@ def test_report_generation_trigger(pstore, monkeypatch):
 
     class FakeDatetime:
         @staticmethod
-        def fromtimestamp(ts):
+        def fromtimestamp(ts, tz=None):   # 判窗可带显式 tz（power.timezone），测试固定本地
             return datetime.fromtimestamp(ts)
 
     monkeypatch.setattr("backend.power.policy.time", FakeTime)
@@ -391,7 +391,7 @@ def test_report_backfill_when_minute_missed(pstore, monkeypatch):
 
         class FakeDatetime:
             @staticmethod
-            def fromtimestamp(ts):
+            def fromtimestamp(ts, tz=None):
                 return datetime.fromtimestamp(ts)
 
         monkeypatch.setattr("backend.power.policy.time", FakeTime)
@@ -627,3 +627,16 @@ def test_pending_restore_kept_when_ssh_flaps(pstore, in_window):
     assert pstore.get_pending_restore("tvai") is not None   # 未确认不清号
     asyncio.run(ps.tick_once())   # 仍在线：不重复恢复
     assert sum("systemctl start" in c for c in mon.ssh.commands) == 1
+
+
+# ---------------------------------------------------------------------------
+# power.timezone 接线（prod 事故 2026-11-28：判窗时区必须可显式配置）
+# ---------------------------------------------------------------------------
+
+def test_scheduler_timezone_wiring(pstore):
+    ps = PowerScheduler(FakeRegistry({}), pstore, None, timezone="Asia/Shanghai")
+    assert ps.tz is not None and str(ps.tz) == "Asia/Shanghai"
+    ps2 = PowerScheduler(FakeRegistry({}), pstore, None)          # 未配置=旧行为
+    assert ps2.tz is None
+    ps3 = PowerScheduler(FakeRegistry({}), pstore, None, timezone="Bad/Zone")
+    assert ps3.tz is None                                         # 坏名回退不炸

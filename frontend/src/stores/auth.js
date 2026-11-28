@@ -18,12 +18,22 @@ export const useAuthStore = defineStore('auth', {
   state: () => ({
     session: null,   // null=未知 true=已登录(cookie) false=未登录；token 本体在 httpOnly cookie，JS 摸不到
     username: '',
+    role: '',        // admin | user；auth 关闭时后端直接给 admin
+    grants: {},      // {page:[], host:[], model:[], scope:[]} —— 前端导航/入口显隐用，后端 guard 才是闸
     authEnabled: true,
     hosts: [],
     currentHostId: readCurrentHostId(),
   }),
   getters: {
     currentHost: (s) => s.hosts.find((h) => h.db_id === s.currentHostId) || null,
+    isAdmin: (s) => s.role === 'admin',
+    // 页面点判定：与后端 perm._page_match 同一语义（父点盖子点；只授子点则主 tab 可见）。
+    // 仅决定导航显隐——真正的墙是后端 guard。
+    canPage: (s) => (page) => {
+      if (!s.authEnabled || s.role === 'admin') return true
+      const pats = s.grants?.page || []
+      return pats.some((p) => p === page || page.startsWith(p + '/') || p.startsWith(page + '/'))
+    },
   },
   actions: {
     async login(username, password) {
@@ -32,6 +42,8 @@ export const useAuthStore = defineStore('auth', {
       this.session = true
       this.username = data.username || username
       this.authEnabled = data.auth_enabled
+      this.role = data.role || ''
+      this.grants = data.grants || {}
     },
     async fetchHosts() {
       this.hosts = await http.get('/hosts')
@@ -45,6 +57,8 @@ export const useAuthStore = defineStore('auth', {
       // 先把本地会话判死再后台删 cookie：反过来会让登录页 onMounted 的 checkSession 把用户弹回主页
       this.session = false
       this.username = ''
+      this.role = ''
+      this.grants = {}
       http.post('/auth/logout', {}, { silent: true }).catch(() => {})
     },
     async checkSession() {
@@ -53,6 +67,8 @@ export const useAuthStore = defineStore('auth', {
         const me = await http.get('/auth/me', { silent: true })
         this.session = true
         this.username = me.username || ''
+        this.role = me.role || ''
+        this.grants = me.grants || {}
       } catch {
         this.session = false
       }

@@ -576,7 +576,12 @@ watch(() => props.hostId, loadPwr)
 .stat.warn .v { color: var(--amber); }
 .stat.danger .v { color: var(--red); }
 .stat.off .v { color: var(--text-faint); }
-.right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
+/* 操作区常态即「可收缩+内滚动」：其内容自然宽 ≈902px，901–1027px 视口带（iPad 横屏/
+   半屏窗口）整页会横向滚动（r4-G1）。宽屏无溢出时 auto 不出滚动条，行为不变；
+   900 断点救不到该带，故不再依赖 media。 */
+.right { margin-left: auto; display: flex; align-items: center; gap: 8px;
+         flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.right::-webkit-scrollbar { display: none; }
 .mode-indicator { width: 8px; height: 8px; border-radius: 50%; }
 .mode-indicator.green { background: var(--green); box-shadow: 0 0 6px var(--green); }
 .mode-indicator.amber { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
@@ -592,4 +597,10 @@ watch(() => props.hostId, loadPwr)
   cursor: pointer;
 }
 .mode-select:hover { border-color: var(--card-border-hover); }
+
+@media (max-width: 900px) {
+  /* 窄屏只收紧间距；.right 的可收缩+内滚动已是常态样式（见上） */
+  .topbar { gap: 10px; padding: 0 10px; }
+  .right { gap: 6px; }
+}
 </style>

@@ -13,6 +13,7 @@ from typing import Optional
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from .ctl import perm
 from .ctl.config import settings as ctl_settings
 from .ctl.security import decode_token
 
@@ -27,18 +28,17 @@ PING_TIMEOUT = 120.0
 # 所以放宽心跳只会推迟极少数僵尸连接的回收，换来的是后台标签不再反复掉线。
 
 
-def _ws_auth(ws: WebSocket) -> bool:
-    """WS 鉴权：auth 关闭放行；否则校验 query 参数 token。"""
+def _ws_auth(ws: WebSocket) -> Optional[str]:
+    """WS 鉴权：返回用户名；auth 关闭返回 ""（本地等价管理员）；未认证返回 None。"""
     if not ctl_settings.auth_enabled:
-        return True
+        return ""
     token = ws.cookies.get("llmlens_session", "") or ws.query_params.get("token", "")
     if not token:
-        return False
+        return None
     try:
-        decode_token(token)
-        return True
+        return decode_token(token).get("sub") or None
     except Exception:
-        return False
+        return None
 
 
 class _Fanout:
@@ -47,16 +47,17 @@ class _Fanout:
     def __init__(self, payload_fn, interval: float):
         self.payload_fn = payload_fn
         self.interval = interval
-        self.clients = set()
+        # ws -> 过滤函数（None = 原样）。门户广播共享一次计算，普通用户按 host 授权逐连接过滤。
+        self.clients = {}
         self._task: Optional[asyncio.Task] = None
 
-    def add(self, ws: WebSocket) -> None:
-        self.clients.add(ws)
+    def add(self, ws: WebSocket, filt=None) -> None:
+        self.clients[ws] = filt
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run())
 
     def remove(self, ws: WebSocket) -> None:
-        self.clients.discard(ws)
+        self.clients.pop(ws, None)
 
     def close(self) -> None:
         """停止后台广播任务（主机移除时调用，避免任务持有已停监控导致泄漏）。"""
@@ -68,19 +69,23 @@ class _Fanout:
         while True:
             if self.clients:
                 try:
-                    payload = json.dumps(self.payload_fn())
+                    raw = self.payload_fn()
                 except Exception:
                     log.exception("payload 生成失败")
-                    payload = None
-                if payload is not None:
+                    raw = None
+                if raw is not None:
+                    shared = None
+                    if all(f is None for f in self.clients.values()):
+                        shared = json.dumps(raw)   # 全 admin：仍是每间隔一次序列化
                     dead = []
-                    for ws in list(self.clients):
+                    for ws, filt in list(self.clients.items()):
                         try:
-                            await ws.send_text(payload)
+                            await ws.send_text(shared if shared is not None
+                                               else json.dumps(filt(raw)))
                         except Exception:
                             dead.append(ws)
                     for ws in dead:
-                        self.clients.discard(ws)
+                        self.clients.pop(ws, None)
             await asyncio.sleep(self.interval)
 
 
@@ -125,9 +130,15 @@ async def _recv_loop(ws: WebSocket) -> None:
 
 @router.websocket("/ws/hosts/{host_id}")
 async def ws_host(ws: WebSocket, host_id: str):
-    if not _ws_auth(ws):
+    user = _ws_auth(ws)
+    if user is None:
         await ws.close(code=4401)
         return
+    if user and not perm.is_admin(user):
+        # 普通用户：host 授权（默拒）
+        if not perm.host_visible(user, host_id):
+            await ws.close(code=4403)
+            return
     registry = ws.app.state.registry
     monitor = registry.get(host_id)
     await ws.accept()
@@ -167,7 +178,8 @@ def _portal_payload(app) -> list:
 
 @router.websocket("/ws/portal")
 async def ws_portal(ws: WebSocket):
-    if not _ws_auth(ws):
+    user = _ws_auth(ws)
+    if user is None:
         await ws.close(code=4401)
         return
     app = ws.app
@@ -177,7 +189,13 @@ async def ws_portal(ws: WebSocket):
     if hub is None:
         hub = _Fanout(lambda: _portal_payload(app), registry.app_cfg.global_cfg.push_interval)
         registry._portal_hub = hub
-    hub.add(ws)
+    filt = None
+    if user and not perm.is_admin(user):
+        if not perm.can_page(user, "host"):
+            await ws.close(code=4403)
+            return
+        filt = lambda rows, u=user: [h for h in rows if perm.host_visible(u, h.get("id"))]
+    hub.add(ws, filt)
     try:
         await _recv_loop(ws)
     except WebSocketDisconnect:

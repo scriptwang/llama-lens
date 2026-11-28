@@ -203,9 +203,24 @@ class GatewayConfig:
     cross_model_fallback: bool = False
     fallback_rules: list = field(default_factory=list)
     model_prices: Dict[str, float] = field(default_factory=dict)
-    audit_retention_days: int = 30
-    trace_retention_days: int = 7
+    # 保留策略：0 = 永久保留（全量报文 + 换库归档模式下，数据只增不删）
+    audit_retention_days: int = 0
+    trace_retention_days: int = 0
     db_path: str = "data/gateway.db"
+    # 换库归档（P1）：在线库达阈值整库换出为归档文件，在线库恒定小，不 VACUUM 不影响在线
+    archive_dir: str = "data/archive"
+    archive_threshold_mb: int = 256
+    # 审计旁路内存预算（字节）：超限丢最老审计条目，锁死内存上界，绝不阻塞透传
+    queue_budget_bytes: int = 64 * 1024 * 1024
+
+
+@dataclass
+class PowerConfig:
+    """功耗模块（详见 docs/02 §14）。"""
+    # 空闲窗口判定/夜间报告的时区（IANA 名，如 Asia/Shanghai）。
+    # 空=跟随进程所在环境（旧行为）——prod 曾因容器 TZ=UTC 把 00:00-09:00
+    # 判成北京白天，白天误杀（2026-11-28），部署必须显式写。
+    timezone: str = ""
 
 
 @dataclass
@@ -214,6 +229,7 @@ class AppConfig:
     hosts: List[HostConfig]
     port: int = 8000
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
+    power: PowerConfig = field(default_factory=PowerConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -440,9 +456,13 @@ def load_config(base_dir: str, env_file: Optional[str] = None,
         cross_model_fallback=bool(gw_strategy.get("cross_model_fallback", False)),
         fallback_rules=gw_raw.get("fallback_rules") or [],
         model_prices=gw_raw.get("model_prices") or {},
-        audit_retention_days=int(gw_raw.get("audit_retention_days", 30)),
-        trace_retention_days=int(gw_raw.get("trace_retention_days", 7)),
+        audit_retention_days=int(gw_raw.get("audit_retention_days", 0)),
+        trace_retention_days=int(gw_raw.get("trace_retention_days", 0)),
         db_path=str(gw_raw.get("db_path", "data/gateway.db")),
+        archive_dir=str(gw_raw.get("archive_dir", "data/archive")),
+        archive_threshold_mb=int(gw_raw.get("archive_threshold_mb", 256)),
+        queue_budget_bytes=int(gw_raw.get("queue_budget_bytes", 64 * 1024 * 1024)),
     )
-    return AppConfig(global_cfg=global_cfg, hosts=hosts, port=port, gateway=gateway_cfg)
+    return AppConfig(global_cfg=global_cfg, hosts=hosts, port=port, gateway=gateway_cfg,
+                     power=PowerConfig(timezone=str(((raw.get("power") or {}).get("timezone")) or "")))
 

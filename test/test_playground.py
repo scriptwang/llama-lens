@@ -92,7 +92,7 @@ class FakeClient:
     def stream(self, method, url, json=None):
         assert method == "POST" and url.endswith("/v1/chat/completions")
         assert json["stream"] is True
-        assert "model" not in json  # 不传 model，避免名称不匹配 404
+        FakeClient.captured["body"] = json
         return FakeStreamResp(_sse_lines())
 
 
@@ -223,6 +223,50 @@ def test_chat_sends_engine_api_key(monkeypatch):
                         json={"messages": [{"role": "user", "content": "hi"}]})
         assert r.status_code == 200
         assert FakeClient.captured["client_headers"].get("Authorization") == "Bearer engine-secret"
+
+
+def test_chat_sends_model_only_for_strata_basalt(monkeypatch):
+    """Strata/Basalt 的 serve 层严格校验 model 字段。
+
+    回归：tvai Basalt 0.3.0 实测不带 model 直接 404
+    {"error":{"message":"model is required"}}，面板聊天/压测全挂。
+    同时 llama.cpp 等引擎维持不带——vLLM/SGLang 的 served-model-name
+    别名可能不同于加载名，带了反而 404。
+    """
+    class EngineCfg(FakeEngineCfg):
+        type = "basalt"
+
+    class Cfg(FakeCfg):
+        engine = EngineCfg()
+
+    class Mon(FakeMon):
+        cfg = Cfg()
+
+        def snapshot(self):
+            s = super().snapshot()
+            s["engine"].update({"type": "basalt", "display": "Basalt",
+                                "model": {"name": "basalt-loaded-1"}})
+            return s
+
+    monkeypatch.setattr(ctl_config.settings, "auth_enabled", False)
+    monkeypatch.setattr(pg, "_monitor", lambda request, host_id: Mon())
+    monkeypatch.setattr(pg.httpx, "AsyncClient", FakeClient)
+    import tempfile
+    app = create_app(tempfile.mkdtemp(prefix="pg-test-"))
+    with TestClient(app) as client:
+        r = client.post("/api/hosts/tvai/chat",
+                        json={"messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200
+        assert FakeClient.captured["body"].get("model") == "basalt-loaded-1"
+
+    # llama.cpp：默认仍不带 model（用已加载模型，避免别名不匹配）
+    FakeClient.captured = {}
+    app2 = _app(monkeypatch)
+    with TestClient(app2) as client:
+        r = client.post("/api/hosts/ai/chat",
+                        json={"messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200
+        assert "model" not in FakeClient.captured["body"]
 
 
 def test_chat_error_message_names_real_engine(monkeypatch):

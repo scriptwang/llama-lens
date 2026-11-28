@@ -143,7 +143,7 @@
         </template>
       </el-table-column>
     </el-table>
-    <div v-if="filteredModels.length" class="mt-pager-row">
+    <div v-if="filteredModels.length" class="pager-row">
       <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[10, 20, 50, 100, 200, 500]"
                      layout="total, sizes, prev, pager, next, jumper" :total="filteredModels.length"
                      size="small" background />
@@ -439,5 +439,4 @@ onBeforeUnmount(() => { if (pollTimer) clearTimeout(pollTimer) })
 }
 .mt-stat-cat { opacity: 0.85; }
 .mt-stat-sum { font-size: 12px; color: var(--text-dim, #888); margin-left: 8px; font-family: var(--font-mono, monospace); }
-.mt-pager-row { display: flex; justify-content: center; margin-top: 10px; }
 </style>

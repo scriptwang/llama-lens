@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, Request
 
 from .. import database as db
+from .. import perm
 from ..errors import ApiError, VALIDATION_FAILED, ok, validate_unit_name
 from ..hostsync import MONITOR_FIELDS, apply_monitor, apply_monitor_async, gen_mid
 from .auth import get_current_user
@@ -275,8 +276,12 @@ def list_hosts(request: Request, user: str = Depends(get_current_user)):
     """统一主机列表：管理字段 + mid + 监控实时状态。
 
     返回纯数组（监控前端兼容）：id=mid（监控/路由用），db_id=整型主键（管理 API 用）。
+    普通用户按 host 授权过滤（默拒；admin/鉴权关闭不过滤）。
     """
+    vis = perm.visible_host_ids(user)
     rows = db.query("SELECT * FROM hosts ORDER BY id")
+    if vis is not None:
+        rows = [r for r in rows if r["id"] in vis]
     reg = getattr(request.app.state, "registry", None)
     out = []
     for r in rows:

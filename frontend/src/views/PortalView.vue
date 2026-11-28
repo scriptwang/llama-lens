@@ -1,6 +1,6 @@
 <template>
   <div class="portal">
-    <BrandBar :hosts="orderedHosts" :connected="connected" />
+    <BrandBar :hosts="orderedHosts" :connected="connected" :degraded="degraded" />
     <main class="grid">
       <template v-if="orderedHosts.length">
         <div v-for="h in orderedHosts" :key="String(h.id)" class="slot" draggable="true"
@@ -15,9 +15,15 @@
         </div>
       </template>
       <div v-else class="glass placeholder" style="grid-column: 1 / -1; min-height: 300px">
-        <span class="icon">◉</span>
-        <span>未注册主机</span>
-        <span class="small">在 config/hosts.yaml 中添加主机后重启面板</span>
+        <template v-if="!loaded">
+          <span class="icon">◌</span>
+          <span>加载主机数据…</span>
+        </template>
+        <template v-else>
+          <span class="icon">◉</span>
+          <span>未注册主机</span>
+          <span class="small">点顶栏「⚙ 主机管理」添加主机；普通用户还需在「用户」页授予可见机器</span>
+        </template>
       </div>
     </main>
   </div>
@@ -30,7 +36,7 @@ import HostCard from '../components/HostCard.vue'
 import { api } from '../api'
 import { usePortalStream } from '../stream'
 
-const { hosts, connected } = usePortalStream()
+const { hosts, connected, degraded, loaded } = usePortalStream()
 
 // 卡片顺序：权威在 ctl settings 表（二十一批续4，跨浏览器一致）；localStorage 只作
 // 首帧即时值与离线兜底。服务器为空且本地有值=旧版单机序，首次上迁一次。
