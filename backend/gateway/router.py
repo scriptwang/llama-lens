@@ -636,6 +636,19 @@ def _resp_preview(raw: bytes) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
+def _is_tool_round(resp_preview):
+    """纯工具调用轮（finish=tool_calls 且无正文 content）= agent 中间态：
+    不进审计行/链路（2026-11-28 定稿——列表是问答审计，中间态是噪音）。
+    判定只看新格式存的 finish/content；旧格式行/错误行/含正文混轮一律保留。"""
+    if not resp_preview or not resp_preview.startswith("{"):
+        return False
+    try:
+        d = json.loads(resp_preview)
+    except Exception:
+        return False
+    return d.get("finish") == "tool_calls" and not d.get("content")
+
+
 def _record(gw, writer, request_id, key_row, request, model, target_host, served_by,
             degraded, status, prompt_tokens, completion_tokens, ttft_ms, total_s,
             retries, error, spans, req_preview=None, resp_preview=None):
@@ -654,6 +667,9 @@ def _record(gw, writer, request_id, key_row, request, model, target_host, served
             e = m.setdefault(owner, {"tokens": 0, "cost": 0.0})
             e["tokens"] += tokens
             e["cost"] += cost
+    # 纯工具轮：用量照记（钱不少一分），但不出审计行、不出链路（见 _is_tool_round）
+    if status == 200 and not error and _is_tool_round(resp_preview):
+        return
     writer.enqueue_request((
         request_id, key_id, time.time(), request.url.path, model or "",
         target_host, served_by, int(degraded), int(status),

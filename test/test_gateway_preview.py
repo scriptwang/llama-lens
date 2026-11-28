@@ -632,3 +632,42 @@ def test_e2e_image_stored_compressed_and_served(monkeypatch):
         assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg"
         bad = client.get("/api/gateway/images/nope")                # 非法 sha：信封错误（img onerror 降级）
         assert bad.headers["content-type"] != "image/jpeg"
+
+
+# ---------- 纯工具轮不进审计（2026-11-28 定稿：只存用户话与最终答） ----------
+
+def test_is_tool_round_predicate():
+    assert gwr._is_tool_round('{"stream":1,"finish":"tool_calls","chunks":801}') is True
+    assert gwr._is_tool_round('{"stream":1,"content":"答案","finish":"stop","chunks":5}') is False
+    assert gwr._is_tool_round('{"finish":"stop","chunks":2}') is False        # 无 finish=tool_calls
+    assert gwr._is_tool_round('data: raw…') is False                          # 兜底原文保留
+    assert gwr._is_tool_round('') is False and gwr._is_tool_round(None) is False
+    # 混轮（既调工具又有正文）保留
+    assert gwr._is_tool_round('{"content":"先说一句","finish":"tool_calls"}') is False
+
+
+def test_record_skips_tool_round_row_but_counts_usage():
+    from types import SimpleNamespace
+    enq = {"req": 0, "usage": 0, "spans": 0}
+
+    class _W:
+        def enqueue_request(self, row): enq["req"] += 1
+        def enqueue_usage(self, *a): enq["usage"] += 1
+        def enqueue_spans(self, s): enq["spans"] += 1
+
+    gw = {"monthly": None, "model_prices": {}, "model_prices_user": {}}
+    req = SimpleNamespace(url=SimpleNamespace(path="/v1/chat/completions"),
+                          client=SimpleNamespace(host="1.2.3.4"))
+    args = (gw, _W(), "r1", {"id": "k", "owner_user_id": ""}, req, "m", "h", "h",
+            0, 200, 100, 40, 10.0, 1.0, 0, None, [("r1", 0, "received", 0, 0, "{}")])
+    gwr._record(*args, req_preview="问", resp_preview='{"stream":1,"finish":"tool_calls","chunks":801}')
+    assert enq == {"req": 0, "usage": 1, "spans": 0}          # 行/链跳过，usage 照记
+    gwr._record(*args, req_preview="问2", resp_preview='{"stream":1,"content":"答","finish":"stop"}')
+    assert enq["req"] == 1 and enq["usage"] == 2              # 正常轮照常存
+    # 错误行绝不吞（status!=200 或有 error 保留）
+    enq2 = {"req": 0}
+    class _W2(_W):
+        def enqueue_request(self, row): enq2["req"] += 1
+    gwr._record(gw, _W2(), "r2", {}, req, "m", "h", "h", 0, 502, 0, 0, None, 1.0, 0,
+                "upstream error", [], resp_preview='{"stream":1,"finish":"tool_calls"}')
+    assert enq2["req"] == 1
