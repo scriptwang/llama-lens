@@ -10,6 +10,7 @@
 整个响应发送期（gen 的 finally 里关闭）。
 """
 import asyncio
+import base64
 import collections
 import hashlib
 import json
@@ -380,17 +381,78 @@ def _json_usage(raw: bytes):
         return 0, 0
 
 
-def _media_meta(uri: str) -> str:
-    """data: URI → 占位元数据：类型/字节量/sha256。证明"发过哪张图"，不存图本身。"""
+def _decode_data_uri(uri: str):
+    """data:;base64 URI → (mime, 解码字节) | None。"""
     head, _, rest = uri.partition(",")
     spec = head[5:] if head.startswith("data:") else head
     mime = spec.split(";", 1)[0] if ";" in spec else spec
-    raw = len(rest) * 3 // 4 if "base64" in spec else len(rest)
-    size = "%.1fMB" % (raw / 1e6) if raw >= 1_000_000 else "%dKB" % max(1, raw // 1024)
-    sha = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()[:16]
+    if "base64" not in spec:
+        return None
+    try:
+        raw = base64.b64decode(rest, validate=False)
+    except Exception:
+        return None
+    return (mime or "?", raw)
+
+
+def _media_meta(uri: str) -> str:
+    """data: URI → 占位元数据：类型/字节量/sha256（**解码字节的 sha**，与
+    gateway_images.db 主键一致——前端凭 sha 取压缩重编码图，不存原图字节）。"""
+    dec = _decode_data_uri(uri)
+    if dec:
+        mime, raw = dec
+        size = ("%.1fMB" % (len(raw) / 1e6)) if len(raw) >= 1_000_000 else "%dKB" % max(1, len(raw) // 1024)
+        sha = hashlib.sha256(raw).hexdigest()[:16]
+    else:
+        head, _, rest = uri.partition(",")
+        spec = head[5:] if head.startswith("data:") else head
+        mime = spec.split(";", 1)[0] if ";" in spec else spec
+        raw_est = len(rest) * 3 // 4
+        size = "%.1fMB" % (raw_est / 1e6) if raw_est >= 1_000_000 else "%dKB" % max(1, raw_est // 1024)
+        sha = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()[:16]
     kind = ("image" if mime.startswith("image/") else
             "audio" if mime.startswith("audio/") else "media")
     return "[%s: %s %s sha256:%s]" % (kind, mime or "?", size, sha)
+
+
+def _collect_images(obj, limit: int = 20):
+    """请求 JSON（任意 role 的 parts）→ [(sha256hex, mime, 解码字节)]，去重限量。
+    原图不入审计正文，交 ImageStore 重编码压缩后按 sha 去重存独立库。"""
+    out, seen = [], set()
+    items = []
+    if isinstance(obj, dict):
+        for key in ("messages", "input"):
+            if isinstance(obj.get(key), list):
+                items = obj[key]
+                break
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        cands = c if isinstance(c, list) else []
+        if isinstance(c, dict) and c.get("type") in ("image_url", "input_image"):
+            cands = [c]
+        for p in cands:
+            if not isinstance(p, dict) or p.get("type") not in ("image_url", "input_image"):
+                continue
+            iu = p.get("image_url") if isinstance(p.get("image_url"), dict) else p.get("image_url")
+            u = iu.get("url") if isinstance(iu, dict) else (iu if isinstance(iu, str) else None)
+            if not (isinstance(u, str) and _is_big_data_uri(u)):
+                continue
+            dec = _decode_data_uri(u)
+            if not dec:
+                continue
+            mime, raw = dec
+            if not mime.startswith("image/") or not raw:
+                continue
+            sha = hashlib.sha256(raw).hexdigest()
+            if sha in seen:
+                continue
+            seen.add(sha)
+            out.append((sha, mime, raw))
+            if len(out) >= limit:
+                return out
+    return out
 
 
 def _is_big_data_uri(s: str) -> bool:
@@ -627,6 +689,15 @@ async def _proxy(request: Request, body: bytes, normalize: bool,
         if isinstance(data, dict):
             model = data.get("model")
     req_preview = _req_preview(body, key_row)
+
+    # 图片旁路（2026-11-28 定稿）：审计正文只留元数据行；原图字节交 writer
+    # 线程 JPG 高压缩重编码（原尺寸）后按 sha 去重存独立库——前端凭 sha 看图。
+    try:
+        if isinstance(data, dict) and writer is not None:
+            for sha, mime, raw in _collect_images(data):
+                writer.enqueue_image(sha, mime, raw, time.time())
+    except Exception:
+        log.warning("图片入队失败（不影响代理）", exc_info=True)
 
     span("received", {"path": request.url.path, "model": model,
                       "ip": request.client.host if request.client else ""})

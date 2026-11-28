@@ -18,7 +18,7 @@ import time
 
 import httpx
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from ..ctl import perm
@@ -545,6 +545,22 @@ def list_requests(request: Request, user: str = Depends(get_current_user),
     offset = max(0, (int(page or 1) - 1) * lim)
     rows = store.query_requests(limit=lim, offset=offset, **fl)
     return ok({"requests": rows, "total": store.count_requests(**fl)})
+
+
+@router.get("/images/{sha}")
+def gateway_image(sha: str, request: Request, user: str = Depends(get_current_user)):
+    """审计图片：按 sha（元数据行的 16 位前缀或全 64 位）取**重编码压缩**图。
+    库里只有 JPG 高压缩件（原尺寸），原图字节从未落库。"""
+    gw = _gw(request)
+    images = (gw or {}).get("images")
+    if images is None:
+        raise ApiError(VALIDATION_FAILED, "图片库未启用")
+    got = images.get(sha)
+    if got is None:
+        raise ApiError(VALIDATION_FAILED, "图片不存在（旧行未存图或已超出图片库）")
+    body, mime = got
+    return Response(content=body, media_type=mime,
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @router.get("/requests/{request_id}")

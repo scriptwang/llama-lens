@@ -166,6 +166,7 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
         gateway_state = None
         if app_cfg.gateway.enabled:
             from .gateway.store import GatewayStore, GatewayWriter
+            from .gateway.images import ImageStore, images_db_path
             gw_db = app_cfg.gateway.db_path
             if not os.path.isabs(gw_db):
                 gw_db = os.path.join(base_dir, gw_db)
@@ -174,11 +175,13 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
                 gw_archive_dir = os.path.join(base_dir, gw_archive_dir)
             try:
                 gw_store = GatewayStore(gw_db, archive_dir=gw_archive_dir)
+                gw_images = ImageStore(images_db_path(gw_db))
                 gw_writer = GatewayWriter(gw_store, flush_interval=2.0,
                                           budget_bytes=app_cfg.gateway.queue_budget_bytes,
                                           audit_days=app_cfg.gateway.audit_retention_days,
                                           trace_days=app_cfg.gateway.trace_retention_days,
-                                          threshold_mb=app_cfg.gateway.archive_threshold_mb)
+                                          threshold_mb=app_cfg.gateway.archive_threshold_mb,
+                                          images=gw_images)
                 from .ctl import database as ctl_db
                 excluded = {r["mid"] for r in
                             ctl_db.query("SELECT mid FROM hosts WHERE gateway_excluded = 1 AND mid != ''")}
@@ -201,6 +204,7 @@ def create_app(base_dir: Optional[str] = None) -> FastAPI:
                     "enabled": True,
                     "store": gw_store,
                     "writer": gw_writer,
+                    "images": gw_images,
                     "registry": registry,
                     "default_host": app_cfg.gateway.default_host,
                     "excluded": excluded,

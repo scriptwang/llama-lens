@@ -62,7 +62,19 @@
              alt="生成图片" @click="$event.target.classList.toggle('big')" />
       </div>
     </template>
-    <!-- 其余非 JSON 保持原样 -->
+    <!-- 其余非 JSON 保持原样；含 [image: … sha256:] 元数据行的纯文本
+         （新口径 req）把元数据段渲染成压缩重编码图（原尺寸 JPG，库里无原图） -->
+    <template v-else-if="textSegs">
+      <template v-for="(s, i) in textSegs" :key="i">
+        <span v-if="s.t === 'text'" class="mono" style="white-space:pre-wrap;word-break:break-all">{{ s.s }}</span>
+        <div v-else class="pv-imgwrap">
+          <span class="pv-else mono">{{ s.label }}</span>
+          <img class="pv-img" loading="lazy" :src="'/api/gateway/images/' + s.sha"
+               alt="审计图片（重编码压缩）" @click="$event.target.classList.toggle('big')"
+               @error="$event.target.remove()" />
+        </div>
+      </template>
+    </template>
     <pre v-else class="mono pv-raw">{{ raw }}</pre>
   </div>
 </template>
@@ -236,6 +248,27 @@ function fmt(v) { return v == null ? '' : typeof v === 'object' ? JSON.stringify
 // 网关 req 侧脱基：大 data:URI 已换成 [image: …] 元数据，只有真内联/外链才渲染 <img>
 function mediaUrl(u) { return typeof u === 'string' && (u.startsWith('data:') || /^https?:/i.test(u)) }
 
+// 新口径纯文本 req：[image: image/png 4.2MB sha256:xxxx] 段 → 取压缩重编码图渲染
+const IMG_META_RE = /\[(image|audio|media): ([^\]]*?sha256:([0-9a-f]{16}))\]/g
+const textSegs = computed(() => {
+  if (view.value || parsed.value) return null
+  const src = props.raw
+  if (!src || src.length > 20000 || !src.includes('sha256:')) return null
+  const segs = []
+  let last = 0, hit = false
+  IMG_META_RE.lastIndex = 0
+  let m
+  while ((m = IMG_META_RE.exec(src))) {
+    hit = true
+    if (m.index > last) segs.push({ t: 'text', s: src.slice(last, m.index) })
+    segs.push({ t: 'img', label: '[' + m[2] + ']', sha: m[3] })
+    last = m.index + m[0].length
+  }
+  if (!hit) return null
+  if (last < src.length) segs.push({ t: 'text', s: src.slice(last) })
+  return segs
+})
+
 // 全屏：仅本框升为覆盖层（请求框/响应框各自独立），Esc 退出
 const full = ref(false)
 function onKey(e) { if (e.key === 'Escape' && full.value) full.value = false }
@@ -298,4 +331,5 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
   background: rgba(0, 0, 0, 0.25);
 }
 .pv-img.big { max-width: 100%; max-height: none; cursor: zoom-out; }
+.pv-imgwrap { margin: 6px 0; }
 </style>

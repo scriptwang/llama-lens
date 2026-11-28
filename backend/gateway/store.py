@@ -747,7 +747,7 @@ class GatewayWriter:
     def __init__(self, store: GatewayStore, flush_interval: float = 2.0,
                  budget_bytes: int = 64 * 1024 * 1024,
                  audit_days: int = 0, trace_days: int = 0,
-                 threshold_mb: int = 256):
+                 threshold_mb: int = 256, images=None):
         self._store = store
         self._flush_interval = flush_interval
         self._q = _BudgetQueue(budget_bytes)
@@ -758,6 +758,7 @@ class GatewayWriter:
         self._last_cleanup = 0.0
         self._last_rollover = 0.0
         self._force_rollover = False
+        self._images = images     # gateway.images.ImageStore | None：图片只存压缩缩略
         self._thread = threading.Thread(target=self._run, name="gateway-writer", daemon=True)
         self._thread.start()
 
@@ -778,6 +779,13 @@ class GatewayWriter:
 
     def enqueue_usage(self, key_id: str, tokens: int, cost: float, owner: str = "") -> None:
         self._q.put(("usage", (key_id, tokens, cost, owner or "")), 96)
+
+    def enqueue_image(self, sha: str, mime: str, raw: bytes, ts: float) -> None:
+        """审计图片：原图字节入队（预算队列限总量），writer 线程压缩入库——
+        绝不存原图，只存 ≤320px JPEG 缩略（sha 去重，重发不重存）。"""
+        if self._images is None or not raw:
+            return
+        self._q.put(("image", (sha, mime, raw, ts)), len(raw) + 64)
 
     def force_rollover(self) -> None:
         """手动换库（API 触发）：下一轮循环立即检查阈值（跳过间隔限制）。"""
@@ -874,6 +882,9 @@ class GatewayWriter:
                     if owner:
                         self._store.bump_monthly(owner, time.strftime("%Y-%m"),
                                                  tokens, cost)
+                elif kind == "image":
+                    sha, mime, raw, ts = payload
+                    self._images.save_thumb(sha, mime, raw, ts)
             except Exception:
                 log.exception("gateway writer 刷盘失败")
 

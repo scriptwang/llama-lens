@@ -564,3 +564,48 @@ def test_content_analysis_reads_plain_req():
     from backend.gateway.content import _req_user_text
     assert _req_user_text("本轮用户消息") == "本轮用户消息"
     assert _req_user_text('{"messages":[{"role":"user","content":"旧JSON行"}]}') == "旧JSON行"
+
+
+def test_e2e_image_stored_compressed_and_served(monkeypatch):
+    """真图 E2E：请求带图 → 正文只留元数据行；图交 writer 线程重编码入库
+    （原尺寸 JPG 高压缩）；GET /api/gateway/images/{sha16} 出图。"""
+    import base64, hashlib, io
+    from PIL import Image
+    app = _app(monkeypatch)
+    with TestClient(app) as client:
+        app.state.gateway["registry"] = _Reg([_Mon("ai", "qwen3.8")])
+        row = keys_mod.create_key(app.state.gateway["store"], "t-img")
+        h = {"Authorization": "Bearer %s" % row["key"]}
+        buf = io.BytesIO()
+        Image.effect_noise((1200, 900), 60).convert("RGB").save(buf, "PNG")
+        raw = buf.getvalue()
+        sha = hashlib.sha256(raw).hexdigest()
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+        r = client.post("/v1/chat/completions",
+                        json={"model": "qwen3.8", "stream": True,
+                              "messages": [{"role": "user", "content": [
+                                  {"type": "text", "text": "看图存图"},
+                                  {"type": "image_url", "image_url": {"url": uri}}]}]},
+                        headers=h)
+        assert r.status_code == 200
+        rid = r.headers["x-request-id"]
+        req = wait_request(app.state.gateway["store"], rid)
+        assert req["req_preview"].startswith("看图存图")
+        assert "sha256:%s]" % sha[:16] in req["req_preview"]        # 元数据行
+        assert "base64," not in req["req_preview"]                  # 原图字节零入库
+        # writer 线程重编码入库（异步，轮询）
+        store = app.state.gateway["images"]
+        got = None
+        for _ in range(80):
+            got = store.get(sha)
+            if got:
+                break
+            time.sleep(0.1)
+        assert got is not None
+        body, mime = got
+        assert mime == "image/jpeg" and body[:2] == b"\xff\xd8"
+        assert Image.open(io.BytesIO(body)).size == (1200, 900)     # 原尺寸，只压质量
+        img = client.get("/api/gateway/images/" + sha[:16])         # 前端取图通道
+        assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg"
+        bad = client.get("/api/gateway/images/nope")                # 非法 sha：信封错误（img onerror 降级）
+        assert bad.headers["content-type"] != "image/jpeg"
