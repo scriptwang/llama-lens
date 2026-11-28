@@ -10,6 +10,7 @@
 整个响应发送期（gen 的 finally 里关闭）。
 """
 import asyncio
+import collections
 import hashlib
 import json
 import logging
@@ -194,7 +195,7 @@ def _reject(request: Request, request_id: str, key_row, body: bytes, err_resp, s
         ]
         _safe_record(gw, writer, request_id, key_row, request, model, "", "", 0,
                      status, 0, 0, None, 0.0, 0, err_msg, spans,
-                     req_preview=_req_preview(body))
+                     req_preview=_req_preview(body, key_row))
     except Exception:
         log.warning("旁路审计（reject）失败，不影响代理", exc_info=True)
 
@@ -408,24 +409,54 @@ def _scrub_media(obj):
     return obj
 
 
-# 客户端会把运行时上下文作为**独立 role==user 条目**追加在用户真话之后。
-# 已实锤两种形态：DSH（Time sampled…/Browser time zone…/Elapsed since…）与
-# Codex 协议标签（<environment_context>/<user_instructions>/<permissions…）。
-# 审计要存用户本轮的话：纯注入条目跳过，继续往前取。正文在前、注入尾随的
-# 拼接条目行首不命中判定，整条保留（用户话在头部，展示对得上）。
-# 白名单漏判的后果是安全的——多存注入块（可见、可修）；因此只做行首保守
-# 判定，绝不做「像机器文本就删」的启发式（误删真话不可逆）。新客户端
-# 出现时抓一条真实行加一行标记即可（5 分钟修复路径已走通）。
+# ── 本轮用户消息判定（2026-11-28 定稿，差分版）───────────────────────────
+# 判据 = **本轮新增**，不是「文本长得像不像机器话」：客户端每轮重发全量
+# 历史，网关按 api key 记住上一轮全部 user 文本哈希，尾随连续 user 组里
+# 哈希未出现过的才是本轮增量——重发的历史必然命中旧哈希，永不重存；
+# 换任何客户端此判据都成立（OpenAI 协议 messages/role/content 是标准）。
+# 注入签名只做展示整理（已知客户端如 DSH/Codex 把机器条目从增量里剔掉，
+# 页面干净）：签名漏判 → 注入块随本轮存（多块垃圾，可见可修）；签名误判
+# （用户真以 Time sampled 开头）→ 剔空后回退存增量，真话永不丢。
 _INJECT_HEAD = re.compile(
     r"^\s*(Time sampled while preparing|Current runtime context"
     r"|Browser time zone for this request|Elapsed since the preceding"
     r"|<(environment_context|user_instructions|permissions)[ >])"
 )
 
+_seen_user_hashes: "collections.OrderedDict[str, set]" = collections.OrderedDict()
+_SEEN_KEYS_MAX = 2000
+_seen_lock = threading.Lock()
 
-def _last_user_text(obj):
-    """chat messages / responses input → 本轮用户消息文本（多模态带 [image:…] 元数据；
-    DSH 运行时注入条目跳过）。找不到返回 None（调用方兜底）。"""
+
+def _sha1(t: str) -> str:
+    return hashlib.sha1(t.strip().encode("utf-8", "replace")).hexdigest()
+
+
+def _user_msg_text(msg):
+    """单条 user 消息 → 文本（多模态带 [image:…] 元数据）。空返回 None。"""
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c if c.strip() else None
+    if isinstance(c, list):
+        parts = []
+        for p in c:
+            if not isinstance(p, dict):
+                continue
+            t = p.get("type") or ""
+            if t in ("text", "input_text") and isinstance(p.get("text"), str):
+                parts.append(p["text"])
+            elif t in ("image_url", "input_image"):
+                u = (p.get("image_url") or {}).get("url") if isinstance(p.get("image_url"), dict) else p.get("image_url")
+                if isinstance(u, str):
+                    parts.append(_media_meta(u) if _is_big_data_uri(u) else "[image: url]")
+        joined = "\n".join(parts)
+        return joined if joined.strip() else None
+    return None
+
+
+def _last_user_text(obj, key_id=None):
+    """chat messages / responses input → 本轮新增的 user 文本（组内按时间序）。
+    找不到返回 None（调用方兜底）。"""
     items = None
     if isinstance(obj.get("messages"), list):
         items = obj["messages"]
@@ -433,44 +464,47 @@ def _last_user_text(obj):
         items = obj["input"]
     if not items:
         return None
-    inject_fallback = None   # 整行全是注入（纯机器轮）：返回注入原文，绝不落回全量 JSON 兜底
+    # 更新并取本 key 上一轮的全部 user 哈希（history 重发必命中）——机器轮也要更新
+    now_hashes = set()
+    for msg in items:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            t = _user_msg_text(msg)
+            if t:
+                now_hashes.add(_sha1(t))
+    if key_id:
+        with _seen_lock:
+            known = _seen_user_hashes.get(key_id, set())
+            _seen_user_hashes[key_id] = now_hashes
+            _seen_user_hashes.move_to_end(key_id)
+            while len(_seen_user_hashes) > _SEEN_KEYS_MAX:
+                _seen_user_hashes.popitem(last=False)
+    else:
+        known = set()
+    # 尾随连续 user 组（从最后往前，遇非 user 即止）——本轮的新话都在这里面
+    group = []
     for msg in reversed(items):
         if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        c = msg.get("content")
-        if isinstance(c, str) and c.strip():
-            if _INJECT_HEAD.match(c):
-                if inject_fallback is None:
-                    inject_fallback = c
-                continue
-            return c
-        if isinstance(c, list):
-            parts = []
-            for p in c:
-                if not isinstance(p, dict):
-                    continue
-                t = p.get("type") or ""
-                if t in ("text", "input_text") and isinstance(p.get("text"), str):
-                    parts.append(p["text"])
-                elif t in ("image_url", "input_image"):
-                    u = (p.get("image_url") or {}).get("url") if isinstance(p.get("image_url"), dict) else p.get("image_url")
-                    if isinstance(u, str):
-                        parts.append(_media_meta(u) if _is_big_data_uri(u) else "[image: url]")
-            if parts:
-                joined = "\n".join(parts)
-                if len(parts) == 1 and _INJECT_HEAD.match(joined):
-                    if inject_fallback is None:
-                        inject_fallback = joined
-                    continue
-                return joined
-    return inject_fallback
+            break
+        t = _user_msg_text(msg)
+        if t:
+            group.append(t)
+    if not group:
+        # 机器轮（尾随 assistant/tool，无新 user）：存最近一条 user = 本轮驱动语句
+        for msg in reversed(items):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                t = _user_msg_text(msg)
+                if t:
+                    return t
+        return None
+    incr = [t for t in group if _sha1(t) not in known]   # 本轮增量（尾→头序）
+    picked = [t for t in incr if not _INJECT_HEAD.match(t)]
+    result = picked or incr or [group[0]]
+    return "\n".join(reversed(result))
 
 
-def _req_preview(body: bytes) -> str:
-    """审计只存**本轮发出去的那条用户消息**（2026-11-28 定稿口径）。
-
-    历史 messages 是客户端每轮重发的旧内容——已在上轮各自落库，重复存只是
-    体积洪水。多模态图片存 [image: mime size sha256] 元数据。
+def _req_preview(body: bytes, key_row=None) -> str:
+    """审计只存**本轮新增的用户消息**（2026-11-28 定稿：按 key 差分，判据是
+    新增与否而非文本特征；历史重发不存，图片存 [image: mime size sha256] 元数据）。
     非 chat 形态（models/embeddings/…）与解析失败 → 脱基 JSON 兜底。"""
     if not body:
         return ""
@@ -480,7 +514,8 @@ def _req_preview(body: bytes) -> str:
     except Exception:
         return text
     if isinstance(obj, dict):
-        ut = _last_user_text(obj)
+        key_id = key_row.get("id") if isinstance(key_row, dict) else None
+        ut = _last_user_text(obj, key_id)
         if ut is not None:
             return ut
     if not isinstance(obj, (dict, list)):
@@ -591,7 +626,7 @@ async def _proxy(request: Request, body: bytes, normalize: bool,
             data = None
         if isinstance(data, dict):
             model = data.get("model")
-    req_preview = _req_preview(body)
+    req_preview = _req_preview(body, key_row)
 
     span("received", {"path": request.url.path, "model": model,
                       "ip": request.client.host if request.client else ""})

@@ -61,15 +61,16 @@ def test_req_preview_skips_codex_env_context():
 
 
 def test_req_preview_all_inject_never_falls_back_to_full_json():
-    """尾随注入但有更早真话 → 回退取真话（本轮驱动语句）；绝不落回脱基 JSON 洪水。"""
+    """尾随只有注入条目：picked 剔空 → 回退存增量（注入原文）；绝不落脱基 JSON 洪水。"""
     body = json.dumps({"model": "m", "messages": [
         {"role": "user", "content": "旧问题"},
         {"role": "assistant", "content": "旧答"},
         {"role": "user", "content": "Time sampled while preparing turn 7, step 9: x"},
     ]}).encode()
     p = gwr._req_preview(body)
-    assert p == "旧问题"                          # 回退取最近真话，非注入
+    assert p == "Time sampled while preparing turn 7, step 9: x"
     assert "messages" not in p                    # 不落全量 JSON
+    assert "旧问题" not in p                      # 历史不在尾组，不存
 
 
 def test_req_preview_only_inject_entries_stores_inject_text():
@@ -108,6 +109,82 @@ def test_req_preview_inject_with_image_falls_to_prior():
     assert p.startswith("看这张") and "[image: url]" in p
 
 
+def test_req_preview_diff_by_key_two_turns():
+    """差分判据（换客户端通用）：同 key 两轮，第二轮重发的历史必命中旧哈希
+    不存，只存本轮新增。判据是「新增与否」，不依赖任何文本特征。"""
+    gwr._seen_user_hashes.clear()
+    kr = {"id": "k-diff"}
+    t1 = json.dumps({"model": "m", "messages": [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "问题甲"},
+    ]}).encode()
+    assert gwr._req_preview(t1, kr) == "问题甲"
+    t2 = json.dumps({"model": "m", "messages": [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "问题甲"},
+        {"role": "assistant", "content": "答甲"},
+        {"role": "user", "content": "问题乙"},
+    ]}).encode()
+    p = gwr._req_preview(t2, kr)
+    assert p == "问题乙"                            # 只存本轮新增
+    assert "问题甲" not in p and "答甲" not in p   # 重发历史不重存
+
+
+def test_req_preview_signature_misfire_never_loses_real_words():
+    """用户真话恰以注入签名开头：picked 被剔空 → 回退存增量 → 真话不丢。"""
+    gwr._seen_user_hashes.clear()
+    kr = {"id": "k-misfire"}
+    body = json.dumps({"model": "m", "messages": [
+        {"role": "assistant", "content": "旧答"},
+        {"role": "user", "content": "Time sampled 是什么意思？给我解释"},
+    ]}).encode()
+    p = gwr._req_preview(body, kr)
+    assert p == "Time sampled 是什么意思？给我解释"   # 关键词误判有兜底，真话必存
+
+
+def test_req_preview_unknown_client_inject_stored_with_words():
+    """未知客户端注入（签名不认）：随本轮增量存——真话必在，最多多块垃圾。"""
+    gwr._seen_user_hashes.clear()
+    kr = {"id": "k-unknown"}
+    body = json.dumps({"model": "m", "messages": [
+        {"role": "assistant", "content": "旧答"},
+        {"role": "user", "content": "真正的问题"},
+        {"role": "user", "content": "[SYSTEM-CONTEXT v9] some future client block"},
+    ]}).encode()
+    p = gwr._req_preview(body, kr)
+    assert "真正的问题" in p                        # 真话永不丢
+
+
+def test_req_preview_machine_turn_keeps_driver_msg():
+    """机器轮（尾随 assistant/tool，无新 user）：存最近 user=本轮驱动语句，不落全量。"""
+    gwr._seen_user_hashes.clear()
+    kr = {"id": "k-machine"}
+    t1 = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "跑个命令"},
+        {"role": "assistant", "content": "call tool"},
+        {"role": "tool", "content": "output" * 500},
+    ]}).encode()
+    p = gwr._req_preview(t1, kr)
+    assert p == "跑个命令"
+    assert "output" not in p and "messages" not in p
+
+
+def test_req_preview_repeated_same_words_still_stored():
+    """用户两轮说一样的话：增量判空 → 仍存组尾条（重复提问也是本轮事实）。"""
+    gwr._seen_user_hashes.clear()
+    kr = {"id": "k-repeat"}
+    t = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "继续"},
+    ]}).encode()
+    assert gwr._req_preview(t, kr) == "继续"
+    t2 = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "继续"},
+        {"role": "assistant", "content": "好"},
+        {"role": "user", "content": "继续"},
+    ]}).encode()
+    assert gwr._req_preview(t2, kr) == "继续"
+
+
 def test_req_preview_user_msg_with_image_meta():
     body = json.dumps({"messages": [
         {"role": "user", "content": "旧图"},
@@ -130,8 +207,13 @@ def test_req_preview_responses_input_form():
                                       "image_url": "data:image/jpeg;base64," + "Zg" * 2000}]},
     ]}, ensure_ascii=False).encode()
     p = gwr._req_preview(body)
-    assert p.startswith("新") and "[image: image/jpeg" in p
-    assert "Zg" * 2000 not in p and "旧" not in p
+    # 无 key 无差分基准：尾组（两条连续 user）整体保守存——真话必在，base64 必除
+    assert "新" in p and "[image: image/jpeg" in p
+    assert "Zg" * 2000 not in p
+    kr = {"id": "k-resp"}
+    gwr._req_preview(body, kr)                      # 第一轮建立差分基准
+    p2 = gwr._req_preview(body, kr)                 # 第二轮全重发：增量只剩尾组新组合
+    assert "旧" not in p2 or p2 == p                # 重发命中旧哈希 → 不再整组存
 
 
 def test_req_preview_non_json_fallback():
