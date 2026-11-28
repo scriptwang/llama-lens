@@ -52,13 +52,11 @@
                :style="{ left: pct(sp.start_ms), width: Math.max(0.8, pct(sp.end_ms - sp.start_ms)) }"></div>
         </div>
         <div class="wf-time">{{ sp.start_ms.toFixed(0) }}→{{ sp.end_ms.toFixed(0) }}ms</div>
-        <div v-if="sp.meta && openMeta['' + i]" class="wf-meta-lines">
+        <div v-if="sp.meta" class="wf-meta-lines">
           <div v-for="(kv, j) in metaLines(sp.meta)" :key="j" class="wf-meta-line">
             <span class="wk">{{ kv.k }}</span><span class="wv">{{ kv.v }}</span>
           </div>
         </div>
-        <div class="wf-meta-toggle"><button class="mini" v-if="sp.meta" @click="toggleMeta('' + i)">
-          {{ openMeta['' + i] ? '收起' : '详情' }}</button></div>
       </div>
       <div class="wf-legend">
         <span><i class="lg gw"></i>网关</span><span><i class="lg up"></i>上游</span>
@@ -70,7 +68,7 @@
 </template>
 
 <script setup>
-import { computed, reactive } from 'vue'
+import { computed } from 'vue'
 
 const props = defineProps({
   req: { type: Object, default: () => ({}) },
@@ -141,8 +139,6 @@ const segments = computed(() => {
   return segs
 })
 
-const openMeta = reactive({})
-function toggleMeta(k) { openMeta[k] = !openMeta[k] }
 </script>
 
 <style scoped>
@@ -184,12 +180,10 @@ function toggleMeta(k) { openMeta[k] = !openMeta[k] }
 .wf-bar.retry { background: rgba(255, 180, 84, 0.8); }
 .wf-bar.deg { background: rgba(232, 100, 100, 0.8); }
 .wf-time { font-size: 10px; color: var(--text-dim); text-align: right; font-family: var(--mono, monospace); }
-.wf-meta-lines { grid-column: 1 / -1; margin: 2px 0 4px 138px; border-left: 2px solid var(--card-border); padding-left: 10px; }
+.wf-meta-lines { grid-column: 1 / -1; margin: 4px 0 6px 0; border-left: 2px solid var(--card-border); padding-left: 10px; }
 .wf-meta-line { font-size: 11px; display: flex; gap: 8px; }
 .wf-meta-line .wk { color: var(--text-dim); flex: 0 0 90px; }
 .wf-meta-line .wv { color: var(--text); word-break: break-all; }
-.wf-meta-toggle { grid-column: 1 / -1; margin-left: 138px; }
-.wf-meta-toggle .mini { margin: 0; padding: 1px 7px; font-size: 10px; }
 .wf-legend { display: flex; gap: 14px; margin-top: 8px; font-size: 11px; color: var(--text-dim); }
 .wf-legend .lg { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 .wf-legend .lg.gw { background: rgba(0, 150, 255, 0.75); }
