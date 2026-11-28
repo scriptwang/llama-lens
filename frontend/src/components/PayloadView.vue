@@ -48,10 +48,10 @@
         <template v-if="Array.isArray(msg.content)">
           <template v-for="(p, j) in msg.content" :key="j">
             <div v-if="p && p.type === 'text'" class="md" v-html="md(p.text ?? p.content ?? '')"></div>
-            <img v-else-if="p && p.type === 'image_url' && p.image_url && p.image_url.url"
+            <img v-else-if="p && p.type === 'image_url' && p.image_url && mediaUrl(p.image_url.url)"
                  class="pv-img" loading="lazy" :src="p.image_url.url"
                  alt="消息图片" @click="$event.target.classList.toggle('big')" />
-            <span v-else class="pv-else mono">[{{ (p && p.type) || 'part' }}]</span>
+            <span v-else class="pv-else mono">{{ (p && p.type) || 'part' }}{{ p && p.image_url && p.image_url.url ? ' · ' + p.image_url.url : '' }}</span>
           </template>
         </template>
         <div v-else class="md" v-html="md(fmt(msg.content))"></div>
@@ -233,6 +233,8 @@ const genImages = computed(() => {
 })
 
 function fmt(v) { return v == null ? '' : typeof v === 'object' ? JSON.stringify(v, null, 1) : String(v) }
+// 网关 req 侧脱基：大 data:URI 已换成 [image: …] 元数据，只有真内联/外链才渲染 <img>
+function mediaUrl(u) { return typeof u === 'string' && (u.startsWith('data:') || /^https?:/i.test(u)) }
 
 // 全屏：仅本框升为覆盖层（请求框/响应框各自独立），Esc 退出
 const full = ref(false)
