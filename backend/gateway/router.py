@@ -408,13 +408,18 @@ def _scrub_media(obj):
     return obj
 
 
-# DSH harness 会把运行时上下文作为**独立 role==user 条目**追加在用户真话之后
-# （Time sampled…/Browser time zone…/Elapsed since…）。审计要存用户本轮的话：
-# 纯注入条目跳过，继续往前取。正文在前、注入尾随的拼接条目行首不命中判定，
-# 整条保留（用户话在头部，展示对得上）。
+# 客户端会把运行时上下文作为**独立 role==user 条目**追加在用户真话之后。
+# 已实锤两种形态：DSH（Time sampled…/Browser time zone…/Elapsed since…）与
+# Codex 协议标签（<environment_context>/<user_instructions>/<permissions…）。
+# 审计要存用户本轮的话：纯注入条目跳过，继续往前取。正文在前、注入尾随的
+# 拼接条目行首不命中判定，整条保留（用户话在头部，展示对得上）。
+# 白名单漏判的后果是安全的——多存注入块（可见、可修）；因此只做行首保守
+# 判定，绝不做「像机器文本就删」的启发式（误删真话不可逆）。新客户端
+# 出现时抓一条真实行加一行标记即可（5 分钟修复路径已走通）。
 _INJECT_HEAD = re.compile(
     r"^\s*(Time sampled while preparing|Current runtime context"
-    r"|Browser time zone for this request|Elapsed since the preceding)"
+    r"|Browser time zone for this request|Elapsed since the preceding"
+    r"|<(environment_context|user_instructions|permissions)[ >])"
 )
 
 
@@ -428,12 +433,15 @@ def _last_user_text(obj):
         items = obj["input"]
     if not items:
         return None
+    inject_fallback = None   # 整行全是注入（纯机器轮）：返回注入原文，绝不落回全量 JSON 兜底
     for msg in reversed(items):
         if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
         c = msg.get("content")
         if isinstance(c, str) and c.strip():
             if _INJECT_HEAD.match(c):
+                if inject_fallback is None:
+                    inject_fallback = c
                 continue
             return c
         if isinstance(c, list):
@@ -451,9 +459,11 @@ def _last_user_text(obj):
             if parts:
                 joined = "\n".join(parts)
                 if len(parts) == 1 and _INJECT_HEAD.match(joined):
+                    if inject_fallback is None:
+                        inject_fallback = joined
                     continue
                 return joined
-    return None
+    return inject_fallback
 
 
 def _req_preview(body: bytes) -> str:

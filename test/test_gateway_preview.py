@@ -50,6 +50,40 @@ def test_req_preview_skips_dsh_runtime_inject():
     assert "Time sampled" not in p
 
 
+def test_req_preview_skips_codex_env_context():
+    """Codex 协议标签注入条目（<environment_context> 等）同样跳过——换客户端
+    的已知协议预置；新格式出现按真实行加标记（漏判=多存注入块，安全）。"""
+    body = json.dumps({"model": "m", "input": [
+        {"role": "user", "content": "帮我改代码"},
+        {"role": "user", "content": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"},
+    ]}).encode()
+    assert gwr._req_preview(body) == "帮我改代码"
+
+
+def test_req_preview_all_inject_never_falls_back_to_full_json():
+    """尾随注入但有更早真话 → 回退取真话（本轮驱动语句）；绝不落回脱基 JSON 洪水。"""
+    body = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧答"},
+        {"role": "user", "content": "Time sampled while preparing turn 7, step 9: x"},
+    ]}).encode()
+    p = gwr._req_preview(body)
+    assert p == "旧问题"                          # 回退取最近真话，非注入
+    assert "messages" not in p                    # 不落全量 JSON
+
+
+def test_req_preview_only_inject_entries_stores_inject_text():
+    """无任何非注入 user 条目（纯机器轮）→ 存注入原文，不谎称有真话、不落全量。"""
+    body = json.dumps({"model": "m", "messages": [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": "旧答"},
+        {"role": "user", "content": "Time sampled while preparing turn 7, step 9: x"},
+    ]}).encode()
+    p = gwr._req_preview(body)
+    assert p == "Time sampled while preparing turn 7, step 9: x"
+    assert "messages" not in p and "sys" not in p
+
+
 def test_req_preview_concat_form_keeps_user_text_lead():
     """正文在前、注入尾随的同条目拼接形态：行首不命中 → 整条保留（话在头部）。"""
     body = json.dumps({"messages": [
