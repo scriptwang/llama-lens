@@ -34,7 +34,15 @@
           <pre class="mono pv-raw">{{ tc.args }}</pre>
         </div>
         <div v-if="!view.content && !view.reasoning && !view.toolCalls.length" class="dim" style="font-size:12px">
-          空回复（无 content/reasoning/tool_call）
+          <template v-if="view.finish === 'length'">
+            模型未产出正文（finish=length：思考/生成长度耗尽 max_tokens）——网关转发与上游均正常，不是故障。
+          </template>
+          <template v-else-if="view.finish === 'tool_calls'">
+            工具调用轮（正文为空）——新口径此类行已不入库；旧行保留仅供对照。
+          </template>
+          <template v-else>
+            模型无正文返回（finish={{ view.finish || '?' }}）{{ view.chunks ? ' · ' + view.chunks + ' 帧已正常转发' : '' }}。
+          </template>
         </div>
       </template>
       <pre v-else class="mono pv-raw">{{ raw }}</pre>
