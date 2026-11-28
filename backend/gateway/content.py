@@ -99,7 +99,8 @@ def _req_user_text(payload: str) -> str:
     try:
         d = json.loads(payload)
     except (ValueError, TypeError):
-        return ""
+        # 新口径 req_preview 本身就是本轮用户消息纯文本 → 直接就是 user 文本
+        return payload[:_SIDE_CHAR_LIMIT]
     msgs = d.get("messages")
     if not isinstance(msgs, list):
         return ""

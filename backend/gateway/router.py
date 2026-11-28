@@ -10,6 +10,7 @@
 整个响应发送期（gen 的 finally 里关闭）。
 """
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -198,14 +199,14 @@ def _reject(request: Request, request_id: str, key_row, body: bytes, err_resp, s
 
 
 class _SseUsage:
-    """边转发边解析 SSE：提取 usage + 重组模型回复内容（透传本身不动一个字节）。
+    """边转发边解析 SSE：提取 usage + 拼回最终回复文本（透传本身不动一个字节）。
 
-    存储口径（2026-11-28 BOSS 定）：审计存**重组后的内容**而非逐帧报文——
-    「请求是我发的什么，响应是模型回的什么」。全量铁律不变：内容不截断；
-    delta 按帧 list append、落库一次 join（无 O(n²) 拷贝）。
-    形态不认识（非 chat/responses 流、解析全失败、dead 流）→ 退回存原始报文。"""
+    存储口径（2026-11-28 定稿）：审计只存**最终回复**——reasoning/tool_calls
+    解析出即弃（省内存），思考与工具链不进库。delta 按帧 list append、落库一次
+    join（无 O(n²)）。形态不认识（非 chat/responses 流、解析全失败、dead 流）
+    → 退回存原始报文。"""
     __slots__ = ("buf", "prompt", "completion", "parts", "dead",
-                 "contents", "reasonings", "tcs", "finish", "chunks", "bad", "recognized")
+                 "contents", "finish", "chunks", "bad", "recognized")
 
     def __init__(self):
         self.buf = b""
@@ -214,8 +215,6 @@ class _SseUsage:
         self.parts = []
         self.dead = False
         self.contents = []
-        self.reasonings = []
-        self.tcs = {}          # index -> {"name":…, "arguments":…}
         self.finish = ""
         self.chunks = 0
         self.bad = 0
@@ -268,23 +267,7 @@ class _SseUsage:
                     continue
                 if isinstance(dl.get("content"), str):
                     self.contents.append(dl["content"])
-                # llama.cpp/Basalt 思考流：reasoning_content（个别 serve 层 reasoning）
-                r = dl.get("reasoning_content") or dl.get("reasoning")
-                if isinstance(r, str) and r:
-                    self.reasonings.append(r)
-                for tc in (dl.get("tool_calls") or []):
-                    if not isinstance(tc, dict):
-                        continue
-                    self.recognized = True
-                    idx = tc.get("index")
-                    idx = idx if isinstance(idx, int) else len(self.tcs)
-                    slot = self.tcs.setdefault(idx, {"name": "", "arguments": ""})
-                    fn = tc.get("function")
-                    if isinstance(fn, dict):
-                        if isinstance(fn.get("name"), str):
-                            slot["name"] = fn["name"]
-                        if isinstance(fn.get("arguments"), str):
-                            slot["arguments"] += fn["arguments"]
+                # reasoning_content / tool_calls：解析到即弃，不进审计存储
                 continue
             # responses API 流：response.output_text.delta / response.completed
             t = obj.get("type")
@@ -304,18 +287,13 @@ class _SseUsage:
         return b"".join(self.parts).decode("utf-8", "replace")
 
     def stored_text(self) -> str:
-        """落库形态：重组内容 JSON；不可识别则原始报文兜底。"""
+        """落库形态：只存**最终回复文本**（思考/工具调用不存，2026-11-28 定稿）；
+        不可识别形态兜底存原始报文。"""
         if self.recognized and self.chunks:
             out = {"stream": 1}
             content = "".join(self.contents)
-            reasoning = "".join(self.reasonings)
             if content:
                 out["content"] = content
-            if reasoning:
-                out["reasoning"] = reasoning
-            tcs = [v for _, v in sorted(self.tcs.items()) if v["name"] or v["arguments"]]
-            if tcs:
-                out["tool_calls"] = tcs
             if self.finish:
                 out["finish"] = self.finish
             out["chunks"] = self.chunks
@@ -400,15 +378,88 @@ def _json_usage(raw: bytes):
         return 0, 0
 
 
-def _req_preview(body: bytes) -> str:
-    """请求原始报文全量（P1 铁律：不截断）。
+def _media_meta(uri: str) -> str:
+    """data: URI → 占位元数据：类型/字节量/sha256。证明"发过哪张图"，不存图本身。"""
+    head, _, rest = uri.partition(",")
+    spec = head[5:] if head.startswith("data:") else head
+    mime = spec.split(";", 1)[0] if ";" in spec else spec
+    raw = len(rest) * 3 // 4 if "base64" in spec else len(rest)
+    size = "%.1fMB" % (raw / 1e6) if raw >= 1_000_000 else "%dKB" % max(1, raw // 1024)
+    sha = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()[:16]
+    kind = ("image" if mime.startswith("image/") else
+            "audio" if mime.startswith("audio/") else "media")
+    return "[%s: %s %s sha256:%s]" % (kind, mime or "?", size, sha)
 
-    原文照存——含多模态 base64；单请求可到 MB 级，
-    内存/磁盘上界由 GatewayWriter 字节预算队列 + 换库归档兜底，不靠截断。
-    """
+
+def _is_big_data_uri(s: str) -> bool:
+    # 只脱大内联媒体（>512B 的 base64 data URI）；短串/普通文本不误伤
+    return (len(s) > 512 and s.startswith("data:")
+            and ";base64," in s[:120])
+
+
+def _scrub_media(obj):
+    if isinstance(obj, str):
+        return _media_meta(obj) if _is_big_data_uri(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _scrub_media(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_media(v) for v in obj]
+    return obj
+
+
+def _last_user_text(obj):
+    """chat messages / responses input → 本轮用户消息文本（多模态带 [image:…] 元数据）。
+    找不到返回 None（调用方兜底）。"""
+    items = None
+    if isinstance(obj.get("messages"), list):
+        items = obj["messages"]
+    elif isinstance(obj.get("input"), list):
+        items = obj["input"]
+    if not items:
+        return None
+    for msg in reversed(items):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        c = msg.get("content")
+        if isinstance(c, str) and c.strip():
+            return c
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if not isinstance(p, dict):
+                    continue
+                t = p.get("type") or ""
+                if t in ("text", "input_text") and isinstance(p.get("text"), str):
+                    parts.append(p["text"])
+                elif t in ("image_url", "input_image"):
+                    u = (p.get("image_url") or {}).get("url") if isinstance(p.get("image_url"), dict) else p.get("image_url")
+                    if isinstance(u, str):
+                        parts.append(_media_meta(u) if _is_big_data_uri(u) else "[image: url]")
+            if parts:
+                return "\n".join(parts)
+    return None
+
+
+def _req_preview(body: bytes) -> str:
+    """审计只存**本轮发出去的那条用户消息**（2026-11-28 定稿口径）。
+
+    历史 messages 是客户端每轮重发的旧内容——已在上轮各自落库，重复存只是
+    体积洪水。多模态图片存 [image: mime size sha256] 元数据。
+    非 chat 形态（models/embeddings/…）与解析失败 → 脱基 JSON 兜底。"""
     if not body:
         return ""
-    return body.decode("utf-8", "replace")
+    text = body.decode("utf-8", "replace")
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return text
+    if isinstance(obj, dict):
+        ut = _last_user_text(obj)
+        if ut is not None:
+            return ut
+    if not isinstance(obj, (dict, list)):
+        return text
+    return json.dumps(_scrub_media(obj), ensure_ascii=False, separators=(",", ":"))
 
 
 def _resp_preview(raw: bytes) -> str:
@@ -424,23 +475,12 @@ def _resp_preview(raw: bytes) -> str:
         return text
     out = {}
     ch = obj.get("choices")
-    # 响应形态判据：choices[0].message（chat）。顶层无 messages（那是请求形态，
-    # 走 _req_preview 原文，不经此函数），故不强制 object 字段。
+    # 只存最终回复（思考/工具调用不进库，2026-11-28 定稿）
     if isinstance(ch, list) and ch and isinstance(ch[0], dict) \
             and isinstance(ch[0].get("message"), dict):
         msg = ch[0]["message"]
         if isinstance(msg.get("content"), str) and msg["content"]:
             out["content"] = msg["content"]
-        r = msg.get("reasoning_content") or msg.get("reasoning")
-        if isinstance(r, str) and r:
-            out["reasoning"] = r
-        tcs = []
-        for tc in (msg.get("tool_calls") or []):
-            if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
-                tcs.append({"name": str(tc["function"].get("name") or ""),
-                            "arguments": str(tc["function"].get("arguments") or "")})
-        if tcs:
-            out["tool_calls"] = tcs
         if ch[0].get("finish_reason"):
             out["finish"] = str(ch[0]["finish_reason"])
     elif isinstance(obj.get("output"), list):

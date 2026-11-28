@@ -1,11 +1,9 @@
-"""网关响应存储口径（2026-11-28 定）：审计存**模型回复内容**，不存逐帧报文。
+"""网关存储口径（2026-11-28 定稿）：只存「本轮发的那条」与「最终回复」。
 
-语义：
-- req_preview = 客户端原始请求体（含多模态 base64，零丢失）——请求本来就是内容
-- resp_preview = 重组内容 JSON：{"content","reasoning","tool_calls","finish","chunks"[,"bad_frames"]}
-  流式由 _SseUsage 逐帧累积（delta list append，落库一次 join）；非流式由 _resp_preview 拆封。
-  形态不认识（image gen / 错误体 / 非 chat 流 / dead 流）→ 兜底存原始报文。
-- 上界由 GatewayWriter 字节预算队列 + 换库归档兜底，不靠截断；内容本身不截断。
+- req_preview = 本轮最后一条 user 消息文本（历史 messages 是旧内容重发，不重复存；
+  多模态图片存 [image: mime size sha256] 元数据；非 chat 形态兜底脱基 JSON 原文）
+- resp_preview = {"stream","content","finish","chunks"[,"bad_frames"]}——思考/工具调用即弃
+- 全量不截断：上界由字节预算队列 + 换库归档兜底。
 """
 import json
 import tempfile
@@ -22,34 +20,55 @@ from backend.main import create_app
 
 # ---------- 单元：全量提取 ----------
 
-def test_req_preview_full_raw_lossless():
+def test_req_preview_only_last_user_msg():
     body = json.dumps({"model": "m", "messages": [
         {"role": "system", "content": "you are helpful"},
-        {"role": "user", "content": "hello world"},
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+        {"role": "user", "content": "本轮新问题"},
     ]}).encode()
     p = gwr._req_preview(body)
-    assert p == body.decode("utf-8")          # 原文照存，无损
-    assert json.loads(p)["messages"][1]["content"] == "hello world"
+    assert p == "本轮新问题"                    # 只存本轮发的这条
+    assert "旧问题" not in p and "旧回答" not in p   # 历史不落库
 
 
-def test_req_preview_keeps_base64_image():
-    body = json.dumps({"messages": [{"role": "user", "content": [
-        {"type": "text", "text": "what is this"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * 4000}},
-    ]}]}).encode()
+def test_req_preview_user_msg_with_image_meta():
+    body = json.dumps({"messages": [
+        {"role": "user", "content": "旧图"},
+        {"role": "assistant", "content": "旧答"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "看这张"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * 4000}},
+        ]}]}, ensure_ascii=False).encode()
     p = gwr._req_preview(body)
-    assert p == body.decode("utf-8")
-    assert "QUJD" * 4000 in p                 # base64 图片全量保留（铁律）
+    assert p.startswith("看这张") and "[image: image/png" in p and "sha256:" in p
+    assert "QUJD" not in p                      # base64 零存储
+    assert "旧图" not in p                       # 历史不存
+
+
+def test_req_preview_responses_input_form():
+    body = json.dumps({"input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "旧"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "新"},
+                                     {"type": "input_image",
+                                      "image_url": "data:image/jpeg;base64," + "Zg" * 2000}]},
+    ]}, ensure_ascii=False).encode()
+    p = gwr._req_preview(body)
+    assert p.startswith("新") and "[image: image/jpeg" in p
+    assert "Zg" * 2000 not in p and "旧" not in p
 
 
 def test_req_preview_non_json_fallback():
     assert gwr._req_preview(b"raw text") == "raw text"
     assert gwr._req_preview(b"") == ""
+    # 非 chat JSON（无 user 消息）→ 脱基 JSON 兜底
+    p = gwr._req_preview(json.dumps({"model": "emb", "input": "hi"}).encode())
+    assert json.loads(p) == {"model": "emb", "input": "hi"}
 
 
 def test_req_preview_not_capped():
     body = json.dumps({"messages": [{"role": "user", "content": "x" * 200000}]}).encode()
-    assert len(gwr._req_preview(body)) == len(body)   # 20 万字符不截断
+    assert len(gwr._req_preview(body)) == 200000   # 本轮消息不截断
 
 
 def test_resp_preview_assembled_from_chat_json():
@@ -61,14 +80,14 @@ def test_resp_preview_assembled_from_chat_json():
     assert "choices" not in d                    # 报文外壳不留
 
 
-def test_resp_preview_reasoning_and_tools():
+def test_resp_preview_drops_reasoning_and_tools():
     raw = json.dumps({"choices": [{"message": {
         "content": "答", "reasoning_content": "想",
         "tool_calls": [{"function": {"name": "bash", "arguments": "{\"c\":\"ls\"}"}}]},
         "finish_reason": "tool_calls"}]}).encode()
     d = json.loads(gwr._resp_preview(raw))
-    assert d["content"] == "答" and d["reasoning"] == "想"
-    assert d["tool_calls"][0]["name"] == "bash"
+    assert d["content"] == "答" and d["finish"] == "tool_calls"
+    assert "reasoning" not in d and "tool_calls" not in d   # 即弃
 
 
 def test_resp_preview_unknown_falls_back_raw():
@@ -99,11 +118,11 @@ def test_sse_stores_content_not_frames():
                  "usage": {"prompt_tokens": 5, "completion_tokens": 2}}))
     u.feed(b"data: [DONE]\n\n")
     d = json.loads(u.stored_text())
-    assert d["content"] == "收到"                 # 存内容
-    assert d["reasoning"] == "用户在问"           # 思考流不丢
-    assert d["finish"] == "stop" and d["chunks"] == 3
+    assert d["content"] == "收到"                 # 最终回复
+    assert "reasoning" not in d                   # 思考即弃
     assert "data:" not in u.stored_text()        # 报文外壳不落库
-    assert u.prompt == 5 and u.completion == 2   # usage 照常提取
+    assert d["finish"] == "stop" and d["chunks"] == 3
+    assert u.prompt == 5 and u.completion == 2   # usage 照常提取（计费列）
 
 
 def test_sse_usage_no_cap():
@@ -114,16 +133,16 @@ def test_sse_usage_no_cap():
     assert len(d["content"]) == 20000            # 2 万字符全存不截断
 
 
-def test_sse_keeps_tool_calls():
-    """tool_calls 增量按 index 拼回完整 arguments，不丢。"""
+def test_sse_tool_calls_not_stored():
+    """工具调用不进审计：只有帧计数留痕，args 即弃。"""
     u = gwr._SseUsage()
     u.feed(_sse({"choices": [{"delta": {"tool_calls": [
         {"index": 0, "function": {"name": "bash", "arguments": "{\"comm"}}]}}]}))
     u.feed(_sse({"choices": [{"delta": {"tool_calls": [
-        {"index": 0, "function": {"arguments": "and\":\"ls\"}"}}]}}]}))
+        {"index": 0, "function": {"arguments": "and\":\"ls\"}"}}]}, "finish_reason": "tool_calls"}]}))
     d = json.loads(u.stored_text())
-    assert d["tool_calls"][0]["name"] == "bash"
-    assert json.loads(d["tool_calls"][0]["arguments"]) == {"command": "ls"}
+    assert "tool_calls" not in d and "bash" not in u.stored_text()
+    assert d.get("finish") == "tool_calls" and d["chunks"] == 2
 
 
 def test_sse_responses_api_delta_stream():
@@ -244,8 +263,8 @@ def test_stream_audit_has_previews_and_trace_returns_row(monkeypatch):
         rid = r.headers["x-request-id"]
         req = wait_request(app.state.gateway["store"], rid)  # writer 异步落库，轮询
         assert req is not None
-        # 请求：原始 JSON 报文全量（可解析、含完整消息）
-        assert json.loads(req["req_preview"])["messages"][0]["content"] == "只回复两个字：收到"
+        # 请求：只存本轮 user 消息文本
+        assert req["req_preview"] == "只回复两个字：收到"
         # 响应：重组内容（不存报文；DONE/usage 帧不在库里）
         d = json.loads(req["resp_preview"])
         assert d["content"] == "收到" and d["chunks"] >= 1
@@ -267,7 +286,7 @@ def test_rejected_request_has_req_preview_and_id_header(monkeypatch):
         rid = r.headers["x-request-id"]
         req = wait_request(app.state.gateway["store"], rid)
         assert req is not None
-        assert json.loads(req["req_preview"])["messages"][0]["content"] == "no key"
+        assert req["req_preview"] == "no key"
         assert req["status"] == 401
 
 
@@ -333,7 +352,7 @@ def test_nonstream_audit_has_resp_preview(monkeypatch):
         req = wait_request(app.state.gateway["store"], rid)
         # 非流式：拆封存内容
         assert json.loads(req["resp_preview"])["content"] == "非流式回复"
-        assert '"messages"' in req["req_preview"]
+        assert req["req_preview"] == "hi"          # 本轮一条，非整包 messages
 
 
 def test_detail_endpoint_returns_full_payloads(monkeypatch):
@@ -380,3 +399,10 @@ def test_content_analysis_reads_assembled_form():
     assert _resp_text('{"content":"组装好的回复","chunks":9}') == "组装好的回复"
     assert _resp_text('data: {"choices":[{"delta":{"content":"旧流式行"}}]}\n\n') == "旧流式行"
     assert _resp_text('{"choices":[{"message":{"content":"旧JSON行"}}]}') == "旧JSON行"
+
+
+def test_content_analysis_reads_plain_req():
+    """_req_user_text：新口径 req 是纯文本直通；旧 JSON 报文形态照旧提取。"""
+    from backend.gateway.content import _req_user_text
+    assert _req_user_text("本轮用户消息") == "本轮用户消息"
+    assert _req_user_text('{"messages":[{"role":"user","content":"旧JSON行"}]}') == "旧JSON行"
