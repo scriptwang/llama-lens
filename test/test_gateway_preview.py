@@ -61,16 +61,39 @@ def test_req_preview_skips_codex_env_context():
 
 
 def test_req_preview_all_inject_never_falls_back_to_full_json():
-    """尾随只有注入条目：picked 剔空 → 回退存增量（注入原文）；绝不落脱基 JSON 洪水。"""
+    """尾随只有确认注入（已知签名）：存驱动语句（最近真人 user 文本）——
+    模型答案与它回答的那句提问配对；绝不落脱基 JSON 洪水。"""
     body = json.dumps({"model": "m", "messages": [
         {"role": "user", "content": "旧问题"},
         {"role": "assistant", "content": "旧答"},
         {"role": "user", "content": "Time sampled while preparing turn 7, step 9: x"},
     ]}).encode()
     p = gwr._req_preview(body)
-    assert p == "Time sampled while preparing turn 7, step 9: x"
+    assert p == "旧问题"                          # 驱动语句：agent 正替这句跑工具
     assert "messages" not in p                    # 不落全量 JSON
-    assert "旧问题" not in p                      # 历史不在尾组，不存
+
+
+def test_req_preview_agent_tool_round_pairs_question():
+    """prod 21:42 实锤复现：轮1 用户提问→模型 finish=tool_calls；轮2 DSH 自动
+    续发（尾随注入块）→ req 存驱动语句（那句提问），答案与之配对。"""
+    gwr._seen_user_hashes.clear()
+    kr = {"id": "k-agent"}
+    inj = ("Time sampled while preparing turn 58, step 1: 2026-11-28T21:42:39+08:00"
+            "[Asia/Shanghai]\nBrowser time zone for this request: Asia/Shanghai.\n"
+            "Elapsed since the preceding model-visible message: 2m 0s.")
+    t1 = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "现在堆里面还有几个任务"},
+    ]}).encode()
+    assert gwr._req_preview(t1, kr) == "现在堆里面还有几个任务"
+    t2 = json.dumps({"model": "m", "messages": [
+        {"role": "user", "content": "现在堆里面还有几个任务"},
+        {"role": "assistant", "content": "call tool"},
+        {"role": "tool", "content": "queue dump"},
+        {"role": "user", "content": inj},
+    ]}).encode()
+    p = gwr._req_preview(t2, kr)
+    assert p == "现在堆里面还有几个任务"           # 不再是注入块
+    assert "Time sampled" not in p
 
 
 def test_req_preview_only_inject_entries_stores_inject_text():

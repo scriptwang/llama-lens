@@ -551,17 +551,30 @@ def _last_user_text(obj, key_id=None):
         if t:
             group.append(t)
     if not group:
-        # 机器轮（尾随 assistant/tool，无新 user）：存最近一条 user = 本轮驱动语句
-        for msg in reversed(items):
-            if isinstance(msg, dict) and msg.get("role") == "user":
-                t = _user_msg_text(msg)
-                if t:
-                    return t
-        return None
+        # 机器轮（尾随 assistant/tool，无新 user）：存最近非注入 user=驱动语句
+        return _find_driver(items)
     incr = [t for t in group if _sha1(t) not in known]   # 本轮增量（尾→头序）
     picked = [t for t in incr if not _INJECT_HEAD.match(t)]
-    result = picked or incr or [group[0]]
+    if picked:
+        result = picked
+    elif incr:
+        # 增量全是已知签名的注入 = 确认的机器轮（agent 替你续跑工具）：存驱动
+        # 语句（最近真人 user 文本）——模型答案与它回答的那句提问配对（11-28 实锤）
+        driver = _find_driver(items)
+        result = [driver] if driver else incr
+    else:
+        result = [group[0]]     # 全是重发旧内容：存尾条（重复提问也是本轮事实）
     return "\n".join(reversed(result))
+
+
+def _find_driver(items):
+    """反向找最近一条**非注入** user 文本 = 本轮 agent 循环的驱动语句。"""
+    for msg in reversed(items):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            t = _user_msg_text(msg)
+            if t and not _INJECT_HEAD.match(t):
+                return t
+    return None
 
 
 def _req_preview(body: bytes, key_row=None) -> str:
