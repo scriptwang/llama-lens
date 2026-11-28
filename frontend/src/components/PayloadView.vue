@@ -9,7 +9,37 @@
         <button v-else class="pv-btn" title="全屏预览本内容" @click="full = true">⛶ 全屏</button>
       </span>
     </div>
-    <template v-if="parsed">
+    <!-- 响应内容视图（优先级最高）：新数据 = 网关已重组的 {"content",…} JSON 直读；
+         旧数据 = 存的是逐帧 SSE 报文，这里兜底拼回 content/reasoning/tool_calls。 -->
+    <template v-if="view">
+      <div class="pv-meta">
+        <span v-if="view.chunks" class="pv-chip mono">{{ view.chunks }} 帧流式</span>
+        <span v-if="view.finish" class="pv-chip mono">finish={{ view.finish }}</span>
+        <button v-if="sse" class="pv-btn" :class="{ on: showRaw }" @click="showRaw = !showRaw">
+          {{ showRaw ? '看内容' : '看原始报文' }}
+        </button>
+      </div>
+      <template v-if="!showRaw || !sse">
+        <div v-if="view.skipped" class="dim mono" style="font-size:11px">{{ view.skipped }} 帧解析失败（原始报文可见）</div>
+        <div v-if="view.reasoning" class="pv-msg">
+          <span class="pv-role r-system">模型思考</span>
+          <div class="md" v-html="md(view.reasoning)"></div>
+        </div>
+        <div v-if="view.content" class="pv-msg">
+          <span class="pv-role r-assistant">模型回复</span>
+          <div class="md" v-html="md(view.content)"></div>
+        </div>
+        <div v-for="(tc, i) in view.toolCalls" :key="i" class="pv-msg">
+          <span class="pv-role r-developer">tool_call · {{ tc.name || '?' }}</span>
+          <pre class="mono pv-raw">{{ tc.args }}</pre>
+        </div>
+        <div v-if="!view.content && !view.reasoning && !view.toolCalls.length" class="dim" style="font-size:12px">
+          空回复（无 content/reasoning/tool_call）
+        </div>
+      </template>
+      <pre v-else class="mono pv-raw">{{ raw }}</pre>
+    </template>
+    <template v-else-if="parsed">
       <div v-if="meta.length" class="pv-meta">
         <span v-for="m in meta" :key="m.k" class="pv-chip mono">{{ m.k }}={{ m.v }}</span>
       </div>
@@ -32,7 +62,7 @@
              alt="生成图片" @click="$event.target.classList.toggle('big')" />
       </div>
     </template>
-    <!-- 非 JSON（SSE chunk 原文等）保持原样 -->
+    <!-- 其余非 JSON 保持原样 -->
     <pre v-else class="mono pv-raw">{{ raw }}</pre>
   </div>
 </template>
@@ -100,7 +130,73 @@ const messages = computed(() => {
   return d && Array.isArray(d.messages) ? d.messages : []
 })
 
+// SSE 流式报文重组：`data: {...}` 逐帧累积出真实回复。只认 OpenAI 兼容 chunk 形态
+// （chat.completion[.chunk] / message_stop 之类网关目前没有）；判不出 SSE 返回 null 走原样。
+const sse = computed(() => {
+  const s = props.raw
+  if (parsed.value || !s || s.indexOf('data: ') < 0) return null
+  let content = '', reasoning = '', finish = '', usage = '', skipped = 0, chunks = 0
+  const tcs = []
+  let maybe = false
+  for (const line of s.split('\n')) {
+    const t = line.trim()
+    if (!t.startsWith('data:')) continue
+    const body = t.slice(5).trim()
+    if (body === '[DONE]') { maybe = true; continue }
+    let d
+    try { d = JSON.parse(body) } catch { skipped++; maybe = true; continue }
+    if (!d || typeof d !== 'object' || !('object' in d)) { skipped++; continue }
+    maybe = true
+    chunks++
+    if (d.usage) {
+      const u = d.usage
+      usage = [u.prompt_tokens, u.completion_tokens].filter((x) => x != null).join('+')
+        || usage
+    }
+    const ch = Array.isArray(d.choices) ? d.choices[0] : null
+    if (!ch) continue
+    if (ch.finish_reason) finish = ch.finish_reason
+    const dl = ch.delta || ch.message || {}
+    if (typeof dl.content === 'string' && dl.content) content += dl.content
+    // llama.cpp/Basalt 思考流字段：reasoning_content（个别 serve 层用 reasoning）
+    const r = dl.reasoning_content || dl.reasoning
+    if (typeof r === 'string' && r) reasoning += r
+    if (Array.isArray(dl.tool_calls)) {
+      for (const tc of dl.tool_calls) {
+        if (!tc || typeof tc !== 'object') continue
+        const idx = Number.isInteger(tc.index) ? tc.index : tcs.length
+        let slot = tcs.find((x) => x.index === idx)
+        if (!slot) { slot = { index: idx, name: '', args: '' }; tcs.push(slot) }
+        if (tc.function && tc.function.name) slot.name = tc.function.name
+        if (typeof tc.function?.arguments === 'string') slot.args += tc.function.arguments
+      }
+    }
+  }
+  if (!maybe || !chunks) return null
+  return { content, reasoning, finish, usage, skipped, chunks,
+           toolCalls: tcs.filter((x) => x.name || x.args) }
+})
+// 新写入口径：网关存的就是重组内容 JSON。直读，不再二次解析。
+const jsonResp = computed(() => {
+  const d = parsed.value
+  if (!d || typeof d !== 'object' || Array.isArray(d) || Array.isArray(d.messages)) return null
+  if (!('content' in d || 'reasoning' in d || 'tool_calls' in d || 'finish' in d || 'stream' in d)) return null
+  return {
+    content: typeof d.content === 'string' ? d.content : '',
+    reasoning: typeof d.reasoning === 'string' ? d.reasoning : '',
+    toolCalls: (Array.isArray(d.tool_calls) ? d.tool_calls : [])
+      .map((t) => ({ name: (t && t.name) || '', args: (t && t.arguments) || '' }))
+      .filter((t) => t.name || t.args),
+    finish: d.finish != null ? String(d.finish) : '',
+    chunks: Number.isInteger(d.chunks) ? d.chunks : 0,
+    skipped: Number.isInteger(d.bad_frames) ? d.bad_frames : 0,
+  }
+})
+const view = computed(() => sse.value || jsonResp.value)
+const showRaw = ref(false)
+
 const chars = computed(() => {
+  if (view.value) return view.value.content.length + view.value.reasoning.length
   if (!parsed.value) return (props.raw || '').length
   return messages.value.reduce((s, m) => {
     if (typeof m.content === 'string') return s + m.content.length
@@ -111,6 +207,8 @@ const chars = computed(() => {
 const summary = computed(() => {
   const n = chars.value
   const size = n > 9999 ? (n / 1000).toFixed(1) + 'k' : n
+  if (sse.value) return `流式响应 · ${size} 字（已重组）`
+  if (jsonResp.value) return `模型响应 · ${size} 字`
   return parsed.value && messages.value.length ? `${messages.value.length} 条消息 · ${size} 字` : `${size} 字`
 })
 
@@ -154,6 +252,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 .pv-btn { font-size: 11px; color: var(--text-dim); background: transparent; border: 1px solid var(--card-border);
           border-radius: 4px; padding: 2px 9px; cursor: pointer; font-family: inherit; }
 .pv-btn:hover { color: var(--cyan); border-color: var(--cyan); }
+.pv-btn.on { color: var(--cyan); border-color: var(--cyan); }
 
 /* 本框内容全屏 */
 .pv.pv-full { position: fixed; inset: 18px; z-index: 3000; max-height: none; padding: 0 20px 24px;

@@ -198,12 +198,14 @@ def _reject(request: Request, request_id: str, key_row, body: bytes, err_resp, s
 
 
 class _SseUsage:
-    """边转发边解析 SSE，提取 usage + 全量原始报文（不改变透传内容）。
+    """边转发边解析 SSE：提取 usage + 重组模型回复内容（透传本身不动一个字节）。
 
-    全量铁律（P1）：响应不截断。存**原始 SSE 报文**而非重组文本——
-    tool_calls/元数据零丢失，重组需要拼大字符串（O(n²) 拷贝 + 语义有损），
-    改为按 chunk append（O(1)），落库时一次 join。"""
-    __slots__ = ("buf", "prompt", "completion", "parts", "dead")
+    存储口径（2026-11-28 BOSS 定）：审计存**重组后的内容**而非逐帧报文——
+    「请求是我发的什么，响应是模型回的什么」。全量铁律不变：内容不截断；
+    delta 按帧 list append、落库一次 join（无 O(n²) 拷贝）。
+    形态不认识（非 chat/responses 流、解析全失败、dead 流）→ 退回存原始报文。"""
+    __slots__ = ("buf", "prompt", "completion", "parts", "dead",
+                 "contents", "reasonings", "tcs", "finish", "chunks", "bad", "recognized")
 
     def __init__(self):
         self.buf = b""
@@ -211,6 +213,13 @@ class _SseUsage:
         self.completion = 0
         self.parts = []
         self.dead = False
+        self.contents = []
+        self.reasonings = []
+        self.tcs = {}          # index -> {"name":…, "arguments":…}
+        self.finish = ""
+        self.chunks = 0
+        self.bad = 0
+        self.recognized = False
 
     def feed(self, chunk: bytes):
         self.parts.append(chunk)
@@ -219,10 +228,11 @@ class _SseUsage:
         self.buf += chunk
         # 护栏：正常 SSE 行百字节级，buf 只残留未完结的半行；残留超 2MB =
         # 无换行的病态流——停行解析（防 O(n²) 拷贝吃事件循环拖慢透传），
-        # 原始报文照存不丢（铁律只管存储；usage 本就不在这种流里）。
+        # 原始报文照存不丢（unknown 形态的兜底就是它）。
         if len(self.buf) > 2_000_000:
             self.dead = True
             self.buf = b""
+            self.recognized = False
             return
         while b"\n" in self.buf:
             line, self.buf = self.buf.split(b"\n", 1)
@@ -235,14 +245,55 @@ class _SseUsage:
             try:
                 obj = json.loads(payload)
             except Exception:
+                self.bad += 1
                 continue
+            if not isinstance(obj, dict):
+                self.bad += 1
+                continue
+            self.chunks += 1
             usage = obj.get("usage")
             if isinstance(usage, dict):
                 if usage.get("prompt_tokens") is not None:
                     self.prompt = int(usage["prompt_tokens"])
                 if usage.get("completion_tokens") is not None:
                     self.completion = int(usage["completion_tokens"])
-            if obj.get("type") == "response.completed":
+            # chat.completion.chunk：choices[0].delta
+            ch = obj.get("choices")
+            if isinstance(ch, list) and ch and isinstance(ch[0], dict):
+                self.recognized = True
+                if ch[0].get("finish_reason"):
+                    self.finish = str(ch[0]["finish_reason"])
+                dl = ch[0].get("delta")
+                if not isinstance(dl, dict):
+                    continue
+                if isinstance(dl.get("content"), str):
+                    self.contents.append(dl["content"])
+                # llama.cpp/Basalt 思考流：reasoning_content（个别 serve 层 reasoning）
+                r = dl.get("reasoning_content") or dl.get("reasoning")
+                if isinstance(r, str) and r:
+                    self.reasonings.append(r)
+                for tc in (dl.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    self.recognized = True
+                    idx = tc.get("index")
+                    idx = idx if isinstance(idx, int) else len(self.tcs)
+                    slot = self.tcs.setdefault(idx, {"name": "", "arguments": ""})
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if isinstance(fn.get("name"), str):
+                            slot["name"] = fn["name"]
+                        if isinstance(fn.get("arguments"), str):
+                            slot["arguments"] += fn["arguments"]
+                continue
+            # responses API 流：response.output_text.delta / response.completed
+            t = obj.get("type")
+            if t == "response.output_text.delta":
+                self.recognized = True
+                if isinstance(obj.get("delta"), str):
+                    self.contents.append(obj["delta"])
+            elif t == "response.completed":
+                self.recognized = True
                 u = ((obj.get("response") or {}).get("usage")) or {}
                 if u.get("input_tokens") is not None:
                     self.prompt = int(u["input_tokens"])
@@ -251,6 +302,27 @@ class _SseUsage:
 
     def raw_text(self) -> str:
         return b"".join(self.parts).decode("utf-8", "replace")
+
+    def stored_text(self) -> str:
+        """落库形态：重组内容 JSON；不可识别则原始报文兜底。"""
+        if self.recognized and self.chunks:
+            out = {"stream": 1}
+            content = "".join(self.contents)
+            reasoning = "".join(self.reasonings)
+            if content:
+                out["content"] = content
+            if reasoning:
+                out["reasoning"] = reasoning
+            tcs = [v for _, v in sorted(self.tcs.items()) if v["name"] or v["arguments"]]
+            if tcs:
+                out["tool_calls"] = tcs
+            if self.finish:
+                out["finish"] = self.finish
+            out["chunks"] = self.chunks
+            if self.bad:
+                out["bad_frames"] = self.bad
+            return json.dumps(out, ensure_ascii=False)
+        return self.raw_text()
 
 
 def _resp_headers(resp):
@@ -340,10 +412,52 @@ def _req_preview(body: bytes) -> str:
 
 
 def _resp_preview(raw: bytes) -> str:
-    """非流式响应原始报文全量（原文照存）。"""
+    """非流式响应 → 重组内容 JSON（与流式同口径）；形态不认识退回原文照存。"""
     if not raw:
         return ""
-    return raw.decode("utf-8", "replace")
+    text = raw.decode("utf-8", "replace")
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return text
+    if not isinstance(obj, dict):
+        return text
+    out = {}
+    ch = obj.get("choices")
+    # 响应形态判据：choices[0].message（chat）。顶层无 messages（那是请求形态，
+    # 走 _req_preview 原文，不经此函数），故不强制 object 字段。
+    if isinstance(ch, list) and ch and isinstance(ch[0], dict) \
+            and isinstance(ch[0].get("message"), dict):
+        msg = ch[0]["message"]
+        if isinstance(msg.get("content"), str) and msg["content"]:
+            out["content"] = msg["content"]
+        r = msg.get("reasoning_content") or msg.get("reasoning")
+        if isinstance(r, str) and r:
+            out["reasoning"] = r
+        tcs = []
+        for tc in (msg.get("tool_calls") or []):
+            if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                tcs.append({"name": str(tc["function"].get("name") or ""),
+                            "arguments": str(tc["function"].get("arguments") or "")})
+        if tcs:
+            out["tool_calls"] = tcs
+        if ch[0].get("finish_reason"):
+            out["finish"] = str(ch[0]["finish_reason"])
+    elif isinstance(obj.get("output"), list):
+        # responses API：output[].content[].text 汇总
+        texts = []
+        for item in (obj.get("output") or []):
+            if isinstance(item, dict):
+                for c in (item.get("content") or []):
+                    if isinstance(c, dict) and isinstance(c.get("text"), str):
+                        texts.append(c["text"])
+        if texts:
+            out["content"] = "".join(texts)
+        if obj.get("status"):
+            out["finish"] = str(obj["status"])
+    if not out:
+        return text
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _record(gw, writer, request_id, key_row, request, model, target_host, served_by,
@@ -561,7 +675,7 @@ async def _proxy(request: Request, body: bytes, normalize: bool,
                                    host_id, host_id, degraded_flag, resp.status_code,
                                    usage.prompt, usage.completion, ttft_ms, total,
                                    retries, None, spans, req_preview=req_preview,
-                                   resp_preview=usage.raw_text() or None)
+                                   resp_preview=usage.stored_text() or None)
 
         return StreamingResponse(gen(), status_code=resp.status_code,
                                  headers=resp_headers)

@@ -142,6 +142,9 @@ def _resp_text(body: str) -> str:
         return "".join(out)[:_SIDE_CHAR_LIMIT]
     try:
         d = json.loads(body)
+        # 网关重组后的内容形态（{"content":…}）优先；旧行仍是完整报文
+        if isinstance(d, dict) and isinstance(d.get("content"), str) and d["content"]:
+            return d["content"][:_SIDE_CHAR_LIMIT]
         c = ((d.get("choices") or [{}])[0].get("message") or {}).get("content")
         return (c if isinstance(c, str) else "")[:_SIDE_CHAR_LIMIT]
     except (ValueError, TypeError, IndexError):
