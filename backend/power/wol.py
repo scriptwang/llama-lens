@@ -25,6 +25,17 @@ PROBE_MAC_CMD = (
     "[ -n \"$IF\" ] || IF=eth0; cat /sys/class/net/$IF/address 2>/dev/null"
 )
 
+# 默认路由网卡的 IPv4 广播地址（子网路由行的 brd；与 MAC 探测同一块网卡——
+# WOL 魔法包从哪块网卡发，广播就往哪个子网打，口径同源。多网卡/网桥环境取默认路由那块）
+PROBE_BROADCAST_CMD = '''\
+IF=$(ip -o route show default | awk '{print $5; exit}'); \
+[ -n "$IF" ] || IF=eth0; \
+ip -4 -o addr show dev "$IF" 2>/dev/null | \
+awk '$3=="inet"{split($4,a,"/"); split(a[1],o,"."); p=a[2]; s=""; \
+for(i=1;i<=4;i++){k=(p>=8*i)?8:((p>8*(i-1))?p-8*(i-1):0); \
+h=2^(8-k); b=int(o[i]/h)*h+h-1; s=(s==""?b:s"."b)} print s; exit}' \
+|| true'''
+
 
 def valid_mac(mac) -> bool:
     m = (mac or "").replace(":", "").replace("-", "")

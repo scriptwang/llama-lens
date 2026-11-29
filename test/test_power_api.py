@@ -14,8 +14,9 @@ from backend.store import RingBuffer
 
 
 class FakeSsh:
-    def __init__(self, mac_probe="", wol_flag="g"):
+    def __init__(self, mac_probe="", wol_flag="g", br_probe=""):
         self.mac_probe = mac_probe
+        self.br_probe = br_probe
         self.wol_flag = wol_flag
         self.commands = []
         self.notified_wake = 0   # notify_wake() 被调次数（断言退避被清零）
@@ -26,6 +27,8 @@ class FakeSsh:
             return self.wol_flag
         if "address" in cmd:  # MAC 探测
             return self.mac_probe
+        if "addr show" in cmd:  # 广播地址探测（从 inet CIDR 计算）
+            return self.br_probe
         if "suspend" in cmd or "poweroff" in cmd:
             return None
         return "ok"
@@ -236,6 +239,23 @@ def test_history_custom_range(client):
     # 未知主机
     assert client.get("/api/power/hosts/nope/history",
                       params={"window": 3600}).status_code == 404
+
+
+def test_broadcast_refresh_fills_and_persists(client):
+    mon, pstore = client._test_power
+    mon.ssh.br_probe = "10.0.0.255"
+    r = client.post("/api/power/hosts/ai/broadcast-refresh")
+    assert r.status_code == 200
+    assert r.json()["new"] == "10.0.0.255"
+    assert pstore.get_host_config("ai")["broadcast"] == "10.0.0.255"
+
+
+def test_broadcast_refresh_offline_502(client):
+    mon, pstore = client._test_power
+    mon.ssh.br_probe = ""  # 探测失败（SSH 不可达/无默认路由子网）
+    r = client.post("/api/power/hosts/ai/broadcast-refresh")
+    assert r.status_code == 502
+    assert any(a["action"] == "broadcast_refresh_error" for a in pstore.list_actions())
 
 
 def test_wake_with_stored_mac(client):

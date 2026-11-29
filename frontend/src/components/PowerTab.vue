@@ -41,9 +41,12 @@
                     title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
                     @click="refreshMac">{{ macRefreshing ? '探测中…' : '探测 MAC' }}</button>
           </div>
-          <div class="cfg-item">
+          <div class="cfg-item right">
             <span class="lbl">广播地址</span>
-            <input type="text" class="mono short" v-model="cfg.broadcast" @change="scheduleCfgSave" />
+            <input type="text" class="mono" v-model="cfg.broadcast" @change="scheduleCfgSave" />
+            <button class="btn sm" :disabled="bcRefreshing"
+                    title="SSH 读默认路由网卡子网的广播地址并填入（与 MAC 探测同一块网卡，主机须在线）"
+                    @click="refreshBroadcast">{{ bcRefreshing ? '获取中…' : '自动获取' }}</button>
           </div>
         </div>
       </details>
@@ -1157,6 +1160,7 @@ async function wake() {
 }
 
 const macRefreshing = ref(false)
+const bcRefreshing = ref(false)
 async function refreshMac() {
   if (cfgDirty.value || cfgSaving.value) { clearTimeout(cfgSaveTimer); alert('配置有未保存改动——等自动保存落库后再刷新 MAC，免得两边互相覆盖'); return }
   macRefreshing.value = true
@@ -1172,7 +1176,18 @@ async function refreshMac() {
   } catch (e) { alert('MAC 刷新失败：' + e.message) } finally { macRefreshing.value = false }
 }
 
-// 手动挂起/关机：不等窗口、不等空闲累计，但走后端同一条授权 + 审计路径
+async function refreshBroadcast() {
+  if (cfgDirty.value || cfgSaving.value) { clearTimeout(cfgSaveTimer); alert('配置有未保存改动——等自动保存落库后再获取，免得两边互相覆盖'); return }
+  bcRefreshing.value = true
+  try {
+    const r = await api.powerBroadcastRefresh(props.hostId)
+    alert(r.changed ? `广播地址已更新：${r.old} → ${r.new}`
+                    : (r.old ? `存储值与现子网一致：${r.new}` : `广播地址已实测填入：${r.new}`))
+    await loadCfg()
+  } catch (e) { alert('广播地址获取失败：' + e.message) } finally { bcRefreshing.value = false }
+}
+
+// 手动挂起/关机：不等窗口、不等空闲累计，走后端同一条审计路径
 async function manualAction(action) {
   const name = props.hostLabel || props.hostId
   const label = action === 'suspend' ? '挂起（suspend）' : '关机（poweroff）'
@@ -1668,6 +1683,7 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 /* 配置横排一行（2026-11-29 用户：横着排版、提示词进 tip、去掉保存按钮→改动即自动落库） */
 .cfg-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px 32px; margin-top: 12px; }
 .cfg-item { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+.cfg-item.right { justify-content: flex-end; }
 .cfg-item .lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 /* 三个输入框：定宽、列均分，不拉长任何框（2026-11-29 用户定稿） */
 .cfg-item input.mono { width: 190px; flex: 0 0 auto; padding: 5px 8px; border: 1px solid var(--card-border); border-radius: 6px; background: rgba(10, 16, 26, .5); color: var(--text); font-size: 12px; }

@@ -18,7 +18,7 @@ from ..store import downsample, insert_breaks
 from .estimator import estimate_w, normalize_cfg
 from .report import build_report, range_stats, today_report_date
 from .store import in_window, parse_hhmm, PowerStore
-from .wol import normalize_mac, PROBE_MAC_CMD, send_wol, valid_mac
+from .wol import normalize_mac, PROBE_BROADCAST_CMD, PROBE_MAC_CMD, send_wol, valid_mac
 
 log = logging.getLogger("llmlens.power.api")
 
@@ -490,6 +490,24 @@ async def host_mac_refresh(request: Request, mid: str, user: str = Depends(get_c
             "wol_flag": wol, "wol_disabled": bool(wol) and wol != "g"}
 
 
+@router.post("/hosts/{mid}/broadcast-refresh")
+async def host_broadcast_refresh(request: Request, mid: str, user: str = Depends(get_current_user)):
+    """手动「自动获取」广播地址：SSH 读默认路由网卡子网的 brd 并落库（主机须在线）。"""
+    mon = _monitor(request, mid)
+    pstore = _pstore(request)
+    # 与存储原值比对，不与归一后的默认值比——否则默认恰好等于实测时永远不落库
+    old = ((pstore.get_host_config(mid) or {}).get("broadcast") or "").strip()
+    probed = (await _probe_broadcast(mon)).strip()
+    if not probed:
+        pstore.record_action(mid, "broadcast_refresh_error", "广播地址刷新失败：SSH 不可达或未找到默认路由子网")
+        raise HTTPException(
+            status_code=502,
+            detail="广播地址获取失败：主机 SSH 不可达（睡着的机器没法自报子网）。上线后再获取。")
+    if probed != old:
+        pstore.upsert_host_config(mid, broadcast=probed)
+    return {"ok": True, "old": old, "new": probed, "changed": bool(old) and probed != old}
+
+
 @router.post("/hosts/{mid}/wake")
 async def host_wake(request: Request, mid: str, user: str = Depends(get_current_user)):
     mon = _monitor(request, mid)
@@ -571,6 +589,15 @@ async def _probe_mac(mon) -> str:
         out = await mon.ssh.exec_command(PROBE_MAC_CMD, timeout=10)
     except Exception as e:
         log.warning("[power] MAC 探测失败: %s", e)
+        return ""
+    return (out or "").strip()
+
+
+async def _probe_broadcast(mon) -> str:
+    try:
+        out = await mon.ssh.exec_command(PROBE_BROADCAST_CMD, timeout=10)
+    except Exception as e:
+        log.warning("[power] 广播地址探测失败: %s", e)
         return ""
     return (out or "").strip()
 
