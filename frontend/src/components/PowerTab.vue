@@ -34,7 +34,7 @@
               <el-tooltip effect="dark" placement="top" :content="rec.basis"><span class="q">?</span></el-tooltip>
             </span>
           </div>
-          <div class="cfg-item">
+          <div class="cfg-item grow">
             <span class="lbl">MAC</span>
             <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" @change="scheduleCfgSave" />
             <button class="btn sm" :disabled="macRefreshing"
@@ -1668,6 +1668,10 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 /* 配置横排一行（2026-11-29 用户：横着排版、提示词进 tip、去掉保存按钮→改动即自动落库） */
 .cfg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; margin-top: 12px; }
 .cfg-item { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+/* 一行摊满：MAC/广播两列吃掉剩余宽度，输入框撑到列边——右缘与卡片对齐，不再堆左 */
+.cfg-item.grow { flex: 1 1 240px; }
+.cfg-item.grow input.mono { flex: 1; width: auto; min-width: 140px; }
+.cfg-item.grow input.mono.short { flex: 0 0 auto; width: 150px; }
 .cfg-item .lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .cfg-item input.mono { width: 190px; padding: 5px 8px; border: 1px solid var(--card-border); border-radius: 6px; background: rgba(10, 16, 26, .5); color: var(--text); font-size: 12px; }
 .cfg-item input.mono.short { width: 120px; }
