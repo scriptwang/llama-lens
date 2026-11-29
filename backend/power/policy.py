@@ -244,12 +244,10 @@ class PowerScheduler:
         idle_sec = now - d.idle_since
         if not d.idle_start_logged and idle_sec >= SPELL_LOG_DELAY_S:
             d.idle_start_logged = True
-            # 逐卡口径（2026-11-29 用户：「GPU 合计」与逐卡判定口径错位，误导）
-            gpus = d.details.get("gpus") or []
-            gtxt = " / ".join("%.1f" % g["w"] if g.get("w") is not None else "?" for g in gpus) or "无读数"
-            detail = ("空闲开始（连续 %.0f 分钟，CPU %s%%（阈值 %s%%），GPU 逐卡 %s W（阈值逐卡 %s W），估算 %.1f W）" % (
-                idle_sec / 60.0, self._fmt(d.details.get("cpu_pct")), self._fmt(hcfg.get("cpu_pct")),
-                gtxt, self._fmt(hcfg.get("gpu_power_w")), ev["est_w"] or 0.0))
+            # 判定=整机估算功耗 vs 空闲功率线（2026-11-29 定稿）：审计主指标与页面大字同口径
+            detail = ("空闲开始（连续 %.0f 分钟，整机估算 %.1f W < 空闲线 %.1f W；GPU 合计 %.1f W，CPU %s%%）" % (
+                idle_sec / 60.0, ev["est_w"] or 0.0, d.details.get("power_th") or 0.0,
+                ev["gpu_total_w"] or 0.0, self._fmt(d.details.get("cpu_pct"))))
             self._emit(mid, "info", "power_idle_start", detail)
             self.pstore.record_action(mid, "idle_start", detail)
 
@@ -264,9 +262,10 @@ class PowerScheduler:
         det = getattr(d, "details", None) or {}
         parts = []
         if not det.get("gpu_ok"):
-            parts.append("GPU 超阈值")
-        if not det.get("cpu_ok"):
-            parts.append("CPU %s%% 超阈值" % PowerScheduler._fmt(det.get("cpu_pct")))
+            parts.append("GPU 功耗读数缺失（保守不判空闲）")
+        elif not det.get("power_ok"):
+            parts.append("整机估算 %s W 达到/超过空闲线 %s W" % (
+                PowerScheduler._fmt(getattr(d, "est_w", None)), PowerScheduler._fmt(det.get("power_th"))))
         if not det.get("sess_ok"):
             parts.append("有真人会话")
         return "; ".join(parts) or "指标恢复"

@@ -126,25 +126,31 @@ class PowerDetector:
         cpu_pct = (metrics.get("cpu") or {}).get("usage_pct")
         est = estimate_w(cpu_pct, powers, cfg)
 
-        gpu_ok = (not gerr) and all(
-            (g.get("power_w") is not None and g.get("power_w") < cfg["gpu_power_w"])
-            and (g.get("util_pct") is not None and g.get("util_pct") <= cfg["gpu_util_pct"])
-            for g in gpus)
-        cpu_ok = cpu_pct is not None and cpu_pct <= cfg["cpu_pct"]
+        # 判定一条线（2026-11-29 用户定稿）：整机估算功耗 < 空闲功率线 = 空闲。
+        # est 已含底耗 + CPU 模型 + GPU 实测：CPU 真忙会抬高 est 顶线，无需独立 CPU/util 线。
+        # 兜底线（idle_power_w 未设）= 功耗模型的空载等效：base + cpu_idle + 每卡阈值×卡数。
+        th = float(cfg.get("idle_power_w") or 0)
+        if th <= 0:
+            th = float(cfg["base_w"]) + float(cfg["cpu_idle_w"]) + float(cfg["gpu_power_w"]) * max(len(gpus), 1)
+        readings_ok = (not gerr) and bool(gpus) and all(g.get("power_w") is not None for g in gpus)
+        # cpu 读数缺失时 est 按空载计，可能低估真忙 → 一并要求读数完整
+        power_ok = readings_ok and cpu_pct is not None and est is not None and est < th
+        cpu_ok = cpu_pct is not None and cpu_pct <= cfg["cpu_pct"]   # 仅供参考展示，不再参与判定
 
         sessions = metrics.get("sessions") or {}
         peers = sessions.get("peers") or []
         active = sum(1 for p in peers if not is_monitor_peer(p, self.monitor_peers))
         sess_ok = (active == 0) if check_sessions else True
 
-        state = "idle" if (gpu_ok and cpu_ok and sess_ok) else "busy"
+        state = "idle" if (power_ok and sess_ok) else "busy"
         self._settle(state)
         self.last_state = state
         self.last_ts = time.time()
         self.est_w = est
         self.gpu_total_w = round(sum(powers), 1)
         self.active_sessions = active
-        self.details = {"gpu_ok": gpu_ok, "cpu_ok": cpu_ok, "sess_ok": sess_ok,
+        self.details = {"gpu_ok": readings_ok, "cpu_ok": cpu_ok, "sess_ok": sess_ok,
+                        "power_ok": power_ok, "power_th": round(th, 1),
                         "gpu_error": gerr, "cpu_pct": cpu_pct, "gpu_count": len(gpus),
                         "gpus": [{"w": g.get("power_w"), "u": g.get("util_pct")} for g in gpus]}
         return {"state": state, "settled": self.state, "est_w": est,

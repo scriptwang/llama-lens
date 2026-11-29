@@ -13,9 +13,10 @@ DEFAULT_HOST_POWER: Dict[str, Any] = {
     "base_w": 40.0,        # 基础功耗（主板/内存/外设，不含 CPU/GPU）
     "cpu_idle_w": 45.0,    # CPU 空闲功耗
     "cpu_max_w": 135.0,    # CPU 满载功耗
-    "gpu_power_w": 25.0,   # 空闲判定：单卡功耗上限（W）
-    "gpu_util_pct": 10.0,  # 空闲判定：单卡利用率上限（%）
-    "cpu_pct": 5.0,        # 空闲判定：整机 CPU 上限（%）
+    "gpu_power_w": 25.0,   # 空闲判定兜底：单卡功耗上限（W，兜底线与无观测推荐用）
+    "gpu_util_pct": 10.0,  # 旧口径遗留：不再参与判定，仅供展示/兜底推算
+    "cpu_pct": 5.0,        # 旧口径遗留：不再参与判定（CPU 已入 est 模型）
+    "idle_power_w": 0.0,   # 空闲功率线 W：整机估算功耗低于此线 = 空闲。0=未设，按空载等效兜底
     "mac": "",
     "broadcast": "10.0.0.255",
     "actions_allowed": 0,  # 0=仅 log（安全默认）；1=允许 suspend/poweroff
@@ -23,7 +24,8 @@ DEFAULT_HOST_POWER: Dict[str, Any] = {
 
 # power_config 表允许的字段（API 白名单）
 HOST_POWER_FIELDS = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
-                     "gpu_power_w", "gpu_util_pct", "cpu_pct", "actions_allowed")
+                     "gpu_power_w", "gpu_util_pct", "cpu_pct", "idle_power_w",
+                     "actions_allowed")
 
 
 def normalize_cfg(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:

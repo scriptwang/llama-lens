@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS power_host_config (
   gpu_power_w REAL NOT NULL DEFAULT 25.0,
   gpu_util_pct REAL NOT NULL DEFAULT 10.0,
   cpu_pct REAL NOT NULL DEFAULT 5.0,
+  idle_power_w REAL NOT NULL DEFAULT 0,   -- 空闲功率线 W（0=未设，判定按功耗模型等效值兜底）。
+                                          -- 2026-11-29 判定简化：窗口内 + 整机估算功耗 < 此线 = 空闲
   actions_allowed INTEGER NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT ''
 );
@@ -105,7 +107,8 @@ RE_HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 # power_host_config 允许写入的字段（API 白名单）
 HOST_CFG_FIELDS = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
-                   "gpu_power_w", "gpu_util_pct", "cpu_pct", "actions_allowed", "note")
+                   "gpu_power_w", "gpu_util_pct", "cpu_pct", "idle_power_w",
+                   "actions_allowed", "note")
 
 
 def parse_hhmm(s: str) -> int:
@@ -175,6 +178,11 @@ class PowerStore:
             "PRAGMA table_info(power_reports)").fetchall()]
         if "summary" not in cols:
             self._conn.execute("ALTER TABLE power_reports ADD COLUMN summary TEXT")
+            self._conn.commit()
+        hcols = [r[1] for r in self._conn.execute(
+            "PRAGMA table_info(power_host_config)").fetchall()]
+        if "idle_power_w" not in hcols:
+            self._conn.execute("ALTER TABLE power_host_config ADD COLUMN idle_power_w REAL NOT NULL DEFAULT 0")
             self._conn.commit()
         if not self._conn.execute("SELECT 1 FROM power_policy WHERE id=1").fetchone():
             self._conn.execute("INSERT INTO power_policy(id) VALUES (1)")

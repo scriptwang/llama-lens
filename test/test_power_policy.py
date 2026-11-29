@@ -642,8 +642,8 @@ def test_scheduler_timezone_wiring(pstore):
     assert ps3.tz is None                                         # 坏名回退不炸
 
 
-def test_idle_start_detail_uses_per_gpu_wording(pstore, in_window):
-    """idle_start 用逐卡口径（2026-11-29：旧「GPU 合计」文案与逐卡判定错位，误导用户）。"""
+def test_idle_start_detail_uses_whole_machine_line(pstore, in_window):
+    """idle_start 主指标=整机估算 vs 空闲线（2026-11-29 定稿：与页面「估算功耗」同口径）。"""
     _set_policy(pstore, action="log", idle_minutes=600)
     m = _idle_metrics()
     m["gpus"] = [{"power_w": 17.8, "util_pct": 0.0}, {"power_w": 7.2, "util_pct": 0.0}]
@@ -653,19 +653,50 @@ def test_idle_start_detail_uses_per_gpu_wording(pstore, in_window):
     ps.detectors["ai"].idle_since = time.time() - 310
     asyncio.run(ps.tick_once())
     rows = [a for a in pstore.list_actions() if a["action"] == "idle_start"]
-    assert rows and "GPU 逐卡 17.8 / 7.2 W" in rows[0]["detail"]
-    assert "阈值逐卡 25" in rows[0]["detail"]
+    # est = 40 + (45+0.02*90) + 17.8 + 7.2 = 111.8；兜底线 = 40+45+25*2 = 135
+    assert rows and "整机估算 111.8 W < 空闲线 135.0 W" in rows[0]["detail"]
+    assert "GPU 合计 25.0 W" in rows[0]["detail"]
 
 
 def test_break_idle_detail_names_the_blocking_condition(pstore, in_window):
-    """负载恢复点名具体条件（2026-11-29 ai 事故：CPU 顶线，审计只有一句「负载恢复」）。"""
+    """负载恢复点名具体条件（整机线口径：CPU 真忙抬高 est 顶线，审计写明数字）。"""
     _set_policy(pstore, action="log", idle_minutes=600)
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
     asyncio.run(ps.tick_once())
     ps.detectors["ai"].idle_since = time.time() - 310
     asyncio.run(ps.tick_once())                       # idle_start 已写，段够长
-    mon.ssh_poller.metrics["cpu"] = {"usage_pct": 6.2}   # 仅 CPU 越线（ai 实况）
+    mon.ssh_poller.metrics["cpu"] = {"usage_pct": 100.0}   # CPU 满负荷 → est=40+135+20=195 顶线
     asyncio.run(ps.tick_once())
     brk = [a for a in pstore.list_actions() if a["action"] == "idle_break"]
-    assert brk and "CPU 6.2% 超阈值" in brk[-1]["detail"]
+    assert brk and "整机估算 195 W 达到/超过空闲线 110 W" in brk[-1]["detail"]
+
+
+# ----------------------------------------------------------------------
+# 空闲功率线推荐值（纯函数）
+# ----------------------------------------------------------------------
+def test_recommend_from_observed_samples():
+    """有凌晨观测：中位数 +25% 余量，向上取 5 的倍数。"""
+    from backend.power.api import recommend_idle_power
+    cfg = {"base_w": 40.0, "cpu_idle_w": 45.0, "gpu_power_w": 25.0, "gpu_count_hint": 2}
+    samples = [110.0] * 30 + [900.0] * 5          # 中位数 110，离群不拉偏
+    r = recommend_idle_power(cfg, samples)
+    assert r["observed_w"] == 110.0
+    assert r["recommend_w"] == 140.0              # 110*1.25=137.5 → 140
+    assert r["samples"] == 35
+    assert "中位数" in r["basis"]
+
+def test_recommend_fallback_without_samples():
+    """观测不足：按空载等效 base+cpu_idle+每卡阈值×卡数。"""
+    from backend.power.api import recommend_idle_power
+    cfg = {"base_w": 40.0, "cpu_idle_w": 45.0, "gpu_power_w": 25.0, "gpu_count_hint": 2}
+    r = recommend_idle_power(cfg, [100.0] * 5)
+    assert r["recommend_w"] == 135.0              # 40+45+2*25
+    assert r["observed_w"] is None
+    assert "空载等效" in r["basis"]
+
+def test_recommend_floor_40w():
+    from backend.power.api import recommend_idle_power
+    cfg = {"base_w": 5.0, "cpu_idle_w": 5.0, "gpu_power_w": 5.0, "gpu_count_hint": 0}
+    r = recommend_idle_power(cfg, [])
+    assert r["recommend_w"] >= 40.0

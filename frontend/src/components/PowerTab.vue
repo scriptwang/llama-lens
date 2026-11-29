@@ -14,37 +14,66 @@
                       :shortcuts="tShortcuts" @change="pickTCustom" />
       <span class="dim mono tb-range">{{ tRangeText }}</span>
     </div>
-    <!-- ============ 判定阈值与放行：策略动手的全部前提（2026-11-29 用户：关键参数找不到） ============ -->
+    <!-- ============ 判定与放行：一条整机空闲功率线 + 放行权（2026-11-29 定稿：只看整机估算功耗） ============ -->
     <section class="glass card">
       <details class="cfg" open>
-        <summary>主机级配置（空闲判定阈值 · WOL · 功耗模型）——「空闲」达标线就在这里</summary>
-        <div class="cfg-grid">
-          <label>GPU 空闲阈值 W（<b>逐卡</b>判定）<input type="number" step="1" min="0" v-model.number="cfg.gpu_power_w" /></label>
-          <label>GPU 空闲 util %<input type="number" step="1" min="0" v-model.number="cfg.gpu_util_pct" /></label>
-          <label>CPU 空闲 %<input type="number" step="1" min="0" v-model.number="cfg.cpu_pct" /></label>
-          <label>base W（整机底耗）<input type="number" step="1" min="0" v-model.number="cfg.base_w" /></label>
-          <label>CPU 空闲 W<input type="number" step="1" min="0" v-model.number="cfg.cpu_idle_w" /></label>
-          <label>CPU 满载 W<input type="number" step="1" min="0" v-model.number="cfg.cpu_max_w" /></label>
-          <label class="mac-label">WOL MAC
-            <span class="mac-row">
-              <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" />
-              <button class="btn sm" :disabled="macRefreshing"
-                      title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
-                      @click="refreshMac">{{ macRefreshing ? '探测中…' : '刷新 MAC' }}</button>
-            </span>
-          </label>
-          <label>WOL 广播地址<input type="text" class="mono" v-model="cfg.broadcast" /></label>
+        <summary>主机级配置 —— 空闲功率线与放行权，全在这里</summary>
+        <div class="cfg-groups">
+          <div class="cfg-g main">
+            <div class="cfg-g-t">整机空闲功率线 <em class="percard">GPU+CPU+外设合计</em></div>
+            <div class="flds">
+              <label class="fld"><span>空闲线</span>
+                <span class="stepper big"><button type="button" @click="stepCfg('idle_power_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.idle_power_w" /><button type="button" @click="stepCfg('idle_power_w', 5)">+</button></span><i>W</i></label>
+            </div>
+            <div class="rec" v-if="rec">
+              <b>{{ rec.observed_w != null ? `凌晨空闲实测中位 ${rec.observed_w} W` : '暂无凌晨实测' }} · 建议 <em>{{ rec.recommend_w }} W</em></b>
+              <button class="btn sm" :disabled="Number(cfg.idle_power_w) === Number(rec.recommend_w)"
+                      :title="rec.basis" @click="adoptRec">采纳</button>
+            </div>
+            <p class="rule dim">判定：窗口内 <b>估算功耗</b>（页面右上角那个数）连续 {{ policy.idle_minutes || '—' }} 分钟低于空闲线 → 执行动作。0 = 未设，按功耗模型空载等效兜底。</p>
+          </div>
+          <div class="cfg-g">
+            <div class="cfg-g-t">网络唤醒（WOL）</div>
+            <div class="flds">
+              <label class="fld wide"><span>MAC</span><input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" />
+                <button class="btn sm" :disabled="macRefreshing"
+                        title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
+                        @click="refreshMac">{{ macRefreshing ? '探测中…' : '探测 MAC' }}</button></label>
+              <label class="fld wide"><span>广播地址</span><input type="text" class="mono" v-model="cfg.broadcast" /><i></i></label>
+            </div>
+          </div>
         </div>
+        <details class="cfg-adv">
+          <summary>高级 —— 功耗模型与兜底参数（估算功耗怎么算出来的）</summary>
+          <div class="cfg-groups">
+            <div class="cfg-g">
+              <div class="cfg-g-t">功耗模型（估算功耗的构成）</div>
+              <div class="flds">
+                <label class="fld"><span>整机底耗</span>
+                  <span class="stepper"><button type="button" @click="stepCfg('base_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.base_w" /><button type="button" @click="stepCfg('base_w', 5)">+</button></span><i>W</i></label>
+                <label class="fld"><span>CPU 空闲</span>
+                  <span class="stepper"><button type="button" @click="stepCfg('cpu_idle_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.cpu_idle_w" /><button type="button" @click="stepCfg('cpu_idle_w', 5)">+</button></span><i>W</i></label>
+                <label class="fld"><span>CPU 满载</span>
+                  <span class="stepper"><button type="button" @click="stepCfg('cpu_max_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.cpu_max_w" /><button type="button" @click="stepCfg('cpu_max_w', 5)">+</button></span><i>W</i></label>
+              </div>
+            </div>
+            <div class="cfg-g">
+              <div class="cfg-g-t">兜底参数（无实测时推荐值用）</div>
+              <div class="flds">
+                <label class="fld"><span>GPU 每卡空载</span>
+                  <span class="stepper"><button type="button" @click="stepCfg('gpu_power_w', -1)">−</button><input type="number" step="1" min="0" v-model.number="cfg.gpu_power_w" /><button type="button" @click="stepCfg('gpu_power_w', 1)">+</button></span><i>W</i></label>
+              </div>
+            </div>
+          </div>
+        </details>
         <div class="cfg-foot">
           <label class="sw-row auth-sw">
-            <el-switch v-model="cfg.actions_allowed" size="large" />
-            <span class="s-txt">
-              <b>允许自动动作</b>
-              <em class="dim">{{ cfg.actions_allowed
-                ? '开着：窗口内达标会真的挂起 / 关机，下方手动按钮也可用'
-                : '关着：suspend / poweroff 自动降级为 log（只记审计），下方手动按钮同样不可用' }}</em>
-            </span>
+            <el-switch v-model="cfg.actions_allowed" />
+            <b class="sw-name">允许自动动作</b>
             <span class="sw-state" :class="{ ok: !!cfg.actions_allowed }">{{ cfg.actions_allowed ? '已放行' : '未放行' }}</span>
+            <em class="dim">{{ cfg.actions_allowed
+              ? '窗口内达标会真的挂起 / 关机，下方手动按钮同样放行'
+              : 'suspend / poweroff 只记审计（降级 log），手动按钮同样拦截' }}</em>
           </label>
           <div class="cfg-foot-btns">
             <span class="dirty-dot" v-if="cfgDirty">● 有改动未保存</span>
@@ -79,7 +108,7 @@
         <div class="hstate">
           <div class="hrow" v-if="h.details">
             <span class="dim">CPU</span><span class="mono">{{ fmtPct(h.details.cpu_pct) }}</span>
-            <!-- 逐卡口径（判定是逐卡的，合计数字只会误导）；旧快照无 gpus 时退回合计 -->
+            <!-- 每卡瓦数=观测信息；判定用整机估算，不用逐卡（旧口径已退役） -->
             <span class="dim">GPU <template v-if="h.details.gpus && h.details.gpus.length">每卡 {{ h.details.gpus.map(g => g.w != null ? Math.round(g.w * 10) / 10 : '?').join('/') }} W</template><template v-else>合计</template></span><span class="mono" v-if="!(h.details.gpus && h.details.gpus.length)">{{ h.gpu_total_w != null ? h.gpu_total_w + ' W' : '—' }}</span>
             <span class="dim">会话</span><span class="mono">{{ h.active_sessions ?? '—' }}</span>
           </div>
@@ -318,7 +347,8 @@
         </div>
 
         <p class="pf-note dim">
-          口径：窗口内连续空闲（CPU ≤ 阈值 且 各 GPU 功耗 &lt; 阈值，可选无真人会话）达到「连续空闲」时长即执行动作；
+          口径：窗口内连续空闲（<b>整机估算功耗 &lt; 空闲功率线</b>，可选无真人会话）达到「连续空闲」时长即执行动作；
+          估算功耗含 GPU+CPU+外设（就是实时卡片右上角那个数），判定数与显示数同一个数。
           未授权主机（未勾选「允许自动动作」）自动降级为 log。离开窗口或负载恢复会立即打断空闲累计。
           上面这张时间表<b>每台主机独立保存</b>：只改当前这台，不影响其他主机（从没保存过的主机按面板默认策略执行）。
           会不会真动手由每台主机各自的【允许自动动作】决定（在上方「主机级配置」里）。唯一的全局项是「夜间报告时刻」。
@@ -514,7 +544,8 @@ const h = reactive({
 })
 const cfg = reactive({
   base_w: 40, cpu_idle_w: 45, cpu_max_w: 135, gpu_power_w: 25,
-  gpu_util_pct: 10, cpu_pct: 5, mac: '', broadcast: '10.0.0.255', actions_allowed: false
+  gpu_util_pct: 10, cpu_pct: 5, idle_power_w: 0,
+  mac: '', broadcast: '10.0.0.255', actions_allowed: false
 })
 const policy = reactive({
   enabled: 0, window_start: '00:00', window_end: '09:00',
@@ -787,21 +818,34 @@ const verdict = computed(() => {
   return { key: 'armed', text: '生效中 · 现在会检测并按策略动手', why: `窗口内连续空闲 ≥ ${policy.idle_minutes} 分钟 → ${actionText(policy.action)}`, whenLabel: '预计执行', when: nextFireText.value }
 })
 
-// 空闲判定实时分解（数据=detector snapshot 的 details；条件与 idle.py 逐条对齐）
+// 空闲功率线生效值：后端 power_th 最权威（含兜底计算）；未取到时前端同式兜底
+const idleLineW = computed(() => {
+  const th = h.details && h.details.power_th
+  if (th != null) return Math.round(th * 10) / 10
+  const t = Number(cfg.idle_power_w) || 0
+  if (t > 0) return t
+  const n = (h.details && h.details.gpu_count) || 0
+  return Math.round(((Number(cfg.base_w) || 0) + (Number(cfg.cpu_idle_w) || 0)
+    + (Number(cfg.gpu_power_w) || 0) * Math.max(n, 1)) * 10) / 10
+})
+
+// 推荐值：后端读本机近 7 天凌晨实测算出，不是纸面表
+const rec = ref(null)
+async function loadRecommend() {
+  try { rec.value = await api.powerRecommend(props.hostId) } catch (e) { rec.value = null }
+}
+function adoptRec() {
+  if (rec.value) cfg.idle_power_w = Number(rec.value.recommend_w) || 0
+}
+
+// 空闲判定实时分解（2026-11-29 定稿口径：整机估算功耗 < 空闲线；判定数=页面「估算功耗」同一个数）
 const condBreak = computed(() => {
   const d = h.details || {}
-  if (d.gpu_ok === undefined && d.cpu_ok === undefined) return []
-  const gpus = d.gpus || []
+  if (d.power_ok === undefined) return []   // 旧后端无新字段：不显示，不给假条件
   const num = (v) => v == null ? '—' : Math.round(v * 10) / 10
-  const ws = gpus.map(g => g.w), us = gpus.map(g => g.u)
   const items = []
-  items.push({ k: 'gpuw', name: 'GPU 功率(逐卡)',
-    ok: gpus.length ? ws.every(v => v != null && v < Number(cfg.gpu_power_w)) : !!d.gpu_ok,
-    now: gpus.length ? ws.map(num).join(' / ') + ' W' : '无读数', th: '< ' + cfg.gpu_power_w + ' W' })
-  items.push({ k: 'gpuu', name: 'GPU util',
-    ok: gpus.length ? us.every(v => v != null && v <= Number(cfg.gpu_util_pct)) : !!d.gpu_ok,
-    now: gpus.length ? us.map(num).join(' / ') + ' %' : '无读数', th: '≤ ' + cfg.gpu_util_pct + ' %' })
-  items.push({ k: 'cpu', name: 'CPU', ok: !!d.cpu_ok, now: num(d.cpu_pct) + ' %', th: '< ' + cfg.cpu_pct + ' %' })
+  items.push({ k: 'est', name: '整机功耗(估算)', ok: !!d.power_ok,
+    now: num(h.est_w) + ' W', th: '< ' + num(d.power_th != null ? d.power_th : idleLineW.value) + ' W' })
   if (policy.check_sessions) items.push({ k: 'sess', name: '真人会话', ok: !!d.sess_ok, now: (h.active_sessions || 0) + ' 个', th: '0 个' })
   return items
 })
@@ -1016,23 +1060,20 @@ async function loadHistory() {
     const r = await api.powerHistory(props.hostId, params)
     tier.value = r.tier || ''
     const s = r.series || {}
-    // 阈值参考线（2026-11-29 用户「图上直接显示」）：GPU 合计线的对照 = 逐卡阈值 × 卡数；
-    // CPU % 线的对照 = cpu 阈值（这是昨晚 ai 卡住的那条线）
+    // 参考线（2026-11-29 定稿）：只画一条——整机空闲功率线，挂在「估算功耗」上：
+    // 判定就是估算功耗 vs 这条线，曲线在线下=空闲达标，一眼可读。旧逐卡/CPU% 两条线随旧口径退役。
     const refLine = (val, text) => ({
       silent: true, symbol: 'none', animation: false,
       lineStyle: { type: 'dashed', color: '#ff5b79', width: 1, opacity: .8 },
       label: { show: true, position: 'insideEndTop', fontSize: 10, color: '#ff5b79', formatter: text },
       data: [{ yAxis: val }]
     })
-    const nGpu = (h.details && h.details.gpu_count) || 0
-    const gpuTh = Number(cfg.gpu_power_w) || 0
-    const cpuTh = Number(cfg.cpu_pct) || 0
+    const lineW = idleLineW.value
     series.value = [
-      { name: '估算功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true },
-      { name: 'GPU 合计', ts: (s.gpu_power || {}).ts || [], values: (s.gpu_power || {}).values || [], color: '#00ff9d', step: true,
-        markLine: (nGpu && gpuTh) ? refLine(gpuTh * nGpu, `空闲对照：逐卡 ${gpuTh}W × ${nGpu} 卡`) : undefined },
-      { name: 'CPU %', ts: (s.cpu || {}).ts || [], values: (s.cpu || {}).values || [], color: '#ff9d00',
-        markLine: cpuTh ? refLine(cpuTh, `CPU 空闲阈值 ${cpuTh}%`) : undefined }
+      { name: '估算功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true,
+        markLine: lineW ? refLine(lineW, `空闲功率线 ${lineW} W`) : undefined },
+      { name: 'GPU 合计', ts: (s.gpu_power || {}).ts || [], values: (s.gpu_power || {}).values || [], color: '#00ff9d', step: true },
+      { name: 'CPU %', ts: (s.cpu || {}).ts || [], values: (s.cpu || {}).values || [], color: '#ff9d00' }
     ]
   } catch (e) {
     console.error('[power] 历史加载失败', props.hostId, e)
@@ -1053,10 +1094,16 @@ function normCfg(c) {
   return JSON.stringify({
     base_w: Number(c.base_w) || 0, cpu_idle_w: Number(c.cpu_idle_w) || 0, cpu_max_w: Number(c.cpu_max_w) || 0,
     gpu_power_w: Number(c.gpu_power_w) || 0, gpu_util_pct: Number(c.gpu_util_pct) || 0, cpu_pct: Number(c.cpu_pct) || 0,
+    idle_power_w: Number(c.idle_power_w) || 0,
     mac: String(c.mac || '').trim(), broadcast: String(c.broadcast || '').trim(), actions_allowed: !!c.actions_allowed
   })
 }
 const cfgDirty = computed(() => cfgSnap.value !== '' && normCfg(cfg) !== cfgSnap.value)
+// 自带步进按钮：原生 spinner 深色主题下粗糙难看，自己画两个 −/+ 保持整套控件同风格
+function stepCfg(key, d) {
+  const v = Math.round(((Number(cfg[key]) || 0) + d) * 100) / 100
+  cfg[key] = Math.max(0, v)
+}
 function applyCfg(c) {
   if (cfgDirty.value) return               // 正在编辑：服务端值不覆盖未保存改动
   // actions_allowed 在库里是 0/1，EP 开关认的是 true/false：不转换就会「实际已放行、开关显示成关」
@@ -1071,6 +1118,7 @@ function discardCfg() {
 // 换主机时清掉上一台的快照：未保存的编辑属于上一台，留着会把它的值串到新主机上
 watch(() => props.hostId, () => {
   savedSnap.value = ''; cfgSnap.value = ''; savedAt.value = ''
+  rec.value = null; loadRecommend()   // 推荐值是主机各自的观测，换机必须换
   // savedAt 必须一起清：不清的话换到另一台，「本机最后保存」显示的还是上一台的时间
 })
 
@@ -1299,7 +1347,8 @@ function stopPolling() {
 }
 
 async function load() {
-  await Promise.all([loadAll(), loadCfg(), loadHistory(), loadRange()])
+  // recommend 查 7 天历史库，只进页/换机时取一次，不进 15s 轮询
+  await Promise.all([loadAll(), loadCfg(), loadHistory(), loadRange(), loadRecommend()])
 }
 
 watch(() => props.active, (v) => {
@@ -1668,13 +1717,39 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .cfg { margin-top: 14px; border-top: 1px dashed var(--card-border); padding-top: 10px; }
 .cfg summary { font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none; }
 .cfg summary:hover { color: var(--cyan); }
-.cfg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px 16px; margin-top: 12px; }
-.cfg-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
-/* WOL MAC 行：输入框 + 【刷新 MAC】按钮并排，按钮不抢输入框宽度 */
-.mac-row { display: flex; gap: 6px; align-items: center; }
-.mac-row input { flex: 1; min-width: 0; }
-.mac-row .btn.sm { flex: none; padding: 4px 8px; font-size: 11px; }
-.cfg-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+/* 配置三分区（2026-11-29 用户：排版不整齐、原生输入丑）：组标题 + 行式字段，列宽固定 */
+.cfg-groups { display: flex; flex-wrap: wrap; gap: 10px 36px; margin-top: 12px; }
+.cfg-g { display: flex; flex-direction: column; gap: 8px; }
+.cfg-g-t { font-size: 11px; letter-spacing: 1px; color: var(--text-faint); }
+.cfg-g-t .percard { font-style: normal; color: var(--cyan); margin-left: 8px; font-size: 10px; border: 1px solid rgba(0, 229, 255, .3); border-radius: 4px; padding: 1px 6px; }
+/* 整机空闲线=唯一要懂的字段（2026-11-29 定稿）：加宽 stepper、带推荐值徽章 */
+.cfg-g.main { min-width: 300px; }
+.stepper.big input { width: 72px; font-size: 15px; padding: 7px 6px; }
+.stepper.big button { width: 30px; font-size: 16px; }
+.rec { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-dim); }
+.rec em { font-style: normal; color: var(--cyan); font-family: var(--mono, monospace); }
+.rec .btn.sm { padding: 3px 10px; font-size: 11px; }
+.rule { font-size: 11px; line-height: 1.6; margin: 2px 0 0; max-width: 460px; }
+.rule b { color: var(--text-dim); }
+.cfg-adv { margin-top: 14px; }
+.cfg-adv > summary { font-size: 11px; color: var(--text-faint); }
+.cfg-adv > summary:hover { color: var(--cyan); }
+.flds { display: flex; flex-direction: column; gap: 8px; }
+.fld { display: grid; grid-template-columns: 72px auto 14px; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+.fld.wide { grid-template-columns: 72px 200px 14px; }
+.fld > i { font-style: normal; color: var(--text-faint); font-size: 11px; }
+.stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--card-border); border-radius: 6px; overflow: hidden; background: rgba(10, 16, 26, .5); }
+.stepper button { width: 24px; border: none; background: transparent; color: var(--text-dim); font-size: 14px; line-height: 1; cursor: pointer; }
+.stepper button:hover { color: var(--cyan); background: rgba(0, 229, 255, .07); }
+.stepper input { border: none; background: transparent; text-align: right; font-family: var(--mono, monospace); font-size: 13px; color: var(--text); width: 52px; padding: 5px 4px; -moz-appearance: textfield; appearance: textfield; }
+.stepper input::-webkit-outer-spin-button, .stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.stepper input:focus { outline: none; background: rgba(0, 229, 255, .05); }
+.fld input[type="text"] { padding: 5px 8px; }
+.fld .btn.sm { grid-column: 2; justify-self: start; margin-top: -2px; padding: 4px 8px; font-size: 11px; }
+.cfg-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--card-border); flex-wrap: wrap; }
+.cfg-foot .auth-sw :deep(.el-switch) { transform: none; }   /* 巨大开关收敛：此处用小号 */
+.cfg-foot .sw-name { font-size: 13px; color: var(--text); }
+.cfg-foot .auth-sw em { font-size: 11px; }
 .cfg-foot-btns { display: flex; gap: 8px; align-items: center; }
 
 /* 报告 */

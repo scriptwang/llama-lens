@@ -6,6 +6,7 @@
 """
 import json
 import logging
+import math
 import time
 from datetime import datetime
 from typing import Any, Dict, Optional
@@ -30,7 +31,8 @@ MEMORY_MAX_WINDOW = 3600
 RAW_MAX_WINDOW = 604800
 
 _HOST_CFG_EDITABLE = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
-                      "gpu_power_w", "gpu_util_pct", "cpu_pct", "actions_allowed", "note")
+                      "gpu_power_w", "gpu_util_pct", "cpu_pct", "idle_power_w",
+                      "actions_allowed", "note")
 
 
 def _power(request: Request):
@@ -225,6 +227,68 @@ async def put_host_config(request: Request, mid: str,
     detail = "更新功耗配置: %s" % ", ".join(sorted(updates))
     pstore.record_action(mid, "config", detail)
     return _host_cfg_dict(pstore, mid)
+
+
+# ----------------------------------------------------------------------
+# 空闲功率线推荐值
+# ----------------------------------------------------------------------
+def recommend_idle_power(cfg: Dict[str, Any], samples: list) -> Dict[str, Any]:
+    """纯函数：由「近 7 日凌晨可信空闲时段（02:00–06:00）的整机估算功耗样本」推荐空闲功率线。
+    取中位数 +25% 余量、向上取 5 的倍数、下限 40 W。
+    样本不足（<20）退回功耗模型空载等效：base + cpu_idle + 每卡阈值×卡数。
+    样本口径与页面「估算功耗」同公式：判定线建议与用户看到的数字一致。"""
+    if len(samples) >= 20:
+        s = sorted(samples)
+        med = s[len(s) // 2]
+        rec = max(40.0, math.ceil(med * 1.25 / 5.0) * 5.0)
+        return {"recommend_w": rec, "observed_w": round(med, 1), "samples": len(s),
+                "basis": "近7日凌晨02:00–06:00实测整机功耗中位数 %.1f W，+25%% 余量" % med}
+    n_gpu = int(cfg.get("gpu_count_hint") or 1)
+    fallback = float(cfg["base_w"]) + float(cfg["cpu_idle_w"]) + float(cfg["gpu_power_w"]) * max(n_gpu, 1)
+    return {"recommend_w": max(40.0, round(fallback, 1)), "observed_w": None,
+            "samples": len(samples),
+            "basis": "凌晨实测样本不足（%d 个）：按功耗模型空载等效 底耗%.0f + CPU空载%.0f + %d卡×%.0f W 推算" % (
+                len(samples), float(cfg["base_w"]), float(cfg["cpu_idle_w"]), max(n_gpu, 1), float(cfg["gpu_power_w"]))}
+
+
+@router.get("/hosts/{mid}/recommend")
+async def host_recommend(request: Request, mid: str,
+                         user: str = Depends(get_current_user)):
+    """GET：空闲功率线推荐值（依据本机近 7 天真实观测，不是纸面表）。"""
+    mon = _monitor(request, mid)
+    pstore = _pstore(request)
+    cfg = _host_cfg_dict(pstore, mid)
+    hist = getattr(request.app.state, "history", None)
+    samples = []
+    if hist is not None:
+        now = int(time.time())
+        t0 = now - 7 * 86400
+        try:
+            # query_host 列序: ts, cpu, ...13 series..., gpu(JSON) → gpu idx 14, cpu idx 1
+            for row in hist.query_host(mid, t0, now):
+                hour = datetime.fromtimestamp(row[0]).hour
+                if not (2 <= hour < 6):
+                    continue
+                gpu_json = row[14]
+                if not gpu_json:
+                    continue
+                try:
+                    gj = json.loads(gpu_json)
+                except (TypeError, ValueError):
+                    continue
+                powers = [g.get("power") for g in (gj or {}).values()
+                          if isinstance(g, dict) and g.get("power") is not None]
+                if not powers:
+                    continue
+                est = estimate_w(row[1], powers, cfg)
+                if est is not None:
+                    samples.append(est)
+        except Exception as exc:  # history 库损坏/不可用不致命：退回模型推算
+            logging.getLogger(__name__).warning("recommend history read failed for %s: %s", mid, exc)
+    metrics = (getattr(getattr(mon, "ssh_poller", None), "metrics", None) or {})
+    cfg = dict(cfg)
+    cfg["gpu_count_hint"] = len(metrics.get("gpus") or [])
+    return recommend_idle_power(cfg, samples)
 
 
 # ----------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""空闲判定状态机（idlehub 口径：GPU 功耗/利用率 + CPU + 真人会话）。"""
+"""空闲判定状态机（2026-11-29 定稿口径：整机估算功耗 < 空闲功率线 + 真人会话；读数缺失保守 busy）。"""
 from backend.power.estimator import normalize_cfg
 from backend.power.idle import PowerDetector, gpu_error, is_monitor_peer
 
@@ -34,10 +34,11 @@ def test_busy_gpu_power_high():
     assert ev["state"] == "busy"  # power 不满足 < 25
 
 
-def test_busy_gpu_util_high():
+def test_gpu_util_high_but_power_low_is_idle():
+    # 新口径 util 不再参与判定：功率低（est 106.8 < 兜底线 110）即空闲
     d = PowerDetector("h", MON_PEERS)
     ev = d.evaluate(_metrics(gpus=[{"power_w": 20.0, "util_pct": 11.0}]), CFG, True)
-    assert ev["state"] == "busy"
+    assert ev["state"] == "idle"
 
 
 def test_busy_cpu_high():
@@ -85,11 +86,12 @@ def test_offline():
     assert ev["est_w"] is None
 
 
-def test_no_gpu_host_idle():
-    # 无 nvidia-smi（exit 127）→ GPU 条件视为满足
+def test_no_gpu_host_conservative_busy():
+    # 无 nvidia-smi（exit 127，pve/devbox）→ 无 GPU 读数，整机功耗无从核实 → 保守不判空闲
     d = PowerDetector("h", MON_PEERS)
     ev = d.evaluate(_metrics(gpus=[], gpu_exit=127), CFG, True)
-    assert ev["state"] == "idle"
+    assert ev["state"] == "busy"
+    assert ev["details"]["gpu_ok"] is False
 
 
 def test_gpu_driver_error_counts_busy():
@@ -100,17 +102,18 @@ def test_gpu_driver_error_counts_busy():
     assert d.evaluate(m, CFG, True)["state"] == "busy"
 
 
-def test_gpu_exit_zero_empty_list_ok():
+def test_gpu_exit_zero_empty_list_busy():
+    # exit 0 但空列表同样无读数 → 保守 busy
     d = PowerDetector("h", MON_PEERS)
     ev = d.evaluate(_metrics(gpus=[], gpu_exit=0), CFG, True)
-    assert ev["state"] == "idle"
+    assert ev["state"] == "busy"
 
 
 def test_gpu_exit_absent_no_assumption():
     d = PowerDetector("h", MON_PEERS)
     m = _metrics(gpus=[], gpu_exit=None)
     assert not gpu_error(m)
-    assert d.evaluate(m, CFG, True)["state"] == "idle"
+    assert d.evaluate(m, CFG, True)["state"] == "busy"  # 无读数不假设空闲
 
 
 def test_snapshot_and_reset():
