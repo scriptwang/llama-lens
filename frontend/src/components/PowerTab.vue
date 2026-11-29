@@ -14,34 +14,46 @@
                       :shortcuts="tShortcuts" @change="pickTCustom" />
       <span class="dim mono tb-range">{{ tRangeText }}</span>
     </div>
-    <!-- ============ 判定与放行：一条整机空闲功率线 + 放行权（2026-11-29 定稿：只看整机估算功耗） ============ -->
+    <!-- ============ 判定与放行：一条整机空闲功率线 + 放行权（2026-11-29 定稿；用户：横排、提示进?、去保存按钮） ============ -->
     <section class="glass card">
       <details class="cfg" open>
-        <summary>主机级配置 —— 空闲功率线与放行权，全在这里</summary>
-        <div class="cfg-groups">
-          <div class="cfg-g main">
-            <div class="cfg-g-t">整机空闲功率线 <em class="percard">GPU+CPU+外设合计</em></div>
-            <div class="flds">
-              <label class="fld"><span>空闲线</span>
-                <span class="stepper big"><button type="button" @click="stepCfg('idle_power_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.idle_power_w" /><button type="button" @click="stepCfg('idle_power_w', 5)">+</button></span><i>W</i></label>
-            </div>
-            <div class="rec" v-if="rec">
-              <b>{{ rec.observed_w != null ? `凌晨空闲实测中位 ${rec.observed_w} W` : '暂无凌晨实测' }} · 建议 <em>{{ rec.recommend_w }} W</em></b>
-              <button class="btn sm" :disabled="Number(cfg.idle_power_w) === Number(rec.recommend_w)"
-                      :title="rec.basis" @click="adoptRec">采纳</button>
-            </div>
-            <p class="rule dim">判定：窗口内 <b>估算功耗</b>（页面右上角那个数）连续 {{ policy.idle_minutes || '—' }} 分钟低于空闲线 → 执行动作。0 = 未设，按功耗模型空载等效兜底。</p>
+        <summary>主机级配置 —— 空闲功率线与放行权
+          <span class="cfg-saved dim" v-if="cfgSaving">保存中…</span>
+          <span class="cfg-saved dim" v-else-if="cfgSavedAt">已保存 {{ cfgSavedAt }}</span>
+        </summary>
+        <div class="cfg-row">
+          <div class="cfg-item">
+            <span class="lbl">整机空闲功率线
+              <el-tooltip effect="dark" placement="top"
+                :content="`判定：策略窗口内，整机估算功耗（GPU+CPU+外设合计，就是实时卡片右上角那个数）连续 ${policy.idle_minutes || '—'} 分钟低于这条线 = 空闲。CPU 真忙时估算自动抬高顶线。0 = 未设，按高级里的功耗模型空载等效兜底。`">
+                <span class="q">?</span>
+              </el-tooltip>
+            </span>
+            <span class="stepper big"><button type="button" @click="stepCfg('idle_power_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.idle_power_w" @change="scheduleCfgSave" /><button type="button" @click="stepCfg('idle_power_w', 5)">+</button></span><i>W</i>
+            <span class="rec" v-if="rec">实测中位 <em>{{ rec.observed_w != null ? rec.observed_w + ' W' : '—' }}</em> · 建议 <em>{{ rec.recommend_w }} W</em><button class="btn sm" :disabled="Number(cfg.idle_power_w) === Number(rec.recommend_w)" @click="adoptRec">采纳</button>
+              <el-tooltip effect="dark" placement="top" :content="rec.basis"><span class="q">?</span></el-tooltip>
+            </span>
           </div>
-          <div class="cfg-g">
-            <div class="cfg-g-t">网络唤醒（WOL）</div>
-            <div class="flds">
-              <label class="fld wide"><span>MAC</span><input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" />
-                <button class="btn sm" :disabled="macRefreshing"
-                        title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
-                        @click="refreshMac">{{ macRefreshing ? '探测中…' : '探测 MAC' }}</button></label>
-              <label class="fld wide"><span>广播地址</span><input type="text" class="mono" v-model="cfg.broadcast" /><i></i></label>
-            </div>
+          <div class="cfg-item">
+            <span class="lbl">MAC</span>
+            <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" @change="scheduleCfgSave" />
+            <button class="btn sm" :disabled="macRefreshing"
+                    title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
+                    @click="refreshMac">{{ macRefreshing ? '探测中…' : '探测 MAC' }}</button>
           </div>
+          <div class="cfg-item">
+            <span class="lbl">广播地址</span>
+            <input type="text" class="mono short" v-model="cfg.broadcast" @change="scheduleCfgSave" />
+          </div>
+          <label class="cfg-item sw">
+            <el-switch v-model="cfg.actions_allowed" @change="scheduleCfgSave" />
+            <span class="lbl">允许自动动作
+              <el-tooltip effect="dark" placement="top"
+                content="放行：窗口内达标会真的挂起 / 关机，手动按钮同样放行。未放行：suspend / poweroff 只记审计（自动降级 log），手动按钮同样拦截。">
+                <span class="q">?</span>
+              </el-tooltip>
+            </span>
+          </label>
         </div>
         <details class="cfg-adv">
           <summary>高级 —— 功耗模型与兜底参数（估算功耗怎么算出来的）</summary>
@@ -66,23 +78,6 @@
             </div>
           </div>
         </details>
-        <div class="cfg-foot">
-          <label class="sw-row auth-sw">
-            <el-switch v-model="cfg.actions_allowed" />
-            <b class="sw-name">允许自动动作</b>
-            <span class="sw-state" :class="{ ok: !!cfg.actions_allowed }">{{ cfg.actions_allowed ? '已放行' : '未放行' }}</span>
-            <em class="dim">{{ cfg.actions_allowed
-              ? '窗口内达标会真的挂起 / 关机，下方手动按钮同样放行'
-              : 'suspend / poweroff 只记审计（降级 log），手动按钮同样拦截' }}</em>
-          </label>
-          <div class="cfg-foot-btns">
-            <span class="dirty-dot" v-if="cfgDirty">● 有改动未保存</span>
-            <button class="btn" :disabled="!cfgDirty" @click="discardCfg">放弃修改</button>
-            <button class="btn" :class="{ primary: cfgDirty }" :disabled="cfgSaving || !cfgDirty" @click="saveCfg">
-              {{ cfgSaving ? '保存中…' : (cfgDirty ? '保存主机配置' : '已保存') }}
-            </button>
-          </div>
-        </div>
       </details>
     </section>
 
@@ -835,7 +830,9 @@ async function loadRecommend() {
   try { rec.value = await api.powerRecommend(props.hostId) } catch (e) { rec.value = null }
 }
 function adoptRec() {
-  if (rec.value) cfg.idle_power_w = Number(rec.value.recommend_w) || 0
+  if (!rec.value) return
+  cfg.idle_power_w = Number(rec.value.recommend_w) || 0
+  scheduleCfgSave()
 }
 
 // 空闲判定实时分解（2026-11-29 定稿口径：整机估算功耗 < 空闲线；判定数=页面「估算功耗」同一个数）
@@ -1103,6 +1100,16 @@ const cfgDirty = computed(() => cfgSnap.value !== '' && normCfg(cfg) !== cfgSnap
 function stepCfg(key, d) {
   const v = Math.round(((Number(cfg[key]) || 0) + d) * 100) / 100
   cfg[key] = Math.max(0, v)
+  scheduleCfgSave()                        // 步进=确认动作，直接落库（用户：去掉保存按钮）
+}
+// 自动保存（2026-11-29 用户「去掉按钮」）：控件确认（步进/开关/输入 blur）即 PUT，
+// 状态只在 summary 一行轻提示；保存失败仍 alert——放行/功率线这种配置不允许静默失败
+const cfgSavedAt = ref('')
+let cfgSaveTimer = null
+function scheduleCfgSave() {
+  if (!cfgSnap.value) return
+  clearTimeout(cfgSaveTimer)
+  cfgSaveTimer = setTimeout(() => { if (cfgDirty.value) saveCfg() }, 350)
 }
 function applyCfg(c) {
   if (cfgDirty.value) return               // 正在编辑：服务端值不覆盖未保存改动
@@ -1110,14 +1117,11 @@ function applyCfg(c) {
   Object.assign(cfg, { ...c, actions_allowed: !!c.actions_allowed })
   cfgSnap.value = normCfg(cfg)
 }
-function discardCfg() {
-  if (!cfgSnap.value) return
-  Object.assign(cfg, JSON.parse(cfgSnap.value))
-}
 
 // 换主机时清掉上一台的快照：未保存的编辑属于上一台，留着会把它的值串到新主机上
 watch(() => props.hostId, () => {
   savedSnap.value = ''; cfgSnap.value = ''; savedAt.value = ''
+  cfgSavedAt.value = ''; clearTimeout(cfgSaveTimer)
   rec.value = null; loadRecommend()   // 推荐值是主机各自的观测，换机必须换
   // savedAt 必须一起清：不清的话换到另一台，「本机最后保存」显示的还是上一台的时间
 })
@@ -1143,6 +1147,7 @@ async function saveCfg() {
     // 与 savePolicy 同款坑：cfgDirty 为真时 applyCfg 的守卫会挡掉快照更新，
     // 保存成功后必须用服务端回传值直接立新基线，脏点才会熄
     cfgSnap.value = normCfg(r)
+    cfgSavedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     await loadCfg()
   } catch (e) { alert('主机配置保存失败：' + e.message) } finally { cfgSaving.value = false }
 }
@@ -1203,7 +1208,7 @@ async function wake() {
 
 const macRefreshing = ref(false)
 async function refreshMac() {
-  if (cfgDirty.value) { alert('有未保存的配置改动——先保存或放弃，再刷新 MAC，免得互相踩'); return }
+  if (cfgDirty.value || cfgSaving.value) { clearTimeout(cfgSaveTimer); alert('配置有未保存改动——等自动保存落库后再刷新 MAC，免得两边互相覆盖'); return }
   macRefreshing.value = true
   try {
     const r = await api.powerMacRefresh(props.hostId)
@@ -1721,16 +1726,21 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .cfg-groups { display: flex; flex-wrap: wrap; gap: 10px 36px; margin-top: 12px; }
 .cfg-g { display: flex; flex-direction: column; gap: 8px; }
 .cfg-g-t { font-size: 11px; letter-spacing: 1px; color: var(--text-faint); }
-.cfg-g-t .percard { font-style: normal; color: var(--cyan); margin-left: 8px; font-size: 10px; border: 1px solid rgba(0, 229, 255, .3); border-radius: 4px; padding: 1px 6px; }
-/* 整机空闲线=唯一要懂的字段（2026-11-29 定稿）：加宽 stepper、带推荐值徽章 */
-.cfg-g.main { min-width: 300px; }
-.stepper.big input { width: 72px; font-size: 15px; padding: 7px 6px; }
+/* 配置横排一行（2026-11-29 用户：横着排版、提示词进 tip、去掉保存按钮→改动即自动落库） */
+.cfg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; margin-top: 12px; }
+.cfg-item { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+.cfg-item .lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.cfg-item input.mono { width: 190px; padding: 5px 8px; border: 1px solid var(--card-border); border-radius: 6px; background: rgba(10, 16, 26, .5); color: var(--text); font-size: 12px; }
+.cfg-item input.mono.short { width: 120px; }
+.cfg-item.sw .lbl { font-size: 13px; color: var(--text); }
+.q { display: inline-flex; width: 15px; height: 15px; border-radius: 50%; border: 1px solid var(--card-border); color: var(--text-faint); font-size: 10px; align-items: center; justify-content: center; cursor: help; flex: none; }
+.q:hover { color: var(--cyan); border-color: var(--cyan); }
+.cfg-saved { margin-left: 10px; font-size: 11px; }
+.stepper.big input { width: 64px; font-size: 15px; padding: 7px 6px; }
 .stepper.big button { width: 30px; font-size: 16px; }
-.rec { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-dim); }
+.rec { font-size: 11px; color: var(--text-faint); display: inline-flex; align-items: center; gap: 7px; }
 .rec em { font-style: normal; color: var(--cyan); font-family: var(--mono, monospace); }
 .rec .btn.sm { padding: 3px 10px; font-size: 11px; }
-.rule { font-size: 11px; line-height: 1.6; margin: 2px 0 0; max-width: 460px; }
-.rule b { color: var(--text-dim); }
 .cfg-adv { margin-top: 14px; }
 .cfg-adv > summary { font-size: 11px; color: var(--text-faint); }
 .cfg-adv > summary:hover { color: var(--cyan); }
@@ -1746,11 +1756,6 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .stepper input:focus { outline: none; background: rgba(0, 229, 255, .05); }
 .fld input[type="text"] { padding: 5px 8px; }
 .fld .btn.sm { grid-column: 2; justify-self: start; margin-top: -2px; padding: 4px 8px; font-size: 11px; }
-.cfg-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--card-border); flex-wrap: wrap; }
-.cfg-foot .auth-sw :deep(.el-switch) { transform: none; }   /* 巨大开关收敛：此处用小号 */
-.cfg-foot .sw-name { font-size: 13px; color: var(--text); }
-.cfg-foot .auth-sw em { font-size: 11px; }
-.cfg-foot-btns { display: flex; gap: 8px; align-items: center; }
 
 /* 报告 */
 /* 功耗分析：时间区间快捷档（与历史趋势同款控件语言）+ 自定义 datetimerange */
