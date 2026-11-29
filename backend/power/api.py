@@ -548,8 +548,8 @@ async def host_action(request: Request, mid: str,
                       user: str = Depends(get_current_user)):
     """手动 suspend/poweroff：跳过检测窗口与空闲累计，但复用同一条授权与审计路径。
 
-    授权沿用主机级 actions_allowed（未在【主机级配置】勾选"允许自动动作"的主机，
-    手动也拒绝）——否则这道安全底线就多了个"点一下就能关机"的绕过口子。
+    闸门只有策略启用开关（2026-11-29 用户定稿：一个参数、一个开关）；
+    actions_allowed 预授权已从判定与手动路径下线。
     """
     _monitor(request, mid)  # 未知主机 → 404
     body = await request.json()
@@ -559,8 +559,6 @@ async def host_action(request: Request, mid: str,
     ps = _power(request)
     try:
         await ps.manual_action(mid, action)
-    except PermissionError as e:
-        raise HTTPException(status_code=403, detail=str(e))
     except KeyError:
         raise HTTPException(status_code=404, detail="unknown host: %s" % mid)
     except (ValueError, RuntimeError) as e:

@@ -342,14 +342,13 @@ def test_mac_refresh_unreachable_502(client):
 # ----------------------------------------------------------------------
 # 手动挂起 / 关机（功耗页按钮）
 # ----------------------------------------------------------------------
-def test_manual_suspend_endpoint_requires_authorization(client):
-    """未勾选【允许自动动作】→ 403，且绝不执行 systemctl。"""
+def test_manual_suspend_endpoint_no_legacy_gate(client):
+    """2026-11-29 定稿：actions_allowed 闸门已删——默认配置的主机手动挂起也直接执行。"""
     r = client.post("/api/power/hosts/ai/action", json={"action": "suspend"})
-    assert r.status_code == 403
-    assert "允许自动动作" in r.json()["detail"]
+    assert r.status_code == 200
     mon, pstore = client._test_power
-    assert mon.ssh.commands == []
-    assert pstore.list_actions() == []
+    assert mon.ssh.commands == ["systemctl suspend"]
+    assert pstore.list_actions()[0]["action"] == "action_suspend"
 
 
 def test_manual_suspend_endpoint_executes_and_audits(client):

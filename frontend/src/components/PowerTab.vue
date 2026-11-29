@@ -14,18 +14,18 @@
                       :shortcuts="tShortcuts" @change="pickTCustom" />
       <span class="dim mono tb-range">{{ tRangeText }}</span>
     </div>
-    <!-- ============ 判定与放行：一条整机空闲功率线 + 放行权（2026-11-29 定稿；用户：横排、提示进?、去保存按钮） ============ -->
+    <!-- ============ 主机配置：就一个数据——基础功耗（2026-11-29 用户定稿：一个参数、一条曲线、一个开关） ============ -->
     <section class="glass card">
       <details class="cfg" open>
-        <summary>主机级配置 —— 空闲功率线与放行权
+        <summary>主机级配置 —— 基础功耗
           <span class="cfg-saved dim" v-if="cfgSaving">保存中…</span>
           <span class="cfg-saved dim" v-else-if="cfgSavedAt">已保存 {{ cfgSavedAt }}</span>
         </summary>
         <div class="cfg-row">
           <div class="cfg-item">
-            <span class="lbl">整机空闲功率线
+            <span class="lbl">基础功耗
               <el-tooltip effect="dark" placement="top"
-                :content="`判定：策略窗口内，整机估算功耗（GPU+CPU+外设合计，就是实时卡片右上角那个数）连续 ${policy.idle_minutes || '—'} 分钟低于这条线 = 空闲。CPU 真忙时估算自动抬高顶线。0 = 未设，按高级里的功耗模型空载等效兜底。`">
+                :content="`判定：整机实际功耗（GPU+CPU+外设，实时卡片右上角那个数）连续 ${policy.idle_minutes || '—'} 分钟低于这条线 = 空闲 → 按策略挂起/关机；高于它 = 负载恢复，空闲累计立即打断。建议值取本机凌晨实测中位 +25%。0 = 未设，按空载默认兜底。`">
                 <span class="q">?</span>
               </el-tooltip>
             </span>
@@ -45,39 +45,7 @@
             <span class="lbl">广播地址</span>
             <input type="text" class="mono short" v-model="cfg.broadcast" @change="scheduleCfgSave" />
           </div>
-          <label class="cfg-item sw">
-            <el-switch v-model="cfg.actions_allowed" @change="scheduleCfgSave" />
-            <span class="lbl">允许自动动作
-              <el-tooltip effect="dark" placement="top"
-                content="放行：窗口内达标会真的挂起 / 关机，手动按钮同样放行。未放行：suspend / poweroff 只记审计（自动降级 log），手动按钮同样拦截。">
-                <span class="q">?</span>
-              </el-tooltip>
-            </span>
-          </label>
         </div>
-        <details class="cfg-adv">
-          <summary>高级 —— 功耗模型与兜底参数（估算功耗怎么算出来的）</summary>
-          <div class="cfg-groups">
-            <div class="cfg-g">
-              <div class="cfg-g-t">功耗模型（估算功耗的构成）</div>
-              <div class="flds">
-                <label class="fld"><span>整机底耗</span>
-                  <span class="stepper"><button type="button" @click="stepCfg('base_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.base_w" /><button type="button" @click="stepCfg('base_w', 5)">+</button></span><i>W</i></label>
-                <label class="fld"><span>CPU 空闲</span>
-                  <span class="stepper"><button type="button" @click="stepCfg('cpu_idle_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.cpu_idle_w" /><button type="button" @click="stepCfg('cpu_idle_w', 5)">+</button></span><i>W</i></label>
-                <label class="fld"><span>CPU 满载</span>
-                  <span class="stepper"><button type="button" @click="stepCfg('cpu_max_w', -5)">−</button><input type="number" step="5" min="0" v-model.number="cfg.cpu_max_w" /><button type="button" @click="stepCfg('cpu_max_w', 5)">+</button></span><i>W</i></label>
-              </div>
-            </div>
-            <div class="cfg-g">
-              <div class="cfg-g-t">兜底参数（无实测时推荐值用）</div>
-              <div class="flds">
-                <label class="fld"><span>GPU 每卡空载</span>
-                  <span class="stepper"><button type="button" @click="stepCfg('gpu_power_w', -1)">−</button><input type="number" step="1" min="0" v-model.number="cfg.gpu_power_w" /><button type="button" @click="stepCfg('gpu_power_w', 1)">+</button></span><i>W</i></label>
-              </div>
-            </div>
-          </div>
-        </details>
       </details>
     </section>
 
@@ -269,7 +237,7 @@
         </div>
 
         <div class="pgroup">
-          <div class="pg-head"><b>2 · 达标后做什么</b><em class="dim">真动手还要主机级【允许自动动作】放行</em></div>
+          <div class="pg-head"><b>2 · 达标后做什么</b><em class="dim">上面开关打开就会执行</em></div>
           <div class="pg-body">
             <label>空闲动作
               <el-select v-model="policy.action" style="width: 100%">
@@ -278,12 +246,7 @@
                 <el-option label="关机 poweroff" value="poweroff" />
               </el-select>
             </label>
-            <div class="auth-line" :class="cfg.actions_allowed ? 'ok' : 'no'">
-              <b>{{ cfg.actions_allowed ? '✓ 本机允许自动动作' : '✕ 本机未允许自动动作' }}</b>
-              <em>{{ cfg.actions_allowed
-                ? '达标会真的 ' + actionText(policy.action) + '（恢复用 WOL / 电源键）'
-                : '达标只写审计（自动降级 log）。要真动手，去上方【主机级配置】勾选「允许自动动作」' }}</em>
-            </div>
+            <p class="dim pg-what">选「挂起 / 关机」后：策略开着 + 在窗口 + 功耗低于基础功耗满时长 → 真的挂起/关机（恢复用 WOL / 电源键）。</p>
           </div>
         </div>
       </div>
@@ -303,16 +266,16 @@
         </span>
         <div class="manual-btns">
           <button class="btn warn-btn" :class="{ busy: actBusy === 'suspend' }"
-                  :disabled="actBusy !== '' || !canManualAction || h.state === 'offline'"
+                  :disabled="actBusy !== '' || h.state === 'offline'"
                   :title="actBusy === 'suspend' ? '挂起指令已发出，正在盯下线…'
-                          : canManualAction ? '立即挂起本机（suspend，内存态保留，WOL/电源键恢复）' : suspendDisabledTip"
+                          : '立即挂起本机（suspend，内存态保留，WOL/电源键恢复）'"
                   @click="manualAction('suspend')">
             <span v-if="actBusy === 'suspend'" class="spin"></span>{{ actBusy === 'suspend' ? '挂起中…' : '⏸ 立即挂起' }}
           </button>
           <button class="btn danger" :class="{ busy: actBusy === 'poweroff' }"
-                  :disabled="actBusy !== '' || !canManualAction || h.state === 'offline'"
+                  :disabled="actBusy !== '' || h.state === 'offline'"
                   :title="actBusy === 'poweroff' ? '关机指令已发出，正在盯下线…'
-                          : canManualAction ? '立即关机（poweroff，比挂起重，只能 WOL/电源键恢复）' : suspendDisabledTip"
+                          : '立即关机（poweroff，比挂起重，只能 WOL/电源键恢复）'"
                   @click="manualAction('poweroff')">
             <span v-if="actBusy === 'poweroff'" class="spin"></span>{{ actBusy === 'poweroff' ? '关机中…' : '⏻ 立即关机' }}
           </button>
@@ -343,8 +306,7 @@
 
         <p class="pf-note dim">
           口径：窗口内连续空闲（<b>整机估算功耗 &lt; 空闲功率线</b>，可选无真人会话）达到「连续空闲」时长即执行动作；
-          估算功耗含 GPU+CPU+外设（就是实时卡片右上角那个数），判定数与显示数同一个数。
-          未授权主机（未勾选「允许自动动作」）自动降级为 log。离开窗口或负载恢复会立即打断空闲累计。
+          估算功耗含 GPU+CPU+外设（就是实时卡片右上角那个数），判定数与显示数同一个数。离开窗口或负载恢复会立即打断空闲累计。
           上面这张时间表<b>每台主机独立保存</b>：只改当前这台，不影响其他主机（从没保存过的主机按面板默认策略执行）。
           会不会真动手由每台主机各自的【允许自动动作】决定（在上方「主机级配置」里）。唯一的全局项是「夜间报告时刻」。
         </p>
@@ -540,7 +502,7 @@ const h = reactive({
 const cfg = reactive({
   base_w: 40, cpu_idle_w: 45, cpu_max_w: 135, gpu_power_w: 25,
   gpu_util_pct: 10, cpu_pct: 5, idle_power_w: 0,
-  mac: '', broadcast: '10.0.0.255', actions_allowed: false
+  mac: '', broadcast: '10.0.0.255'
 })
 const policy = reactive({
   enabled: 0, window_start: '00:00', window_end: '09:00',
@@ -756,12 +718,6 @@ const windowInvalid = computed(() => {
   return ''
 })
 
-const canManualAction = computed(() => !!cfg.actions_allowed)
-const suspendDisabledTip = computed(() => {
-  if (!cfg.actions_allowed) return '该主机未勾选【允许自动动作】，手动挂起/关机同样被拦截（先在下方勾选并保存）'
-  if (h.state === 'offline') return '主机已离线，无需挂起（要恢复用 WOL 唤醒）'
-  return ''
-})
 
 // 一张卡只给一个结论：会不会动手 / 为什么 / 下一次是什么时候。颜色分档：
 // armed=会真动手 · wait=已启用但当前不在窗口 · tooth=在窗口但不动手 · off=停用（全灰） · bad=参数非法（永不生效）
@@ -785,7 +741,7 @@ function winEnter() {
 }
 
 const nextFire = computed(() => {
-  if (!policy.enabled || !inWinNow.value || !cfg.actions_allowed || policy.action === 'log') return ''
+  if (!policy.enabled || !inWinNow.value || policy.action === 'log') return ''
   if (!h.idle_since) return ''
   const left = policy.idle_minutes * 60 - (h.idle_sec || 0)
   if (left <= 0) return '条件已满足（下一个 tick 执行）'
@@ -806,9 +762,6 @@ const verdict = computed(() => {
   }
   if (policy.action === 'log') {
     return { key: 'tooth', text: '在窗口 · 但只记录，不动手', why: `空闲动作设为「仅记录 log」：连续空闲满 ${policy.idle_minutes} 分只写审计日志`, whenLabel: '动作', when: '仅记录，不动手' }
-  }
-  if (!cfg.actions_allowed) {
-    return { key: 'tooth', text: '在窗口 · 但本机不放行自动动作', why: `本机未勾选【允许自动动作】：连续空闲满 ${policy.idle_minutes} 分只写审计（自动降级 log）`, whenLabel: '放行', when: '去上方【主机级配置】勾选' }
   }
   return { key: 'armed', text: '生效中 · 现在会检测并按策略动手', why: `窗口内连续空闲 ≥ ${policy.idle_minutes} 分钟 → ${actionText(policy.action)}`, whenLabel: '预计执行', when: nextFireText.value }
 })
@@ -851,14 +804,14 @@ const condBreak = computed(() => {
 function cellClass(hour) {
   if (!hourOn(hour)) return ''
   if (!policy.enabled || windowInvalid.value) return 'off'
-  if (policy.action === 'log' || !cfg.actions_allowed) return 'tooth'
+  if (policy.action === 'log') return 'tooth'
   return inWinNow.value ? 'on' : 'wait'
 }
 
 const legend = computed(() => {
   const base = [{ k: 'no', t: '不检测（空闲累计清零）' }]
   if (windowInvalid.value || !policy.enabled) return [{ k: 'off', t: '窗口时段（策略已停用 → 不会动手）' }, ...base]
-  if (policy.action === 'log' || !cfg.actions_allowed) return [{ k: 'tooth', t: '窗口内（只记录，不动手）' }, ...base]
+  if (policy.action === 'log') return [{ k: 'tooth', t: '窗口内（只记录，不动手）' }, ...base]
   const head = [{ k: 'on', t: '会检测并按策略动手' }]
   if (!inWinNow.value) head.push({ k: 'wait', t: '窗口时段（当前时刻不在窗口内）' })
   return [...head, ...base]
@@ -1067,10 +1020,8 @@ async function loadHistory() {
     })
     const lineW = idleLineW.value
     series.value = [
-      { name: '估算功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true,
-        markLine: lineW ? refLine(lineW, `空闲功率线 ${lineW} W`) : undefined },
-      { name: 'GPU 合计', ts: (s.gpu_power || {}).ts || [], values: (s.gpu_power || {}).values || [], color: '#00ff9d', step: true },
-      { name: 'CPU %', ts: (s.cpu || {}).ts || [], values: (s.cpu || {}).values || [], color: '#ff9d00' }
+      { name: '整机功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true,
+        markLine: lineW ? refLine(lineW, `基础功耗 ${lineW} W`) : undefined }
     ]
   } catch (e) {
     console.error('[power] 历史加载失败', props.hostId, e)
@@ -1092,7 +1043,7 @@ function normCfg(c) {
     base_w: Number(c.base_w) || 0, cpu_idle_w: Number(c.cpu_idle_w) || 0, cpu_max_w: Number(c.cpu_max_w) || 0,
     gpu_power_w: Number(c.gpu_power_w) || 0, gpu_util_pct: Number(c.gpu_util_pct) || 0, cpu_pct: Number(c.cpu_pct) || 0,
     idle_power_w: Number(c.idle_power_w) || 0,
-    mac: String(c.mac || '').trim(), broadcast: String(c.broadcast || '').trim(), actions_allowed: !!c.actions_allowed
+    mac: String(c.mac || '').trim(), broadcast: String(c.broadcast || '').trim()
   })
 }
 const cfgDirty = computed(() => cfgSnap.value !== '' && normCfg(cfg) !== cfgSnap.value)
@@ -1113,8 +1064,7 @@ function scheduleCfgSave() {
 }
 function applyCfg(c) {
   if (cfgDirty.value) return               // 正在编辑：服务端值不覆盖未保存改动
-  // actions_allowed 在库里是 0/1，EP 开关认的是 true/false：不转换就会「实际已放行、开关显示成关」
-  Object.assign(cfg, { ...c, actions_allowed: !!c.actions_allowed })
+  Object.assign(cfg, c)
   cfgSnap.value = normCfg(cfg)
 }
 
@@ -1667,15 +1617,8 @@ onBeforeUnmount(() => {
 .pg-body .s-txt, .cfg-foot .s-txt { display: flex; flex-direction: column; gap: 2px; max-width: 620px; }
 .pg-body .s-txt b, .cfg-foot .s-txt b { font-size: 13px; color: var(--text); }
 .pg-body .s-txt em, .cfg-foot .s-txt em { font-style: normal; font-size: 11px; line-height: 1.5; }
-.auth-line { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 7px; border: 1px solid var(--card-border); }
-.auth-line b { font-size: 12px; }
-.auth-line em { font-style: normal; font-size: 11px; line-height: 1.6; color: var(--text-dim); }
-.auth-line.ok { border-color: rgba(0, 255, 157, 0.3); background: rgba(0, 255, 157, 0.06); }
-.auth-line.ok b { color: var(--green); }
-.auth-line.no { border-color: rgba(255, 197, 61, 0.35); background: rgba(255, 197, 61, 0.06); }
-.auth-line.no b { color: var(--amber); }
 .presets { margin-bottom: 0; }
-/* 授权状态胶囊：把「有没有放行自动动作」写成可读结论，而不是一个 13px 的原生勾 */
+.pg-what { font-size: 11px; line-height: 1.6; margin: 8px 0 0; }
 .sw-state { flex: none; font-size: 11px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--card-border); color: var(--text-faint); }
 .sw-state.ok { color: var(--green); border-color: rgba(0, 255, 157, 0.35); background: rgba(0, 255, 157, 0.08); }
 input[type='number'], input[type='text'] {
@@ -1722,10 +1665,6 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .cfg { margin-top: 14px; border-top: 1px dashed var(--card-border); padding-top: 10px; }
 .cfg summary { font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none; }
 .cfg summary:hover { color: var(--cyan); }
-/* 配置三分区（2026-11-29 用户：排版不整齐、原生输入丑）：组标题 + 行式字段，列宽固定 */
-.cfg-groups { display: flex; flex-wrap: wrap; gap: 10px 36px; margin-top: 12px; }
-.cfg-g { display: flex; flex-direction: column; gap: 8px; }
-.cfg-g-t { font-size: 11px; letter-spacing: 1px; color: var(--text-faint); }
 /* 配置横排一行（2026-11-29 用户：横着排版、提示词进 tip、去掉保存按钮→改动即自动落库） */
 .cfg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; margin-top: 12px; }
 .cfg-item { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
@@ -1741,21 +1680,12 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .rec { font-size: 11px; color: var(--text-faint); display: inline-flex; align-items: center; gap: 7px; }
 .rec em { font-style: normal; color: var(--cyan); font-family: var(--mono, monospace); }
 .rec .btn.sm { padding: 3px 10px; font-size: 11px; }
-.cfg-adv { margin-top: 14px; }
-.cfg-adv > summary { font-size: 11px; color: var(--text-faint); }
-.cfg-adv > summary:hover { color: var(--cyan); }
-.flds { display: flex; flex-direction: column; gap: 8px; }
-.fld { display: grid; grid-template-columns: 72px auto 14px; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
-.fld.wide { grid-template-columns: 72px 200px 14px; }
-.fld > i { font-style: normal; color: var(--text-faint); font-size: 11px; }
 .stepper { display: inline-flex; align-items: stretch; border: 1px solid var(--card-border); border-radius: 6px; overflow: hidden; background: rgba(10, 16, 26, .5); }
 .stepper button { width: 24px; border: none; background: transparent; color: var(--text-dim); font-size: 14px; line-height: 1; cursor: pointer; }
 .stepper button:hover { color: var(--cyan); background: rgba(0, 229, 255, .07); }
 .stepper input { border: none; background: transparent; text-align: right; font-family: var(--mono, monospace); font-size: 13px; color: var(--text); width: 52px; padding: 5px 4px; -moz-appearance: textfield; appearance: textfield; }
 .stepper input::-webkit-outer-spin-button, .stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .stepper input:focus { outline: none; background: rgba(0, 229, 255, .05); }
-.fld input[type="text"] { padding: 5px 8px; }
-.fld .btn.sm { grid-column: 2; justify-self: start; margin-top: -2px; padding: 4px 8px; font-size: 11px; }
 
 /* 报告 */
 /* 功耗分析：时间区间快捷档（与历史趋势同款控件语言）+ 自定义 datetimerange */

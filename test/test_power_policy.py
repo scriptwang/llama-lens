@@ -117,17 +117,18 @@ def test_idle_start_logged_once_after_spell_delay(pstore, in_window):
     assert len(pstore.list_actions()) == 1
 
 
-def test_suspend_downgraded_when_not_authorized(pstore, in_window):
-    _set_policy(pstore, action="suspend")
+def test_suspend_executes_without_legacy_gate(pstore, in_window):
+    """2026-11-29 定稿：actions_allowed 闸门已删。策略开+达标 → 直接 suspend，无降级。"""
+    _set_policy(pstore, action="suspend")   # 主机 config 默认 actions_allowed=0，不再影响
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
     asyncio.run(ps.tick_once())  # 建立 detector + idle_since
     ps.detectors["ai"].idle_since = time.time() - 70
     asyncio.run(ps.tick_once())
     acts = pstore.list_actions()
-    assert acts[0]["action"] == "action_log"  # 未授权 → 降级 log
-    assert "降级" in acts[0]["detail"]
-    assert mon.ssh.commands == []  # 不发 systemctl
+    assert acts[0]["action"] == "action_suspend"
+    assert "降级" not in acts[0]["detail"]
+    assert any("suspend" in c for c in mon.ssh.commands)
 
 
 def test_suspend_executed_when_authorized(pstore, in_window):
@@ -410,15 +411,13 @@ def test_report_backfill_when_minute_missed(pstore, monkeypatch):
 
 # ---------------- 手动动作（功耗页「立即挂起/关机」按钮，2026-11-08）----------------
 
-def test_manual_action_blocked_without_actions_allowed(pstore, in_window):
-    """未授权主机手动挂起也被拒：不给 actions_allowed 这道底线留绕过后门。"""
+def test_manual_action_no_legacy_gate(pstore, in_window):
+    """手动按钮不再被 actions_allowed 拦：人按下按钮就是授权本身。"""
     _set_policy(pstore, action="suspend")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
-    with pytest.raises(PermissionError):
-        asyncio.run(ps.manual_action("ai", "suspend"))
-    assert mon.ssh.commands == []
-    assert pstore.list_actions() == []
+    asyncio.run(ps.manual_action("ai", "suspend"))
+    assert any("suspend" in c for c in mon.ssh.commands)
 
 
 def test_manual_action_ignores_window_and_idle_accumulation(pstore, monkeypatch):

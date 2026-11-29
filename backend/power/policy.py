@@ -2,8 +2,8 @@
 
 - 不重复 SSH 采集：直接读各主机 SshPoller.metrics 共享输出；
 - 策略窗口内判定空闲并累计空闲时长，满足连续空闲 ≥ idle_minutes
-  时执行 log / suspend / poweroff（该主机 actions_allowed=0 时
-  自动降级为 log + 事件，防误挂起的安全底线）；
+  时执行 log / suspend / poweroff。2026-11-29 用户定稿：actions_allowed 预授权闸门已删，
+  策略启用开关是唯一闸门（误挂起的防线=空闲判定+窗口，不是第二道开关）；
 - asyncio 单任务调度（20s tick）。tick 异常只记 last_error + 日志，
   任务绝不死亡（idlehub 教训：裸 except: pass 曾致调度静默死亡）；
 - report_at 起自动生成夜间报告（窗口 D-1 21:00 → D 09:30；当天错过
@@ -294,8 +294,8 @@ class PowerScheduler:
     async def manual_action(self, mid: str, action: str) -> str:
         """UI 手动挂起/关机：跳过检测窗口与空闲累计，复用同一条执行+审计路径。
 
-        授权模型不另开一套：主机未开 actions_allowed 时手动动作同样拒绝——
-        否则【允许自动动作】这道安全底线就多了个绕过口子（手动点一下就能关机）。
+        2026-11-29 用户定稿：开关只有一个（策略启用），不再设第二道 actions_allowed
+        预授权闸门——人按下按钮就是授权本身。
         """
         mon = self.registry.monitors.get(mid)
         if mon is None:
@@ -303,9 +303,6 @@ class PowerScheduler:
         if action not in ("suspend", "poweroff"):
             raise ValueError("action 必须是 suspend/poweroff")
         hcfg = self._host_cfg(mid)
-        if not hcfg.get("actions_allowed"):
-            raise PermissionError(
-                "%s 未开启【允许自动动作】，手动挂起/关机同样被拦截" % mid)
         ok = await self._do_action(mid, mon, hcfg, self.pstore.get_host_policy(mid),
                                    self.detectors.get(mid), 0.0,
                                    force_action=action, manual=True)
@@ -324,9 +321,6 @@ class PowerScheduler:
                          manual: bool = False) -> bool:
         action = force_action or policy["action"]
         note = "（手动触发）" if manual else ""
-        if action in ("suspend", "poweroff") and not hcfg.get("actions_allowed"):
-            action = "log"
-            note += "（actions_allowed 未开启，已自动降级为 log）"
         dur_h = idle_sec / 3600.0
 
         if action == "log":
