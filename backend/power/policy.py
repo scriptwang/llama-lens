@@ -233,7 +233,7 @@ class PowerScheduler:
 
         if state != "idle":
             if d.idle_since:
-                self._break_idle(mid, d, now, "负载恢复")
+                self._break_idle(mid, d, now, "负载恢复（%s）" % self._busy_why(d))
             return
 
         # 空闲
@@ -244,9 +244,12 @@ class PowerScheduler:
         idle_sec = now - d.idle_since
         if not d.idle_start_logged and idle_sec >= SPELL_LOG_DELAY_S:
             d.idle_start_logged = True
-            detail = ("空闲开始（连续 %.0f 分钟，CPU %s%%，GPU 合计 %.1f W，估算 %.1f W）" % (
-                idle_sec / 60.0, self._fmt(d.details.get("cpu_pct")),
-                ev["gpu_total_w"] or 0.0, ev["est_w"] or 0.0))
+            # 逐卡口径（2026-11-29 用户：「GPU 合计」与逐卡判定口径错位，误导）
+            gpus = d.details.get("gpus") or []
+            gtxt = " / ".join("%.1f" % g["w"] if g.get("w") is not None else "?" for g in gpus) or "无读数"
+            detail = ("空闲开始（连续 %.0f 分钟，CPU %s%%（阈值 %s%%），GPU 逐卡 %s W（阈值逐卡 %s W），估算 %.1f W）" % (
+                idle_sec / 60.0, self._fmt(d.details.get("cpu_pct")), self._fmt(hcfg.get("cpu_pct")),
+                gtxt, self._fmt(hcfg.get("gpu_power_w")), ev["est_w"] or 0.0))
             self._emit(mid, "info", "power_idle_start", detail)
             self.pstore.record_action(mid, "idle_start", detail)
 
@@ -254,6 +257,19 @@ class PowerScheduler:
             await self._do_action(mid, mon, hcfg, policy, d, idle_sec)
             d.idle_since = now  # 动作后可再次触发（与 idlehub 一致）
             d.idle_start_logged = False
+
+    @staticmethod
+    def _busy_why(d) -> str:
+        """空闲被打断时点名具体条件（审计里一句「负载恢复」不够用）。"""
+        det = getattr(d, "details", None) or {}
+        parts = []
+        if not det.get("gpu_ok"):
+            parts.append("GPU 超阈值")
+        if not det.get("cpu_ok"):
+            parts.append("CPU %s%% 超阈值" % PowerScheduler._fmt(det.get("cpu_pct")))
+        if not det.get("sess_ok"):
+            parts.append("有真人会话")
+        return "; ".join(parts) or "指标恢复"
 
     def _break_idle(self, mid: str, d: PowerDetector, now: float, reason: str) -> None:
         """结束一段空闲累计：立即清零，但短空闲段不留审计/事件。

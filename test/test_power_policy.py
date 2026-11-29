@@ -640,3 +640,32 @@ def test_scheduler_timezone_wiring(pstore):
     assert ps2.tz is None
     ps3 = PowerScheduler(FakeRegistry({}), pstore, None, timezone="Bad/Zone")
     assert ps3.tz is None                                         # 坏名回退不炸
+
+
+def test_idle_start_detail_uses_per_gpu_wording(pstore, in_window):
+    """idle_start 用逐卡口径（2026-11-29：旧「GPU 合计」文案与逐卡判定错位，误导用户）。"""
+    _set_policy(pstore, action="log", idle_minutes=600)
+    m = _idle_metrics()
+    m["gpus"] = [{"power_w": 17.8, "util_pct": 0.0}, {"power_w": 7.2, "util_pct": 0.0}]
+    mon = FakeMon("ai", "AI主机", m)
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+    asyncio.run(ps.tick_once())
+    ps.detectors["ai"].idle_since = time.time() - 310
+    asyncio.run(ps.tick_once())
+    rows = [a for a in pstore.list_actions() if a["action"] == "idle_start"]
+    assert rows and "GPU 逐卡 17.8 / 7.2 W" in rows[0]["detail"]
+    assert "阈值逐卡 25" in rows[0]["detail"]
+
+
+def test_break_idle_detail_names_the_blocking_condition(pstore, in_window):
+    """负载恢复点名具体条件（2026-11-29 ai 事故：CPU 顶线，审计只有一句「负载恢复」）。"""
+    _set_policy(pstore, action="log", idle_minutes=600)
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+    asyncio.run(ps.tick_once())
+    ps.detectors["ai"].idle_since = time.time() - 310
+    asyncio.run(ps.tick_once())                       # idle_start 已写，段够长
+    mon.ssh_poller.metrics["cpu"] = {"usage_pct": 6.2}   # 仅 CPU 越线（ai 实况）
+    asyncio.run(ps.tick_once())
+    brk = [a for a in pstore.list_actions() if a["action"] == "idle_break"]
+    assert brk and "CPU 6.2% 超阈值" in brk[-1]["detail"]

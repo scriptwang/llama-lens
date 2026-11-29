@@ -145,7 +145,8 @@ class PowerDetector:
         self.gpu_total_w = round(sum(powers), 1)
         self.active_sessions = active
         self.details = {"gpu_ok": gpu_ok, "cpu_ok": cpu_ok, "sess_ok": sess_ok,
-                        "gpu_error": gerr, "cpu_pct": cpu_pct, "gpu_count": len(gpus)}
+                        "gpu_error": gerr, "cpu_pct": cpu_pct, "gpu_count": len(gpus),
+                        "gpus": [{"w": g.get("power_w"), "u": g.get("util_pct")} for g in gpus]}
         return {"state": state, "settled": self.state, "est_w": est,
                 "gpu_total_w": round(sum(powers), 1),
                 "active_sessions": active, "details": self.details}

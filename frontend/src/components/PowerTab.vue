@@ -14,6 +14,49 @@
                       :shortcuts="tShortcuts" @change="pickTCustom" />
       <span class="dim mono tb-range">{{ tRangeText }}</span>
     </div>
+    <!-- ============ 判定阈值与放行：策略动手的全部前提（2026-11-29 用户：关键参数找不到） ============ -->
+    <section class="glass card">
+      <details class="cfg" open>
+        <summary>主机级配置（空闲判定阈值 · WOL · 功耗模型）——「空闲」达标线就在这里</summary>
+        <div class="cfg-grid">
+          <label>GPU 空闲阈值 W（<b>逐卡</b>判定）<input type="number" step="1" min="0" v-model.number="cfg.gpu_power_w" /></label>
+          <label>GPU 空闲 util %<input type="number" step="1" min="0" v-model.number="cfg.gpu_util_pct" /></label>
+          <label>CPU 空闲 %<input type="number" step="1" min="0" v-model.number="cfg.cpu_pct" /></label>
+          <label>base W（整机底耗）<input type="number" step="1" min="0" v-model.number="cfg.base_w" /></label>
+          <label>CPU 空闲 W<input type="number" step="1" min="0" v-model.number="cfg.cpu_idle_w" /></label>
+          <label>CPU 满载 W<input type="number" step="1" min="0" v-model.number="cfg.cpu_max_w" /></label>
+          <label class="mac-label">WOL MAC
+            <span class="mac-row">
+              <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" />
+              <button class="btn sm" :disabled="macRefreshing"
+                      title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
+                      @click="refreshMac">{{ macRefreshing ? '探测中…' : '刷新 MAC' }}</button>
+            </span>
+          </label>
+          <label>WOL 广播地址<input type="text" class="mono" v-model="cfg.broadcast" /></label>
+        </div>
+        <div class="cfg-foot">
+          <label class="sw-row auth-sw">
+            <el-switch v-model="cfg.actions_allowed" size="large" />
+            <span class="s-txt">
+              <b>允许自动动作</b>
+              <em class="dim">{{ cfg.actions_allowed
+                ? '开着：窗口内达标会真的挂起 / 关机，下方手动按钮也可用'
+                : '关着：suspend / poweroff 自动降级为 log（只记审计），下方手动按钮同样不可用' }}</em>
+            </span>
+            <span class="sw-state" :class="{ ok: !!cfg.actions_allowed }">{{ cfg.actions_allowed ? '已放行' : '未放行' }}</span>
+          </label>
+          <div class="cfg-foot-btns">
+            <span class="dirty-dot" v-if="cfgDirty">● 有改动未保存</span>
+            <button class="btn" :disabled="!cfgDirty" @click="discardCfg">放弃修改</button>
+            <button class="btn" :class="{ primary: cfgDirty }" :disabled="cfgSaving || !cfgDirty" @click="saveCfg">
+              {{ cfgSaving ? '保存中…' : (cfgDirty ? '保存主机配置' : '已保存') }}
+            </button>
+          </div>
+        </div>
+      </details>
+    </section>
+
     <!-- ============ 本机实时功耗 + 趋势 ============ -->
     <section class="glass card">
       <div class="card-head">
@@ -36,7 +79,8 @@
         <div class="hstate">
           <div class="hrow" v-if="h.details">
             <span class="dim">CPU</span><span class="mono">{{ fmtPct(h.details.cpu_pct) }}</span>
-            <span class="dim">GPU 合计</span><span class="mono">{{ h.gpu_total_w != null ? h.gpu_total_w + ' W' : '—' }}</span>
+            <!-- 逐卡口径（判定是逐卡的，合计数字只会误导）；旧快照无 gpus 时退回合计 -->
+            <span class="dim">GPU <template v-if="h.details.gpus && h.details.gpus.length">每卡 {{ h.details.gpus.map(g => g.w != null ? Math.round(g.w * 10) / 10 : '?').join('/') }} W</template><template v-else>合计</template></span><span class="mono" v-if="!(h.details.gpus && h.details.gpus.length)">{{ h.gpu_total_w != null ? h.gpu_total_w + ' W' : '—' }}</span>
             <span class="dim">会话</span><span class="mono">{{ h.active_sessions ?? '—' }}</span>
           </div>
           <div class="cond" v-if="h.details">
@@ -81,47 +125,6 @@
           <TrendChart title="功耗趋势" unit="W" :series="series" :span="win" :height="chartH" />
         </div>
       </div>
-
-      <!-- 主机级配置 -->
-      <details class="cfg">
-        <summary>主机级配置（WOL 与功耗模型参数）</summary>
-        <div class="cfg-grid">
-          <label>base W（整机底耗）<input type="number" step="1" min="0" v-model.number="cfg.base_w" /></label>
-          <label>CPU 空闲 W<input type="number" step="1" min="0" v-model.number="cfg.cpu_idle_w" /></label>
-          <label>CPU 满载 W<input type="number" step="1" min="0" v-model.number="cfg.cpu_max_w" /></label>
-          <label>GPU 空闲阈值 W<input type="number" step="1" min="0" v-model.number="cfg.gpu_power_w" /></label>
-          <label>GPU 空闲 util %<input type="number" step="1" min="0" v-model.number="cfg.gpu_util_pct" /></label>
-          <label>CPU 空闲 %<input type="number" step="1" min="0" v-model.number="cfg.cpu_pct" /></label>
-          <label class="mac-label">WOL MAC
-            <span class="mac-row">
-              <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" />
-              <button class="btn sm" :disabled="macRefreshing"
-                      title="SSH 读默认路由网卡的真实 MAC 并落库（主机须在线）。换网卡后旧 MAC 格式合法但发不出去，这里实测纠正"
-                      @click="refreshMac">{{ macRefreshing ? '探测中…' : '刷新 MAC' }}</button>
-            </span>
-          </label>
-          <label>WOL 广播地址<input type="text" class="mono" v-model="cfg.broadcast" /></label>
-        </div>
-        <div class="cfg-foot">
-          <label class="sw-row auth-sw">
-            <el-switch v-model="cfg.actions_allowed" size="large" />
-            <span class="s-txt">
-              <b>允许自动动作</b>
-              <em class="dim">{{ cfg.actions_allowed
-                ? '开着：窗口内达标会真的挂起 / 关机，下方手动按钮也可用'
-                : '关着：suspend / poweroff 自动降级为 log（只记审计），下方手动按钮同样不可用' }}</em>
-            </span>
-            <span class="sw-state" :class="{ ok: !!cfg.actions_allowed }">{{ cfg.actions_allowed ? '已放行' : '未放行' }}</span>
-          </label>
-          <div class="cfg-foot-btns">
-            <span class="dirty-dot" v-if="cfgDirty">● 有改动未保存</span>
-            <button class="btn" :disabled="!cfgDirty" @click="discardCfg">放弃修改</button>
-            <button class="btn" :class="{ primary: cfgDirty }" :disabled="cfgSaving || !cfgDirty" @click="saveCfg">
-              {{ cfgSaving ? '保存中…' : (cfgDirty ? '保存主机配置' : '已保存') }}
-            </button>
-          </div>
-        </div>
-      </details>
     </section>
 
     <!-- ============ 空闲策略：先回答"现在到底会不会动手"，再谈参数 ============ -->
@@ -149,6 +152,14 @@
           <span class="v-k">{{ verdict.whenLabel }}</span>
           <b class="mono">{{ verdict.when }}</b>
         </div>
+      </div>
+
+      <!-- 空闲判定实时分解（2026-11-29 用户「哪里看出来是空闲」）：每个条件 ✓/✗ + 当前值 vs 阈值，一眼看到谁卡住 -->
+      <div class="v-cond" v-if="condBreak.length">
+        <span class="vc-lead dim">「空闲」实时判定</span>
+        <span v-for="c in condBreak" :key="c.k" class="vc" :class="c.ok ? 'pass' : 'fail'">
+          <b>{{ c.name }}</b><i class="mono">{{ c.now }}</i><em>阈值 {{ c.th }}</em><s>{{ c.ok ? '✓' : '✗' }}</s>
+        </span>
       </div>
 
       <!-- 总开关：它决定整张卡有没有颜色，所以最大、离标题最近、绝不跟着变灰 -->
@@ -776,6 +787,25 @@ const verdict = computed(() => {
   return { key: 'armed', text: '生效中 · 现在会检测并按策略动手', why: `窗口内连续空闲 ≥ ${policy.idle_minutes} 分钟 → ${actionText(policy.action)}`, whenLabel: '预计执行', when: nextFireText.value }
 })
 
+// 空闲判定实时分解（数据=detector snapshot 的 details；条件与 idle.py 逐条对齐）
+const condBreak = computed(() => {
+  const d = h.details || {}
+  if (d.gpu_ok === undefined && d.cpu_ok === undefined) return []
+  const gpus = d.gpus || []
+  const num = (v) => v == null ? '—' : Math.round(v * 10) / 10
+  const ws = gpus.map(g => g.w), us = gpus.map(g => g.u)
+  const items = []
+  items.push({ k: 'gpuw', name: 'GPU 功率(逐卡)',
+    ok: gpus.length ? ws.every(v => v != null && v < Number(cfg.gpu_power_w)) : !!d.gpu_ok,
+    now: gpus.length ? ws.map(num).join(' / ') + ' W' : '无读数', th: '< ' + cfg.gpu_power_w + ' W' })
+  items.push({ k: 'gpuu', name: 'GPU util',
+    ok: gpus.length ? us.every(v => v != null && v <= Number(cfg.gpu_util_pct)) : !!d.gpu_ok,
+    now: gpus.length ? us.map(num).join(' / ') + ' %' : '无读数', th: '≤ ' + cfg.gpu_util_pct + ' %' })
+  items.push({ k: 'cpu', name: 'CPU', ok: !!d.cpu_ok, now: num(d.cpu_pct) + ' %', th: '< ' + cfg.cpu_pct + ' %' })
+  if (policy.check_sessions) items.push({ k: 'sess', name: '真人会话', ok: !!d.sess_ok, now: (h.active_sessions || 0) + ' 个', th: '0 个' })
+  return items
+})
+
 // 时间表格子颜色 = 这一小时会不会真动手；停用就一律灰，绝不给"看起来像开着"的颜色
 function cellClass(hour) {
   if (!hourOn(hour)) return ''
@@ -986,10 +1016,23 @@ async function loadHistory() {
     const r = await api.powerHistory(props.hostId, params)
     tier.value = r.tier || ''
     const s = r.series || {}
+    // 阈值参考线（2026-11-29 用户「图上直接显示」）：GPU 合计线的对照 = 逐卡阈值 × 卡数；
+    // CPU % 线的对照 = cpu 阈值（这是昨晚 ai 卡住的那条线）
+    const refLine = (val, text) => ({
+      silent: true, symbol: 'none', animation: false,
+      lineStyle: { type: 'dashed', color: '#ff5b79', width: 1, opacity: .8 },
+      label: { show: true, position: 'insideEndTop', fontSize: 10, color: '#ff5b79', formatter: text },
+      data: [{ yAxis: val }]
+    })
+    const nGpu = (h.details && h.details.gpu_count) || 0
+    const gpuTh = Number(cfg.gpu_power_w) || 0
+    const cpuTh = Number(cfg.cpu_pct) || 0
     series.value = [
       { name: '估算功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true },
-      { name: 'GPU 合计', ts: (s.gpu_power || {}).ts || [], values: (s.gpu_power || {}).values || [], color: '#00ff9d', step: true },
-      { name: 'CPU %', ts: (s.cpu || {}).ts || [], values: (s.cpu || {}).values || [], color: '#ff9d00' }
+      { name: 'GPU 合计', ts: (s.gpu_power || {}).ts || [], values: (s.gpu_power || {}).values || [], color: '#00ff9d', step: true,
+        markLine: (nGpu && gpuTh) ? refLine(gpuTh * nGpu, `空闲对照：逐卡 ${gpuTh}W × ${nGpu} 卡`) : undefined },
+      { name: 'CPU %', ts: (s.cpu || {}).ts || [], values: (s.cpu || {}).values || [], color: '#ff9d00',
+        markLine: cpuTh ? refLine(cpuTh, `CPU 空闲阈值 ${cpuTh}%`) : undefined }
     ]
   } catch (e) {
     console.error('[power] 历史加载失败', props.hostId, e)
@@ -1373,6 +1416,18 @@ onBeforeUnmount(() => {
 .tb-range { margin-left: auto; font-size: 11px; }
 
 /* 判决条：整张卡的颜色由它决定（生效有色 / 停用全灰） */
+/* 空闲判定实时分解：一类一色（绿=达标 红=卡住），不出彩虹盘 */
+.v-cond { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 4px; }
+.vc-lead { font-size: 11px; letter-spacing: 1px; flex: none; }
+.vc { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--line, rgba(120,140,160,.25)); border-radius: 6px; padding: 3px 9px; font-size: 11px; }
+.vc b { font-weight: 600; color: var(--text); }
+.vc i { font-style: normal; color: var(--text); }
+.vc em { font-style: normal; color: var(--text-dim); }
+.vc s { text-decoration: none; font-weight: 700; }
+.vc.pass { border-color: rgba(0, 255, 157, .35); }
+.vc.pass s { color: #00ff9d; }
+.vc.fail { border-color: rgba(255, 91, 121, .55); background: rgba(255, 91, 121, .07); }
+.vc.fail s { color: #ff5b79; }
 .verdict {
   display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 11px 14px;
   border: 1px solid var(--card-border); border-radius: 9px; background: var(--inset-bg);
