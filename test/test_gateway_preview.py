@@ -642,8 +642,8 @@ def test_is_tool_round_predicate():
     assert gwr._is_tool_round('{"finish":"stop","chunks":2}') is False        # 无 finish=tool_calls
     assert gwr._is_tool_round('data: raw…') is False                          # 兜底原文保留
     assert gwr._is_tool_round('') is False and gwr._is_tool_round(None) is False
-    # 混轮（既调工具又有正文）保留
-    assert gwr._is_tool_round('{"content":"先说一句","finish":"tool_calls"}') is False
+    # 混轮（开场白+工具调用）同样跳：收尾是 tool_calls 就不是最终答（2026-11-29 口径修正）
+    assert gwr._is_tool_round('{"content":"先说一句","finish":"tool_calls"}') is True
 
 
 def test_record_skips_tool_round_row_but_counts_usage():
@@ -664,6 +664,10 @@ def test_record_skips_tool_round_row_but_counts_usage():
     assert enq == {"req": 0, "usage": 1, "spans": 0}          # 行/链跳过，usage 照记
     gwr._record(*args, req_preview="问2", resp_preview='{"stream":1,"content":"答","finish":"stop"}')
     assert enq["req"] == 1 and enq["usage"] == 2              # 正常轮照常存
+    # 带开场白的工具轮（DSH 实况）：行照跳，usage 照记
+    gwr._record(*args, req_preview="问3",
+                resp_preview='{"stream":1,"content":"查给你：","finish":"tool_calls","chunks":440}')
+    assert enq["req"] == 1 and enq["usage"] == 3
     # 错误行绝不吞（status!=200 或有 error 保留）
     enq2 = {"req": 0}
     class _W2(_W):

@@ -637,16 +637,17 @@ def _resp_preview(raw: bytes) -> str:
 
 
 def _is_tool_round(resp_preview):
-    """纯工具调用轮（finish=tool_calls 且无正文 content）= agent 中间态：
-    不进审计行/链路（2026-11-28 定稿——列表是问答审计，中间态是噪音）。
-    判定只看新格式存的 finish/content；旧格式行/错误行/含正文混轮一律保留。"""
+    """工具调用轮（finish=tool_calls）= agent 中间态，不进审计行/链路。
+    2026-11-29 口径修正：开场白不改变轮次性质——模型常先说一句再调工具（DSH 实况），
+    「正文为空才跳」形同虚设，中间态全数落行；以收尾判定：finish=tool_calls 即跳。
+    旧格式行（无 finish）/错误行保留；最终答轮 finish=stop，不受影响。"""
     if not resp_preview or not resp_preview.startswith("{"):
         return False
     try:
         d = json.loads(resp_preview)
     except Exception:
         return False
-    return d.get("finish") == "tool_calls" and not d.get("content")
+    return d.get("finish") == "tool_calls"
 
 
 def _record(gw, writer, request_id, key_row, request, model, target_host, served_by,
