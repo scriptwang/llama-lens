@@ -34,7 +34,7 @@
               <el-tooltip effect="dark" placement="top" :content="rec.basis"><span class="q">?</span></el-tooltip>
             </span>
           </div>
-          <div class="cfg-item grow">
+          <div class="cfg-item">
             <span class="lbl">MAC</span>
             <input type="text" class="mono" placeholder="自动探测（留空）" v-model="cfg.mac" @change="scheduleCfgSave" />
             <button class="btn sm" :disabled="macRefreshing"
@@ -1666,15 +1666,11 @@ input:focus { outline: none; border-color: var(--card-border-hover); }
 .cfg summary { font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none; }
 .cfg summary:hover { color: var(--cyan); }
 /* 配置横排一行（2026-11-29 用户：横着排版、提示词进 tip、去掉保存按钮→改动即自动落库） */
-.cfg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px; margin-top: 12px; }
-.cfg-item { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
-/* 一行摊满：MAC/广播两列吃掉剩余宽度，输入框撑到列边——右缘与卡片对齐，不再堆左 */
-.cfg-item.grow { flex: 1 1 240px; }
-.cfg-item.grow input.mono { flex: 1; width: auto; min-width: 140px; }
-.cfg-item.grow input.mono.short { flex: 0 0 auto; width: 150px; }
+.cfg-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px 32px; margin-top: 12px; }
+.cfg-item { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
 .cfg-item .lbl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.cfg-item input.mono { width: 190px; padding: 5px 8px; border: 1px solid var(--card-border); border-radius: 6px; background: rgba(10, 16, 26, .5); color: var(--text); font-size: 12px; }
-.cfg-item input.mono.short { width: 120px; }
+/* 三个输入框：定宽、列均分，不拉长任何框（2026-11-29 用户定稿） */
+.cfg-item input.mono { width: 190px; flex: 0 0 auto; padding: 5px 8px; border: 1px solid var(--card-border); border-radius: 6px; background: rgba(10, 16, 26, .5); color: var(--text); font-size: 12px; }
 .cfg-item.sw .lbl { font-size: 13px; color: var(--text); }
 .q { display: inline-flex; width: 15px; height: 15px; border-radius: 50%; border: 1px solid var(--card-border); color: var(--text-faint); font-size: 10px; align-items: center; justify-content: center; cursor: help; flex: none; }
 .q:hover { color: var(--cyan); border-color: var(--cyan); }
