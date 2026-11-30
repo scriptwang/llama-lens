@@ -876,17 +876,15 @@ const TIPS = {
   return rows
 })
 const idleLineW = computed(() => {
+  // 表单优先：三格填全就用表单实时算（改值线立刻跟，不等轮询）；没填全才退回后端权威值
+  let sum = 0, full = true
+  for (const r of idleRows.value) { if (r.w == null) { full = false; break } sum += r.w * r.count }
+  if (full) return Math.round(sum * 10) / 10
   const th = h.details && h.details.power_th
-  if (th != null) return Math.round(th / IDLE_MARGIN * 10) / 10    // 后端权威值反推
-  let sum = 0
-  for (const r of idleRows.value) { if (r.w == null) return null; sum += r.w * r.count }
-  return Math.round(sum * 10) / 10
+  return th != null ? Math.round(th / IDLE_MARGIN * 10) / 10 : null
 })
-const idleThW = computed(() => {
-  const th = h.details && h.details.power_th
-  if (th != null) return Math.round(th * 10) / 10
-  return idleLineW.value == null ? null : Math.round(idleLineW.value * IDLE_MARGIN * 10) / 10
-})
+const idleThW = computed(() =>
+  idleLineW.value == null ? null : Math.round(idleLineW.value * IDLE_MARGIN * 10) / 10)
 
 // 自动探测：读得到的填进输入框（落库由自动保存完成），读不到的在原位挂红提示。
 // scope：某字段按钮只写入该字段的读数；'all' = 保留位。后端一次 SSH 同时测 GPU/CPU，省往返；顺带读数不在本格显示也不落库。
@@ -1150,6 +1148,23 @@ async function loadAll() {
   loadTl()
 }
 
+// 参考线（2026-11-29 定稿）：只画一条——整机空闲功率线，挂在「估算功耗」上：
+// 判定就是估算功耗 vs 这条线，曲线在线下=空闲达标，一眼可读。旧逐卡/CPU% 两条线随旧口径退役。
+function refLine(val, text) {
+  return {
+    silent: true, symbol: 'none', animation: false,
+    lineStyle: { type: 'dashed', color: '#ff5b79', width: 1, opacity: .8 },
+    label: { show: true, position: 'insideEndTop', fontSize: 10, color: '#ff5b79', formatter: text },
+    data: [{ yAxis: val }]
+  }
+}
+// 三值一改，红虚线立刻跟：markLine 是随 loadHistory 烘进 series 的，不 watch 就停在旧值
+watch(idleLineW, v => {
+  if (!series.value.length) return
+  series.value = series.value.map((s, i) => i === 0
+    ? { ...s, markLine: v == null ? undefined : refLine(v, `基础功耗 ${v} W`) } : s)
+})
+
 async function loadHistory() {
   // 相对档走 window（≤1h 吃内存环形缓冲，分钟级细节不丢）；
   // 今日/昨日/自定义是绝对区间走 start&end（历史库路径）
@@ -1161,14 +1176,6 @@ async function loadHistory() {
     const r = await api.powerHistory(props.hostId, params)
     tier.value = r.tier || ''
     const s = r.series || {}
-    // 参考线（2026-11-29 定稿）：只画一条——整机空闲功率线，挂在「估算功耗」上：
-    // 判定就是估算功耗 vs 这条线，曲线在线下=空闲达标，一眼可读。旧逐卡/CPU% 两条线随旧口径退役。
-    const refLine = (val, text) => ({
-      silent: true, symbol: 'none', animation: false,
-      lineStyle: { type: 'dashed', color: '#ff5b79', width: 1, opacity: .8 },
-      label: { show: true, position: 'insideEndTop', fontSize: 10, color: '#ff5b79', formatter: text },
-      data: [{ yAxis: val }]
-    })
     const lineW = idleLineW.value
     series.value = [
       { name: '整机功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true,
