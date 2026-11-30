@@ -1,13 +1,13 @@
-"""空闲判定（idlehub 口径移植）。
+"""空闲判定（2026-11-30 三值定待机口径）。
 
-空闲 = 所有 GPU 卡：power < gpu_power_w 且 util ≤ gpu_util_pct
-     + 整机 CPU ≤ cpu_pct
+空闲 = 整机估算功耗（主板 + CPU空闲×路数 + GPU 实测） < 待机线×余量
      + 无真人活跃会话（who，监控器自身连接自动排除）
+（待机线 = GPU空闲×卡数 + CPU空闲×路数 + 主板空闲；三值未填齐 = 线不成立 = 永不空闲）
 
-关键语义（与 idlehub 一致，防误挂起）：
+关键语义（防误挂起）：
 - GPU 读数失败（驱动异常，nvidia-smi 存在但无输出）→ 按 busy 处理；
-- 无 GPU（nvidia-smi 不存在，exit 127）→ GPU 条件视为满足；
-- CPU 读数缺失 → 按非空闲处理（保守）。
+- 无任何 GPU 读数（无 nvidia-smi 或空列表）→ GPU 实测缺位、整机无从核实 → 同样 busy；
+- 待机三值未填齐 → 按 busy 处理（没有线就没有判定）。
 
 迟滞（2026-11-08 加）：即时判定 raw_state 每 tick 都变，阈值线附近的抖动会让
 空闲累计反复起停（实测 2026-11-06 tvai 半分钟刷出 30+ 对 idle_start/idle_break）。
@@ -19,7 +19,7 @@ import logging
 import time
 from typing import Any, Dict, Iterable, Optional
 
-from .estimator import estimate_w, gpu_powers_of
+from .estimator import estimate_w, gpu_powers_of, idle_terms, idle_threshold_w
 
 log = logging.getLogger("llmlens.power.idle")
 
@@ -124,18 +124,18 @@ class PowerDetector:
         gerr = gpu_error(metrics)
         powers = gpu_powers_of(gpus)
         cpu_pct = (metrics.get("cpu") or {}).get("usage_pct")
-        est = estimate_w(cpu_pct, powers, cfg)
+        est = estimate_w(powers, cfg)
 
-        # 判定一条线（2026-11-29 用户定稿）：整机估算功耗 < 空闲功率线 = 空闲。
-        # est 已含底耗 + CPU 模型 + GPU 实测：CPU 真忙会抬高 est 顶线，无需独立 CPU/util 线。
-        # 兜底线（idle_power_w 未设）= 功耗模型的空载等效：base + cpu_idle + 每卡阈值×卡数。
-        th = float(cfg.get("idle_power_w") or 0)
-        if th <= 0:
-            th = float(cfg["base_w"]) + float(cfg["cpu_idle_w"]) + float(cfg["gpu_power_w"]) * max(len(gpus), 1)
+        # 判定一条线（2026-11-30 三值定待机）：待机线 = GPU空闲×卡数 + CPU空闲×路数 + 主板空闲。
+        # 整机估算功耗(=主板 + CPU空闲×路数 + GPU实测) < 待机线×余量 = 空闲。
+        # GPU 实测是主负载：GPU 真忙会抬高 est 顶线，无需独立 CPU/util 线。
+        # 待机线为 None（三值未填齐）→ 永不判空闲（不填不睡）。
+        th = idle_threshold_w(cfg, len(gpus))
         readings_ok = (not gerr) and bool(gpus) and all(g.get("power_w") is not None for g in gpus)
-        # cpu 读数缺失时 est 按空载计，可能低估真忙 → 一并要求读数完整
-        power_ok = readings_ok and cpu_pct is not None and est is not None and est < th
-        cpu_ok = cpu_pct is not None and cpu_pct <= cfg["cpu_pct"]   # 仅供参考展示，不再参与判定
+        # cpu 读数缺失时 est 不受影响（CPU 已是常数项），但 GPU 实测仍是判定主项，读数须完整
+        power_ok = (th is not None) and readings_ok and est is not None and est < th
+        # CPU 使用率仅供参考展示（CPU 已在 est 里作常数底耗，不参与即时判定）
+        cpu_ok = th is not None
 
         sessions = metrics.get("sessions") or {}
         peers = sessions.get("peers") or []
@@ -150,7 +150,8 @@ class PowerDetector:
         self.gpu_total_w = round(sum(powers), 1)
         self.active_sessions = active
         self.details = {"gpu_ok": readings_ok, "cpu_ok": cpu_ok, "sess_ok": sess_ok,
-                        "power_ok": power_ok, "power_th": round(th, 1),
+                        "power_ok": power_ok, "power_th": th,
+                        "idle_terms": idle_terms(cfg, len(gpus)),
                         "gpu_error": gerr, "cpu_pct": cpu_pct, "gpu_count": len(gpus),
                         "gpus": [{"w": g.get("power_w"), "u": g.get("util_pct")} for g in gpus]}
         return {"state": state, "settled": self.state, "est_w": est,

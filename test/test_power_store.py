@@ -225,3 +225,99 @@ def test_resolve_tz_semantics():
     assert resolve_tz("  ") is None
     assert resolve_tz("Asia/Shanghai") is not None
     assert resolve_tz("Not/AZone") is None        # 坏名=告警+回退，不炸调度器
+
+
+def test_host_config_three_value_roundtrip_and_clear(pstore):
+    """三值（GPU/CPU/主板空闲）+ 路数：写入、读回、显式清空为 NULL。"""
+    pstore.upsert_host_config("ai", gpu_idle_w=18.5, cpu_idle_w=95,
+                              mobo_idle_w=42, cpu_count=2)
+    c = pstore.get_host_config("ai")
+    assert c["gpu_idle_w"] == 18.5 and c["cpu_idle_w"] == 95.0
+    assert c["mobo_idle_w"] == 42.0 and c["cpu_count"] == 2
+    # 显式 None = 清除（判定线随之不成立），不是「保持不变」
+    pstore.upsert_host_config("ai", gpu_idle_w=None, cpu_idle_w=None, mobo_idle_w=None)
+    c2 = pstore.get_host_config("ai")
+    assert c2["gpu_idle_w"] is None and c2["cpu_idle_w"] is None
+    assert c2["mobo_idle_w"] is None
+    assert c2["cpu_count"] == 2      # 未提供的字段保持不变
+
+
+def test_legacy_db_upgrade_adds_columns_and_clears_guessed_45(tmp_path):
+    """旧库升级：补三列；旧 cpu_idle_w 是 NOT NULL DEFAULT 45（软件猜的瓦数）——
+    UPDATE 置 NULL 会撞 IntegrityError，必须重建表清成 NULL；用户填的非 45 值保留。
+    重建前留 .pre3v 备份，二次打开幂等。"""
+    import os
+    import sqlite3
+    db = str(tmp_path / "old.db")
+    conn = sqlite3.connect(db)
+    conn.execute("""CREATE TABLE power_host_config (
+        mid TEXT PRIMARY KEY, mac TEXT NOT NULL DEFAULT '',
+        broadcast TEXT NOT NULL DEFAULT '10.0.0.255',
+        base_w REAL NOT NULL DEFAULT 40.0,
+        cpu_idle_w REAL NOT NULL DEFAULT 45.0,
+        cpu_max_w REAL NOT NULL DEFAULT 135.0,
+        gpu_power_w REAL NOT NULL DEFAULT 25.0,
+        gpu_util_pct REAL NOT NULL DEFAULT 10.0,
+        cpu_pct REAL NOT NULL DEFAULT 5.0,
+        idle_power_w REAL NOT NULL DEFAULT 0,
+        actions_allowed INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '')""")
+    conn.execute("INSERT INTO power_host_config(mid) VALUES ('ai')")
+    conn.execute("INSERT INTO power_host_config(mid, cpu_idle_w) VALUES ('tvai', 60)")
+    conn.commit()
+    conn.close()
+
+    st = PowerStore(db)
+    ai = st.get_host_config("ai")
+    tv = st.get_host_config("tvai")
+    assert ai["cpu_idle_w"] is None                 # 默认猜测被清 → 不填不判
+    assert tv["cpu_idle_w"] == 60.0                 # 手填值保留
+    assert ai["gpu_idle_w"] is None and ai["mobo_idle_w"] is None  # 新列已补
+    assert ai["cpu_count"] is None
+    st.close()
+
+    conn = sqlite3.connect(db)
+    info = {r[1]: r for r in conn.execute(
+        "PRAGMA table_info(power_host_config)").fetchall()}
+    assert info["cpu_idle_w"][3] == 0               # NOT NULL 已解除（重建生效）
+    assert info["mid"][5] == 1                      # 主键保留
+    assert os.path.exists(db + ".pre3v")            # 重建前留了备份
+    conn.close()
+    st2 = PowerStore(db)                            # 二次打开幂等
+    assert st2.get_host_config("tvai")["cpu_idle_w"] == 60.0
+    # 迁移后用户手填 45：标记在，不会被误清
+    st2.upsert_host_config("ai", cpu_idle_w=45)
+    st2.close()
+    st3 = PowerStore(db)
+    assert st3.get_host_config("ai")["cpu_idle_w"] == 45.0
+    st3.close()
+
+
+def test_half_migrated_db_still_clears_45(tmp_path):
+    """半途库（三列已补、45 未清——dev 实测就是这个状态）：靠迁移标记补做，
+    不靠「列缺失」判定。"""
+    import sqlite3
+    db = str(tmp_path / "half.db")
+    conn = sqlite3.connect(db)
+    conn.execute("""CREATE TABLE power_host_config (
+        mid TEXT PRIMARY KEY, mac TEXT NOT NULL DEFAULT '',
+        broadcast TEXT NOT NULL DEFAULT '10.0.0.255',
+        base_w REAL NOT NULL DEFAULT 40.0,
+        cpu_idle_w REAL NOT NULL DEFAULT 45.0,
+        cpu_max_w REAL NOT NULL DEFAULT 135.0,
+        gpu_power_w REAL NOT NULL DEFAULT 25.0,
+        gpu_util_pct REAL NOT NULL DEFAULT 10.0,
+        cpu_pct REAL NOT NULL DEFAULT 5.0,
+        idle_power_w REAL NOT NULL DEFAULT 0,
+        actions_allowed INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        gpu_idle_w REAL, mobo_idle_w REAL, cpu_count INTEGER)""")
+    conn.execute("INSERT INTO power_host_config(mid) VALUES ('ai')")
+    conn.execute("INSERT INTO power_host_config(mid, cpu_idle_w) VALUES ('tvai', 60)")
+    conn.commit()
+    conn.close()
+
+    st = PowerStore(db)
+    assert st.get_host_config("ai")["cpu_idle_w"] is None
+    assert st.get_host_config("tvai")["cpu_idle_w"] == 60.0
+    st.close()

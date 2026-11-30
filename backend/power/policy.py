@@ -245,7 +245,7 @@ class PowerScheduler:
         if not d.idle_start_logged and idle_sec >= SPELL_LOG_DELAY_S:
             d.idle_start_logged = True
             # 判定=整机估算功耗 vs 空闲功率线（2026-11-29 定稿）：审计主指标与页面大字同口径
-            detail = ("空闲开始（连续 %.0f 分钟，整机估算 %.1f W < 空闲线 %.1f W；GPU 合计 %.1f W，CPU %s%%）" % (
+            detail = ("空闲开始（连续 %.0f 分钟，整机估算 %.1f W < 判定线 %.1f W；GPU 合计 %.1f W，CPU %s%%）" % (
                 idle_sec / 60.0, ev["est_w"] or 0.0, d.details.get("power_th") or 0.0,
                 ev["gpu_total_w"] or 0.0, self._fmt(d.details.get("cpu_pct"))))
             self._emit(mid, "info", "power_idle_start", detail)
@@ -261,10 +261,12 @@ class PowerScheduler:
         """空闲被打断时点名具体条件（审计里一句「负载恢复」不够用）。"""
         det = getattr(d, "details", None) or {}
         parts = []
-        if not det.get("gpu_ok"):
+        if det.get("power_th") is None:
+            parts.append("待机三值未填齐（GPU/CPU/主板空闲），判定线不成立（不判空闲）")
+        elif not det.get("gpu_ok"):
             parts.append("GPU 功耗读数缺失（保守不判空闲）")
         elif not det.get("power_ok"):
-            parts.append("整机估算 %s W 达到/超过空闲线 %s W" % (
+            parts.append("整机估算 %s W 达到/超过判定线 %s W" % (
                 PowerScheduler._fmt(getattr(d, "est_w", None)), PowerScheduler._fmt(det.get("power_th"))))
         if not det.get("sess_ok"):
             parts.append("有真人会话")

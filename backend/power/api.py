@@ -6,7 +6,6 @@
 """
 import json
 import logging
-import math
 import time
 from datetime import datetime
 from typing import Any, Dict, Optional
@@ -15,7 +14,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..ctl.routers.auth import get_current_user
 from ..store import downsample, insert_breaks
-from .estimator import estimate_w, normalize_cfg
+from .estimator import (cpu_count_of, estimate_w, idle_line_w, idle_threshold_w,
+                        normalize_cfg)
 from .report import build_report, range_stats, today_report_date
 from .store import in_window, parse_hhmm, PowerStore
 from .wol import normalize_mac, PROBE_BROADCAST_CMD, PROBE_MAC_CMD, send_wol, valid_mac
@@ -30,9 +30,11 @@ VALID_WINDOWS = (300, 900, 1800, 3600, 14400, 86400, 604800, 2592000, 7776000)
 MEMORY_MAX_WINDOW = 3600
 RAW_MAX_WINDOW = 604800
 
-_HOST_CFG_EDITABLE = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
-                      "gpu_power_w", "gpu_util_pct", "cpu_pct", "idle_power_w",
-                      "actions_allowed", "note")
+_HOST_CFG_EDITABLE = ("mac", "broadcast", "gpu_idle_w", "cpu_idle_w",
+                      "mobo_idle_w", "cpu_count", "actions_allowed", "note")
+
+# 三值瓦数字段（允许清空=未填；清空后判定线不成立=永不判空闲）
+_WATT_FIELDS = ("gpu_idle_w", "cpu_idle_w", "mobo_idle_w")
 
 
 def _power(request: Request):
@@ -204,25 +206,36 @@ async def put_host_config(request: Request, mid: str,
             updates[k] = str(v or "")
         elif k == "actions_allowed":
             updates["actions_allowed"] = 1 if v else 0
-        else:
+        elif k == "cpu_count":
+            if v in (None, ""):
+                updates[k] = None
+            else:
+                try:
+                    ci = int(v)
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="cpu_count 必须为整数")
+                if ci < 1 or ci > 8:
+                    raise HTTPException(status_code=400, detail="cpu_count 范围 1–8")
+                updates[k] = ci
+        elif k in _WATT_FIELDS:
+            # 空 = 未填（NULL）：判定线不成立，该机不判空闲——没有线就没有判定
+            if v in (None, ""):
+                updates[k] = None
+                continue
             try:
                 fv = float(v)
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail="%s 必须为数值" % k)
             if fv < 0:
                 raise HTTPException(status_code=400, detail="%s 不能为负" % k)
-            # 空闲判定阈值 >100% 等价于"永远空闲"：策略会在机器满负荷时也满足条件，
-            # 开了 actions_allowed 就是忙时被挂起。这种配置不该静默入库。
-            if k in ("cpu_pct", "gpu_util_pct") and fv > 100:
+            # 单项空闲功耗 >2000W = 明显打错（整机额定都没这么高）：静默入库会让
+            # 判定线永远满足，开策略就是随时被挂起。这种配置不该静默生效。
+            if fv > 2000:
                 raise HTTPException(status_code=400,
-                                    detail="%s 不能超过 100（这是空闲判定上限，不是功耗值）" % k)
+                                    detail="%s 超过 2000 W：单项空闲功耗不可能这么大，拒绝入库" % k)
             updates[k] = fv
     if not updates:
         raise HTTPException(status_code=400, detail="无可更新字段")
-    # CPU 功耗模型一致性
-    if "cpu_idle_w" in updates and "cpu_max_w" in updates and \
-            updates["cpu_idle_w"] > updates["cpu_max_w"]:
-        raise HTTPException(status_code=400, detail="cpu_idle_w 不能大于 cpu_max_w")
     pstore.upsert_host_config(mid, **updates)
     detail = "更新功耗配置: %s" % ", ".join(sorted(updates))
     pstore.record_action(mid, "config", detail)
@@ -230,41 +243,52 @@ async def put_host_config(request: Request, mid: str,
 
 
 # ----------------------------------------------------------------------
-# 空闲功率线推荐值
+# 凌晨实测观测（对照三值配置的护栏）
 # ----------------------------------------------------------------------
-def recommend_idle_power(cfg: Dict[str, Any], samples: list) -> Dict[str, Any]:
-    """纯函数：由「近 7 日凌晨可信空闲时段（02:00–06:00）的整机估算功耗样本」推荐空闲功率线。
-    取中位数 +25% 余量、向上取 5 的倍数、下限 40 W。
-    样本不足（<20）退回功耗模型空载等效：base + cpu_idle + 每卡阈值×卡数。
-    样本口径与页面「估算功耗」同公式：判定线建议与用户看到的数字一致。"""
-    if len(samples) >= 20:
-        s = sorted(samples)
+def observe_idle_power(cfg: Dict[str, Any], gpu_totals: list,
+                       gpu_count: int) -> Dict[str, Any]:
+    """纯函数：近 7 日凌晨（02:00–06:00）GPU 实测合计（Σ power.draw）中位数，
+    与三值推导的判定线对照——三值填低了（判定线低于凌晨真实估算）永远不会触发，
+    填高了忙时也会满足条件。观测与判定同一把尺（同 estimator 公式）。
+
+    返回 {gpu_med, samples, line_w, threshold_w, est_idle_w, warn}。
+    est_idle_w = 主板 + CPU×路数 + 凌晨GPU中位 = 按当前三值常数项回推的凌晨真实估算。"""
+    line = idle_line_w(cfg, gpu_count)
+    th = idle_threshold_w(cfg, gpu_count)
+    out = {"gpu_med": None, "samples": len(gpu_totals), "line_w": line,
+           "threshold_w": th, "est_idle_w": None, "warn": None}
+    if len(gpu_totals) >= 20:
+        s = sorted(gpu_totals)
         med = s[len(s) // 2]
-        rec = max(40.0, math.ceil(med * 1.25 / 5.0) * 5.0)
-        return {"recommend_w": rec, "observed_w": round(med, 1), "samples": len(s),
-                "basis": "近7日凌晨02:00–06:00实测整机功耗中位数 %.1f W，+25%% 余量" % med}
-    n_gpu = int(cfg.get("gpu_count_hint") or 1)
-    fallback = float(cfg["base_w"]) + float(cfg["cpu_idle_w"]) + float(cfg["gpu_power_w"]) * max(n_gpu, 1)
-    return {"recommend_w": max(40.0, round(fallback, 1)), "observed_w": None,
-            "samples": len(samples),
-            "basis": "凌晨实测样本不足（%d 个）：按功耗模型空载等效 底耗%.0f + CPU空载%.0f + %d卡×%.0f W 推算" % (
-                len(samples), float(cfg["base_w"]), float(cfg["cpu_idle_w"]), max(n_gpu, 1), float(cfg["gpu_power_w"]))}
+        out["gpu_med"] = round(med, 1)
+        const = (cfg.get("mobo_idle_w") or 0.0) + \
+            (cfg.get("cpu_idle_w") or 0.0) * cpu_count_of(cfg)
+        out["est_idle_w"] = round(const + med, 1)
+    if th is not None and out["est_idle_w"] is not None:
+        if out["est_idle_w"] >= th:
+            out["warn"] = ("按当前三值，凌晨真实估算 %.1f W ≥ 判定线 %.1f W——"
+                           "此配置永远不会触发休眠，请核对 GPU 空闲/主板空闲是否填低了" %
+                           (out["est_idle_w"], th))
+        elif out["est_idle_w"] * 1.5 < th:
+            out["warn"] = ("判定线 %.1f W 远高于凌晨真实估算 %.1f W——"
+                           "轻度负载也会被误判空闲" % (th, out["est_idle_w"]))
+    return out
 
 
 @router.get("/hosts/{mid}/recommend")
 async def host_recommend(request: Request, mid: str,
                          user: str = Depends(get_current_user)):
-    """GET：空闲功率线推荐值（依据本机近 7 天真实观测，不是纸面表）。"""
+    """GET：凌晨实测观测 vs 三值判定线（护栏：线填错不会静默失效）。"""
     mon = _monitor(request, mid)
     pstore = _pstore(request)
     cfg = _host_cfg_dict(pstore, mid)
     hist = getattr(request.app.state, "history", None)
-    samples = []
+    gpu_totals = []
     if hist is not None:
         now = int(time.time())
         t0 = now - 7 * 86400
         try:
-            # query_host 列序: ts, cpu, ...13 series..., gpu(JSON) → gpu idx 14, cpu idx 1
+            # query_host 列序: ts, cpu, ...13 series..., gpu(JSON) → gpu idx 14
             for row in hist.query_host(mid, t0, now):
                 hour = datetime.fromtimestamp(row[0]).hour
                 if not (2 <= hour < 6):
@@ -278,17 +302,12 @@ async def host_recommend(request: Request, mid: str,
                     continue
                 powers = [g.get("power") for g in (gj or {}).values()
                           if isinstance(g, dict) and g.get("power") is not None]
-                if not powers:
-                    continue
-                est = estimate_w(row[1], powers, cfg)
-                if est is not None:
-                    samples.append(est)
-        except Exception as exc:  # history 库损坏/不可用不致命：退回模型推算
+                if powers:
+                    gpu_totals.append(sum(powers))
+        except Exception as exc:  # history 库损坏/不可用不致命：只报观测缺失
             logging.getLogger(__name__).warning("recommend history read failed for %s: %s", mid, exc)
     metrics = (getattr(getattr(mon, "ssh_poller", None), "metrics", None) or {})
-    cfg = dict(cfg)
-    cfg["gpu_count_hint"] = len(metrics.get("gpus") or [])
-    return recommend_idle_power(cfg, samples)
+    return observe_idle_power(cfg, gpu_totals, len(metrics.get("gpus") or []))
 
 
 # ----------------------------------------------------------------------
@@ -337,7 +356,7 @@ def _history_power_store(request: Request, mid: str, window: int,
         if cpu is None and not has_gpu:
             continue
         est_ts.append(ts)
-        est_v.append(estimate_w(cpu, [gpu_total] if has_gpu else [], hcfg))
+        est_v.append(estimate_w([gpu_total] if has_gpu else [], hcfg))
         cpu_ts.append(ts)
         cpu_v.append(cpu)
         if has_gpu:
@@ -400,7 +419,7 @@ def _power_series_ring(mon, pstore: PowerStore, mid: str, window: int) -> Dict[s
         if cpu is None and g is None:
             continue
         est_ts.append(ts)
-        est_v.append(estimate_w(cpu, [g] if g is not None else [], hcfg))
+        est_v.append(estimate_w([g] if g is not None else [], hcfg))
         if cpu is not None:
             cpu_ts.append(ts)
             cpu_v.append(cpu)
@@ -506,6 +525,109 @@ async def host_broadcast_refresh(request: Request, mid: str, user: str = Depends
     if probed != old:
         pstore.upsert_host_config(mid, broadcast=probed)
     return {"ok": True, "old": old, "new": probed, "changed": bool(old) and probed != old}
+
+
+# ----------------------------------------------------------------------
+# 空闲三值探测（能读则读：GPU=nvidia-smi 实测，CPU=RAPL 差分；主板不可测→手填）
+# ----------------------------------------------------------------------
+IDLE_PROBE_CMD = (
+    "echo '@@GPU'; nvidia-smi --query-gpu=utilization.gpu,power.draw "
+    "--format=csv,noheader,nounits 2>&1; "
+    "echo '@@SOCK'; sort -u /sys/devices/system/cpu/cpu[0-9]*/topology/"
+    "physical_package_id 2>/dev/null | wc -l; "
+    "echo '@@RAPL'; D=/sys/class/powercap/intel-rapl:0; "
+    "if [ -r $D/energy_uj ]; then E1=$(cat $D/energy_uj); sleep 5; "
+    "E2=$(cat $D/energy_uj); echo \"$E1 $E2\"; else echo NO_RAPL; fi"
+)
+
+# RAPL 合法读数域：低于 5W = 计数器不累计（EP/ES 平台常见），高于 300W = 差分窗撞负载
+RAPL_MIN_W, RAPL_MAX_W = 5.0, 300.0
+# GPU 空闲探测的当前利用率上限：超过则读数不是空闲值，明说而非采脏
+GPU_PROBE_UTIL_MAX = 10.0
+
+
+def _split_probe_sections(out: str) -> Dict[str, list]:
+    sec: Dict[str, list] = {}
+    cur = None
+    for ln in (out or "").splitlines():
+        s = ln.strip()
+        if s.startswith("@@"):
+            cur = s[2:]
+            sec[cur] = []
+        elif cur is not None and s:
+            sec[cur].append(s)
+    return sec
+
+
+@router.post("/hosts/{mid}/idle-probe")
+async def host_idle_probe(request: Request, mid: str,
+                          user: str = Depends(get_current_user)):
+    """探测空闲三值：GPU 空闲 = nvidia-smi 单卡 power.draw 空闲读数中位（当前有负载则拒采）；
+    CPU 空闲 = RAPL package 5s 差分 ÷ 路数（读数出合法域即判坏，ai 的 E5-ES 就是这种）；
+    主板 = 软件永远不可测，固定返回手填提示。只回读不写瓦数——入不入库由用户保存决定；
+    卡数/路数是机器事实，直接落库供判定与展示。"""
+    mon = _monitor(request, mid)
+    pstore = _pstore(request)
+    out = await mon.ssh.exec_command(IDLE_PROBE_CMD, timeout=20)
+    if out is None:
+        raise HTTPException(
+            status_code=502,
+            detail="探测失败：主机 SSH 不可达（睡着的机器没法自报功耗）。上线后再探测，或直接手填。")
+    sec = _split_probe_sections(out)
+    res: Dict[str, Any] = {
+        "gpu": {"value": None, "reason": None},
+        "cpu": {"value": None, "reason": None},
+        "mobo": {"value": None, "reason": "主板功耗测不到，只能手动填写"},
+        "gpu_count": 0, "cpu_count": 1,
+    }
+    rows = []
+    for ln in sec.get("GPU") or []:
+        parts = [x.strip() for x in ln.split(",")]
+        if len(parts) == 2:
+            try:
+                rows.append((float(parts[0]), float(parts[1])))
+            except ValueError:
+                pass
+    if not rows:
+        joined = " ".join(sec.get("GPU") or []).lower()
+        res["gpu"]["reason"] = ("本机无 nvidia-smi（无 GPU 或未装驱动），请手动填写"
+                                if "not found" in joined
+                                else "GPU 读数没读出来，请手动填写")
+    else:
+        res["gpu_count"] = len(rows)
+        busy = max(r[0] for r in rows)
+        if busy > GPU_PROBE_UTIL_MAX:
+            res["gpu"]["reason"] = ("GPU 正有负载（最高利用率 %.0f%%），"
+                                    "等它闲下来再测，或手动填写" % busy)
+        else:
+            pw = sorted(r[1] for r in rows)
+            res["gpu"]["value"] = round(pw[len(pw) // 2], 1)
+    try:
+        res["cpu_count"] = max(1, int((sec.get("SOCK") or ["0"])[0]))
+    except ValueError:
+        res["cpu_count"] = 1
+    rapl = (sec.get("RAPL") or [""])[0].strip()
+    if not rapl or rapl == "NO_RAPL":
+        res["cpu"]["reason"] = "这台机器无 RAPL 功耗计数，CPU 空闲只能手动填写"
+    else:
+        try:
+            e1, e2 = (int(x) for x in rapl.split()[:2])
+            w = (e2 - e1) / 5.0 / 1e6
+            if not (RAPL_MIN_W <= w <= RAPL_MAX_W):
+                res["cpu"]["reason"] = (
+                    "CPU 功耗读数异常（%.2f W，这台机器的计数器不可信），只能手动填写" % w)
+            else:
+                res["cpu"]["value"] = round(w / res["cpu_count"], 1)
+        except ValueError:
+            res["cpu"]["reason"] = "CPU 功耗读数没读出来，请手动填写"
+    pstore.upsert_host_config(mid, cpu_count=res["cpu_count"])
+    pstore.record_action(mid, "idle_probe", "空闲三值探测：GPU 空闲 %s，CPU 空闲 %s（%d 卡 / %d 路）" % (
+        ("%.1f W" % res["gpu"]["value"]) if res["gpu"]["value"] is not None
+        else "读不到（%s）" % (res["gpu"]["reason"] or "?"),
+        ("%.1f W/路" % res["cpu"]["value"]) if res["cpu"]["value"] is not None
+        else "读不到（%s）" % (res["cpu"]["reason"] or "?"),
+        res["gpu_count"], res["cpu_count"]))
+    return res
 
 
 @router.post("/hosts/{mid}/wake")

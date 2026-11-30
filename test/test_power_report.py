@@ -18,6 +18,11 @@ class FakeHistory:
         return [e for e in self.events.get(mid, []) if t0 <= e["ts"] <= t1]
 
 
+def _cfg3():
+    """三值填齐：主板 40 + 单路 CPU 45 + 单卡 GPU 20 → 待机线 105，判定线 131.2。"""
+    return normalize_cfg({"gpu_idle_w": 20, "cpu_idle_w": 45, "mobo_idle_w": 40})
+
+
 def _minute_rows(date_str, minutes, cpu=2.0, gpu_power=20.0):
     """窗口起点开始连续 minutes 个 1m 行。"""
     w0, _ = report_window(date_str)
@@ -38,13 +43,13 @@ def test_report_window():
 
 
 def test_host_row_stats_energy_and_idle():
-    cfg = normalize_cfg(None)
-    rows = _minute_rows("2026-11-04", 60, cpu=0.0)  # 60 分钟全空闲：cpu 0% < 5, gpu 20W < 25
+    cfg = _cfg3()
+    rows = _minute_rows("2026-11-04", 60, cpu=0.0)  # GPU 实测 20W = 单卡空闲值
     st = _host_row_stats(rows, cfg, report_window("2026-11-04")[0])
     assert st["online_sec"] == 3600
-    assert st["idle_sec"] == 3600
+    assert st["idle_sec"] == 3600          # est 105 < 判定线 131.2
     assert st["busy_sec"] == 0
-    # 60 分钟（1h）× 105W = 105 Wh
+    # est = 主板 40 + CPU 45 + GPU 实测 20 = 105W；60 分钟（1h）→ 105 Wh
     assert st["energy_wh"] == 105.0
     assert st["w_avg"] == 105.0
     assert st["w_max"] == 105.0
@@ -54,17 +59,17 @@ def test_host_row_stats_energy_and_idle():
 
 
 def test_host_row_stats_busy():
-    cfg = normalize_cfg(None)
+    cfg = _cfg3()
     rows = _minute_rows("2026-11-04", 30, cpu=50.0, gpu_power=200.0)
     st = _host_row_stats(rows, cfg, report_window("2026-11-04")[0])
-    assert st["idle_sec"] == 0
+    assert st["idle_sec"] == 0            # est 285 ≥ 判定线 131.2
     assert st["busy_sec"] == 1800
-    # cpu 50% → 45 + 0.5*90 = 90 → 40+90+200 = 330W × 0.5h = 165Wh
-    assert st["energy_wh"] == 330 * 0.5
+    # est = 40 + 45 + 200(GPU 实测) = 285W × 0.5h = 142.5Wh（CPU% 不进估算）
+    assert st["energy_wh"] == 285 * 0.5
 
 
 def test_host_row_stats_no_gpu_and_bad_json():
-    cfg = normalize_cfg(None)
+    cfg = _cfg3()
     w0, _ = report_window("2026-11-04")
     rows = [
         (w0, 2.0, None, None, None, None, None, None),            # 无 GPU
@@ -72,9 +77,11 @@ def test_host_row_stats_no_gpu_and_bad_json():
     ]
     st = _host_row_stats(rows, cfg, w0)
     assert st["online_sec"] == 120
-    assert st["idle_sec"] == 120  # 无 GPU → 仅 cpu 条件
-    # cpu 2% → est = 40 + 46.8 = 86.8W；2 分钟
-    assert st["energy_wh"] == round(86.8 * 2 * 60 / 3600, 1)
+    # 报告口径只看数字：无 GPU 读数时 est 少一项（估算=85 < 131.2 判空闲）。
+    # （实时判定不同：idle.py 要求 GPU 读数存在，读不到 = busy）
+    assert st["idle_sec"] == 120
+    # est = 40 + 45 + 0 = 85W；2 分钟
+    assert st["energy_wh"] == round(85 * 2 * 60 / 3600, 1)
 
 
 def test_build_report_markdown_and_total(tmp_path):
@@ -93,9 +100,9 @@ def test_build_report_markdown_and_total(tmp_path):
     )
     content, stats = build_report(hist, pstore,
                                   [{"mid": "ai", "name": "AI主机",
-                                    "cfg": normalize_cfg(None)}], "2026-11-04")
+                                    "cfg": _cfg3()}], "2026-11-04")
     assert stats["date"] == "2026-11-04"
-    assert stats["total_wh"] == 105.0  # 60 分钟 × 105W
+    assert stats["total_wh"] == 105.0  # 60 分钟 × (40+45+20) W
     assert "夜间功耗报告 2026-11-04" in content
     assert "AI主机" in content
     assert "power_idle_start" in content

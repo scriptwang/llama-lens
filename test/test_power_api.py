@@ -18,11 +18,14 @@ class FakeSsh:
         self.mac_probe = mac_probe
         self.br_probe = br_probe
         self.wol_flag = wol_flag
+        self.probe_out = ""      # 空闲三值探测（GPU/SOCK/RAPL 一条命令）的回包
         self.commands = []
         self.notified_wake = 0   # notify_wake() 被调次数（断言退避被清零）
 
     async def exec_command(self, cmd, timeout=None):
         self.commands.append(cmd)
+        if "energy_uj" in cmd:   # 空闲三值探测（含 RAPL 差分）
+            return self.probe_out or None
         if "Wake-on:" in cmd:  # WoL 开关探测（ethtool）
             return self.wol_flag
         if "address" in cmd:  # MAC 探测
@@ -126,13 +129,15 @@ def test_overview(client):
     import asyncio
     # 默认策略 enabled=0 会跳过 tick；先开启再 tick，检测器才评估出实时态
     client.app.state.power_store.set_policy({"enabled": 1})
+    client.app.state.power_store.upsert_host_config(
+        "ai", gpu_idle_w=20, cpu_idle_w=45, mobo_idle_w=40)
     # 窗口外不累计空闲，但实时态照常更新
     asyncio.run(client.app.state.power.tick_once())
     r = client.get("/api/power/overview")
     assert r.status_code == 200
     body = r.json()
     assert body["policy"]["action"] == "log"
-    assert body["total_est_w"] == 105.0  # 40 base + 45 cpu_idle + 20 gpu
+    assert body["total_est_w"] == 105.0  # 主板 40 + CPU空闲 45 + GPU 实测 20（三值口径）
     h = body["hosts"][0]
     assert h["mid"] == "ai"
     assert h["name"] == "AI主机"
@@ -170,13 +175,21 @@ def test_policy_put_invalid(client):
 def test_host_config_get_put(client):
     r = client.get("/api/power/hosts/ai/config")
     assert r.status_code == 200
-    assert r.json()["base_w"] == 40.0
+    body = r.json()
+    # 默认三值全 None：没有兜底瓦数，不填就不判空闲
+    assert body["gpu_idle_w"] is None and body["cpu_idle_w"] is None
+    assert body["mobo_idle_w"] is None and body["cpu_count"] is None
     r = client.put("/api/power/hosts/ai/config",
-                   json={"mac": "52:54:00:aa:bb:cc", "base_w": 42, "actions_allowed": 1})
+                   json={"mac": "52:54:00:aa:bb:cc", "gpu_idle_w": 42, "cpu_idle_w": 55,
+                         "mobo_idle_w": 30, "cpu_count": 2, "actions_allowed": 1})
     assert r.status_code == 200
     body = r.json()
-    assert body["mac"] == "52:54:00:aa:bb:cc" and body["base_w"] == 42.0
-    assert body["actions_allowed"] == 1
+    assert body["mac"] == "52:54:00:aa:bb:cc" and body["gpu_idle_w"] == 42.0
+    assert body["cpu_idle_w"] == 55.0 and body["mobo_idle_w"] == 30.0
+    assert body["cpu_count"] == 2 and body["actions_allowed"] == 1
+    # 空串 = 清除：判定线随之不成立（不是回落到某个默认值）
+    r = client.put("/api/power/hosts/ai/config", json={"mobo_idle_w": ""})
+    assert r.status_code == 200 and r.json()["mobo_idle_w"] is None
     mon, pstore = client._test_power
     assert pstore.get_host_config("ai")["mac"] == "52:54:00:aa:bb:cc"
 
@@ -184,22 +197,28 @@ def test_host_config_get_put(client):
 def test_host_config_invalid(client):
     assert client.put("/api/power/hosts/ai/config",
                       json={"mac": "52:54:00:aa:bb"}).status_code == 400
+    # 单项空闲 >2000W = 打错数字（静默入库=判定线永远满足=随时被挂起）
     assert client.put("/api/power/hosts/ai/config",
-                      json={"cpu_idle_w": 200, "cpu_max_w": 100}).status_code == 400
+                      json={"gpu_idle_w": 9999}).status_code == 400
     assert client.put("/api/power/hosts/ai/config",
-                      json={"base_w": "abc"}).status_code == 400
+                      json={"mobo_idle_w": -1}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"cpu_idle_w": "abc"}).status_code == 400
+    # 路数越界（主板双路以上已是稀有形态，8 封顶防呆）
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"cpu_count": 0}).status_code == 400
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"cpu_count": 9}).status_code == 400
+    # 旧字段已退役：不在白名单，等价于空请求
+    assert client.put("/api/power/hosts/ai/config",
+                      json={"base_w": 42, "cpu_max_w": 100}).status_code == 400
     assert client.put("/api/power/hosts/ai/config", json={}).status_code == 400
-    # 空闲判定阈值 >100% = 永远空闲（忙时也会被策略挂起），必须拒绝
-    assert client.put("/api/power/hosts/ai/config",
-                      json={"cpu_pct": 1000}).status_code == 400
-    assert client.put("/api/power/hosts/ai/config",
-                      json={"gpu_util_pct": 101}).status_code == 400
-    assert client.put("/api/power/hosts/ai/config",
-                      json={"cpu_pct": 500}).status_code == 400
     assert client.get("/api/power/hosts/nope/config").status_code == 404
 
 
 def test_history_memory_window(client):
+    client.app.state.power_store.upsert_host_config(
+        "ai", gpu_idle_w=20, cpu_idle_w=45, mobo_idle_w=40)
     r = client.get("/api/power/hosts/ai/history", params={"window": 3600})
     assert r.status_code == 200
     body = r.json()
@@ -212,6 +231,8 @@ def test_history_memory_window(client):
 
 
 def test_history_raw_window(client):
+    client.app.state.power_store.upsert_host_config(
+        "ai", gpu_idle_w=20, cpu_idle_w=45, mobo_idle_w=40)
     r = client.get("/api/power/hosts/ai/history", params={"window": 86400})
     assert r.status_code == 200
     body = r.json()
@@ -220,6 +241,8 @@ def test_history_raw_window(client):
 
 
 def test_history_1m_window(client):
+    client.app.state.power_store.upsert_host_config(
+        "ai", gpu_idle_w=20, cpu_idle_w=45, mobo_idle_w=40)
     r = client.get("/api/power/hosts/ai/history", params={"window": 2592000})
     assert r.status_code == 200
     body = r.json()
@@ -619,3 +642,62 @@ def test_host_policy_invalid_rejected(client):
 def test_host_policy_unknown_host_404(client):
     assert client.get("/api/power/hosts/ghost/policy").status_code == 404
     assert client.put("/api/power/hosts/ghost/policy", json={}).status_code == 404
+
+
+# ---------------- 空闲三值探测（POST /hosts/{mid}/idle-probe，2026-11-30）----------------
+
+def _probe_out(gpu="3, 18.5\n1, 7.2", sock="2", rapl="100000000 140000000"):
+    # RAPL 差分 40J/5s = 8W（÷2 路 = 4 W/路）
+    return "@@GPU\n%s\n@@SOCK\n%s\n@@RAPL\n%s" % (gpu, sock, rapl)
+
+
+def test_idle_probe_fills_gpu_and_cpu(client):
+    mon, pstore = client._test_power
+    mon.ssh.probe_out = _probe_out()
+    r = client.post("/api/power/hosts/ai/idle-probe")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["gpu"]["value"] == 18.5          # 空闲读数中位（单卡值）
+    assert body["cpu"]["value"] == 4.0           # 8W ÷ 2 路
+    assert body["mobo"]["value"] is None         # 主板永远测不到
+    assert "手动填写" in body["mobo"]["reason"]
+    # 路数是机器事实：直接落库（瓦数不动，入不入库由用户保存决定）
+    assert body["cpu_count"] == 2
+    assert pstore.get_host_config("ai")["cpu_count"] == 2
+    assert any(a["action"] == "idle_probe" for a in pstore.list_actions())
+
+
+def test_idle_probe_rejects_loaded_gpu(client):
+    mon, pstore = client._test_power
+    mon.ssh.probe_out = _probe_out(gpu="80, 240.0\n1, 7.2")
+    r = client.post("/api/power/hosts/ai/idle-probe")
+    body = r.json()
+    assert body["gpu"]["value"] is None          # 有负载时拒采（不采脏）
+    assert "有负载" in body["gpu"]["reason"]
+    assert body["cpu"]["value"] == 4.0           # CPU 探测不受影响
+
+
+def test_idle_probe_rapl_broken_reads_rejected(client):
+    """ai 的 E5-ES 形态：RAPL 计数几乎不动（3.9J/5s=0.78W）→ 判坏，让人手填。"""
+    mon, pstore = client._test_power
+    mon.ssh.probe_out = _probe_out(rapl="100000000 103900000")
+    r = client.post("/api/power/hosts/ai/idle-probe")
+    body = r.json()
+    assert body["cpu"]["value"] is None
+    assert "读数异常" in body["cpu"]["reason"]
+
+
+def test_idle_probe_no_rapl_says_so(client):
+    mon, pstore = client._test_power
+    mon.ssh.probe_out = _probe_out(rapl="NO_RAPL")
+    r = client.post("/api/power/hosts/ai/idle-probe")
+    body = r.json()
+    assert body["cpu"]["value"] is None
+    assert "无 RAPL" in body["cpu"]["reason"]
+
+
+def test_idle_probe_offline_502(client):
+    mon, pstore = client._test_power
+    mon.ssh.probe_out = ""    # FakeSsh：空 = SSH 不可达
+    r = client.post("/api/power/hosts/ai/idle-probe")
+    assert r.status_code == 502

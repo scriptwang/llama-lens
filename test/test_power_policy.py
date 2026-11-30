@@ -61,6 +61,13 @@ def _set_policy(pstore, action="log", enabled=1, idle_minutes=1, **over):
     return pstore.set_policy(d)
 
 
+def _arm(pstore, *mids):
+    """三值填齐（2026-11-30 口径：任一缺值=永不判空闲）：GPU 20 / CPU 45 / 主板 40。
+    1 卡空闲机 est=105 < 判定线 131.2；busy 机 GPU 200W est=285 顶线。"""
+    for mid in mids:
+        pstore.upsert_host_config(mid, gpu_idle_w=20, cpu_idle_w=45, mobo_idle_w=40)
+
+
 @pytest.fixture
 def pstore(tmp_path):
     return PowerStore(str(tmp_path / "power.db"))
@@ -76,6 +83,7 @@ def in_window(monkeypatch):
 def test_idle_start_then_log_action(pstore, in_window):
     """短空闲段（< SPELL_LOG_DELAY_S）不写 idle_start，但照样触发动作与累计。"""
     _set_policy(pstore, action="log")
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
 
@@ -100,6 +108,7 @@ def test_idle_start_then_log_action(pstore, in_window):
 def test_idle_start_logged_once_after_spell_delay(pstore, in_window):
     """空闲段满 SPELL_LOG_DELAY_S 才补写 idle_start，且整段只写一次。"""
     _set_policy(pstore, action="log", idle_minutes=600)  # 不触发动作，只看审计
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
 
@@ -120,6 +129,7 @@ def test_idle_start_logged_once_after_spell_delay(pstore, in_window):
 def test_suspend_executes_without_legacy_gate(pstore, in_window):
     """2026-11-29 定稿：actions_allowed 闸门已删。策略开+达标 → 直接 suspend，无降级。"""
     _set_policy(pstore, action="suspend")   # 主机 config 默认 actions_allowed=0，不再影响
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
     asyncio.run(ps.tick_once())  # 建立 detector + idle_since
@@ -133,7 +143,7 @@ def test_suspend_executes_without_legacy_gate(pstore, in_window):
 
 def test_suspend_executed_when_authorized(pstore, in_window):
     _set_policy(pstore, action="suspend")
-    pstore.upsert_host_config("ai", actions_allowed=1)
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)
     asyncio.run(ps.tick_once())
@@ -148,7 +158,7 @@ def test_suspend_executed_when_authorized(pstore, in_window):
 
 def test_poweroff_executed_when_authorized(pstore, in_window):
     _set_policy(pstore, action="poweroff")
-    pstore.upsert_host_config("tvai", actions_allowed=1)
+    _arm(pstore, "tvai")
     mon = FakeMon("tvai", "TV", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"tvai": mon}), pstore, None)
     asyncio.run(ps.tick_once())
@@ -165,6 +175,7 @@ def _long_idle(ps, mid, seconds=310):
 
 def test_idle_break_on_busy(pstore, in_window):
     _set_policy(pstore, idle_minutes=60)
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
     asyncio.run(ps.tick_once())
@@ -187,6 +198,7 @@ def test_short_spell_break_is_silent(pstore, in_window):
     这条锁死"沉默但不失守"的行为。
     """
     _set_policy(pstore, idle_minutes=60)
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
     asyncio.run(ps.tick_once())
@@ -200,6 +212,7 @@ def test_short_spell_break_is_silent(pstore, in_window):
 def test_idle_flap_needs_consecutive_idle_ticks(pstore, in_window):
     """进入 idle 需连续 settle_idle_ticks 个 tick；离开立即生效（迟滞只收紧挂起方向）。"""
     _set_policy(pstore, idle_minutes=60)
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None)  # 默认 settle=3
     asyncio.run(ps.tick_once())            # 冷启动：无历史态，直接采纳即时判定
@@ -221,6 +234,7 @@ def test_idle_flap_needs_consecutive_idle_ticks(pstore, in_window):
 
 def test_offline_resets_idle(pstore, in_window):
     _set_policy(pstore, idle_minutes=60)
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
     asyncio.run(ps.tick_once())
@@ -274,6 +288,7 @@ def test_per_host_error_isolated(pstore, monkeypatch):
                 raise RuntimeError("boom")
             return self._base.get(k, default)
 
+    _arm(pstore, "good")
     bad = FakeMon("bad", "坏主机", _idle_metrics())
     bad.ssh_poller.metrics = BoomMetrics(_idle_metrics())
     good = FakeMon("good", "好主机", _idle_metrics())
@@ -348,6 +363,7 @@ def test_report_generation_trigger(pstore, monkeypatch):
             return []
 
     _set_policy(pstore, action="log", idle_minutes=60, report_at="09:05")
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, FakeHistory())
 
@@ -355,8 +371,7 @@ def test_report_generation_trigger(pstore, monkeypatch):
     rep = pstore.get_report("2026-11-04")
     assert rep is not None
     assert "夜间功耗报告" in rep["content"]
-    # 窗口 12.5h = 750 分钟 × 106.8W（40 base + cpu(2%) 46.8 + 20 gpu）
-    # = 106.8W × 12.5h = 1335 Wh（±1 分钟窗口边界差异）
+    # 窗口 12.5h × 105W（主板 40 + CPU 45 + GPU 实测 20）= 1312.5 Wh（±1 分钟边界）
     import re
     m = re.search(r"总估算能耗 \*\*([\d.]+) Wh", rep["content"])
     assert m, rep["content"]
@@ -471,7 +486,7 @@ def test_manual_action_failure_is_audited_and_raised(pstore, in_window):
 
 def test_auto_action_failure_does_not_kill_tick(pstore, in_window):
     """自动路径的执行失败仍被吞在 _do_action 内（调度任务不得因一次失败而死）。"""
-    pstore.upsert_host_config("ai", actions_allowed=1)
+    _arm(pstore, "ai")
     _set_policy(pstore, action="suspend")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
 
@@ -500,7 +515,7 @@ def test_tick_uses_per_host_policy(pstore, in_window):
     pstore.set_host_policy("ai", {"enabled": 1, "window_start": "00:00",
                                   "window_end": "24:00", "idle_minutes": 1,
                                   "action": "suspend", "check_sessions": 1})
-    pstore.upsert_host_config("ai", actions_allowed=1)
+    _arm(pstore, "ai", "tvai")
     mon_ai = FakeMon("ai", "AI主机", _idle_metrics())
     mon_tvai = FakeMon("tvai", "TVAI", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon_ai, "tvai": mon_tvai}), pstore, None,
@@ -642,8 +657,9 @@ def test_scheduler_timezone_wiring(pstore):
 
 
 def test_idle_start_detail_uses_whole_machine_line(pstore, in_window):
-    """idle_start 主指标=整机估算 vs 空闲线（2026-11-29 定稿：与页面「估算功耗」同口径）。"""
+    """idle_start 主指标=整机估算 vs 判定线（与页面「估算功耗」同口径）。"""
     _set_policy(pstore, action="log", idle_minutes=600)
+    pstore.upsert_host_config("ai", gpu_idle_w=20, cpu_idle_w=45, mobo_idle_w=40)
     m = _idle_metrics()
     m["gpus"] = [{"power_w": 17.8, "util_pct": 0.0}, {"power_w": 7.2, "util_pct": 0.0}]
     mon = FakeMon("ai", "AI主机", m)
@@ -652,50 +668,75 @@ def test_idle_start_detail_uses_whole_machine_line(pstore, in_window):
     ps.detectors["ai"].idle_since = time.time() - 310
     asyncio.run(ps.tick_once())
     rows = [a for a in pstore.list_actions() if a["action"] == "idle_start"]
-    # est = 40 + (45+0.02*90) + 17.8 + 7.2 = 111.8；兜底线 = 40+45+25*2 = 135
-    assert rows and "整机估算 111.8 W < 空闲线 135.0 W" in rows[0]["detail"]
+    # est = 40 + 45 + 17.8 + 7.2 = 110.0；判定线 = (20×2卡 + 45 + 40)×1.25 = 156.2
+    assert rows and "整机估算 110.0 W < 判定线 156.2 W" in rows[0]["detail"]
     assert "GPU 合计 25.0 W" in rows[0]["detail"]
 
 
 def test_break_idle_detail_names_the_blocking_condition(pstore, in_window):
-    """负载恢复点名具体条件（整机线口径：CPU 真忙抬高 est 顶线，审计写明数字）。"""
+    """负载恢复点名具体条件（判定线口径：GPU 真忙抬高 est 顶线，审计写明数字）。"""
     _set_policy(pstore, action="log", idle_minutes=600)
+    _arm(pstore, "ai")
     mon = FakeMon("ai", "AI主机", _idle_metrics())
     ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
     asyncio.run(ps.tick_once())
     ps.detectors["ai"].idle_since = time.time() - 310
     asyncio.run(ps.tick_once())                       # idle_start 已写，段够长
-    mon.ssh_poller.metrics["cpu"] = {"usage_pct": 100.0}   # CPU 满负荷 → est=40+135+20=195 顶线
+    mon.ssh_poller.metrics = _busy_metrics()          # GPU 200W → est=40+45+200=285 顶线
     asyncio.run(ps.tick_once())
     brk = [a for a in pstore.list_actions() if a["action"] == "idle_break"]
-    assert brk and "整机估算 195 W 达到/超过空闲线 110 W" in brk[-1]["detail"]
+    assert brk and "整机估算 285 W 达到/超过判定线 131.2 W" in brk[-1]["detail"]
+
+
+def test_break_idle_detail_names_missing_three_values(pstore, in_window):
+    """三值被清空后空闲被打断：审计直说「三值未填齐」，不含糊（升级当天就是这个形态）。"""
+    _set_policy(pstore, action="log", idle_minutes=600)
+    _arm(pstore, "ai")
+    mon = FakeMon("ai", "AI主机", _idle_metrics())
+    ps = PowerScheduler(FakeRegistry({"ai": mon}), pstore, None, settle_idle_ticks=1)
+    asyncio.run(ps.tick_once())
+    ps.detectors["ai"].idle_since = time.time() - 310
+    asyncio.run(ps.tick_once())                       # idle_start 已写
+    pstore.upsert_host_config("ai", gpu_idle_w=None, cpu_idle_w=None, mobo_idle_w=None)
+    asyncio.run(ps.tick_once())
+    brk = [a for a in pstore.list_actions() if a["action"] == "idle_break"]
+    assert brk and "待机三值未填齐" in brk[-1]["detail"]
 
 
 # ----------------------------------------------------------------------
-# 空闲功率线推荐值（纯函数）
+# 凌晨观测 vs 三值判定线（纯函数：观测与判定同一把尺）
 # ----------------------------------------------------------------------
-def test_recommend_from_observed_samples():
-    """有凌晨观测：中位数 +25% 余量，向上取 5 的倍数。"""
-    from backend.power.api import recommend_idle_power
-    cfg = {"base_w": 40.0, "cpu_idle_w": 45.0, "gpu_power_w": 25.0, "gpu_count_hint": 2}
-    samples = [110.0] * 30 + [900.0] * 5          # 中位数 110，离群不拉偏
-    r = recommend_idle_power(cfg, samples)
-    assert r["observed_w"] == 110.0
-    assert r["recommend_w"] == 140.0              # 110*1.25=137.5 → 140
-    assert r["samples"] == 35
-    assert "中位数" in r["basis"]
+def test_observe_idle_power_warns_never_sleep():
+    """三值填得比凌晨真实估算低 → 永远不会触发休眠，warn 明说。"""
+    from backend.power.api import observe_idle_power
+    from backend.power.estimator import idle_line_w, idle_threshold_w, normalize_cfg
+    cfg = normalize_cfg({"gpu_idle_w": 25, "cpu_idle_w": 45, "mobo_idle_w": 40})
+    # 待机线 = 25×2 + 45 + 40 = 135；凌晨 GPU 实测中位 110 → est_idle=195 ≥ 判定线
+    samples = [110.0] * 30 + [900.0] * 5
+    r = observe_idle_power(cfg, samples, gpu_count=2)
+    assert r["gpu_med"] == 110.0 and r["samples"] == 35
+    assert r["line_w"] == idle_line_w(cfg, 2)
+    assert r["threshold_w"] == idle_threshold_w(cfg, 2)
+    assert r["est_idle_w"] == 195.0
+    assert "永远不会触发休眠" in (r["warn"] or "")
 
-def test_recommend_fallback_without_samples():
-    """观测不足：按空载等效 base+cpu_idle+每卡阈值×卡数。"""
-    from backend.power.api import recommend_idle_power
-    cfg = {"base_w": 40.0, "cpu_idle_w": 45.0, "gpu_power_w": 25.0, "gpu_count_hint": 2}
-    r = recommend_idle_power(cfg, [100.0] * 5)
-    assert r["recommend_w"] == 135.0              # 40+45+2*25
-    assert r["observed_w"] is None
-    assert "空载等效" in r["basis"]
 
-def test_recommend_floor_40w():
-    from backend.power.api import recommend_idle_power
-    cfg = {"base_w": 5.0, "cpu_idle_w": 5.0, "gpu_power_w": 5.0, "gpu_count_hint": 0}
-    r = recommend_idle_power(cfg, [])
-    assert r["recommend_w"] >= 40.0
+def test_observe_idle_power_few_samples_no_median():
+    """样本不足（<20）不出中位，也不 warn（观测缺失 ≠ 配置错误）。"""
+    from backend.power.api import observe_idle_power
+    from backend.power.estimator import normalize_cfg
+    cfg = normalize_cfg({"gpu_idle_w": 25, "cpu_idle_w": 45, "mobo_idle_w": 40})
+    r = observe_idle_power(cfg, [100.0] * 5, gpu_count=2)
+    assert r["gpu_med"] is None and r["est_idle_w"] is None
+    assert r["samples"] == 5
+    assert r["warn"] is None
+
+
+def test_observe_idle_power_warns_line_too_high():
+    """判定线远高于凌晨真实估算 → 轻度负载也会误判空闲，warn 明说。"""
+    from backend.power.api import observe_idle_power
+    from backend.power.estimator import normalize_cfg
+    cfg = normalize_cfg({"gpu_idle_w": 40, "cpu_idle_w": 45, "mobo_idle_w": 40})
+    r = observe_idle_power(cfg, [40.0] * 40, gpu_count=2)   # line 165→th 206.2；est_idle 125×1.5=187.5 < 206.2
+    assert r["est_idle_w"] == 125.0
+    assert "误判空闲" in (r["warn"] or "")

@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from .estimator import estimate_w, gpu_powers_of
+from .estimator import estimate_w, gpu_powers_of, idle_threshold_w
 
 log = logging.getLogger("llmlens.power.report")
 
@@ -53,7 +53,6 @@ def _fmt_dur(sec: float) -> str:
 def _est_idle(r: Tuple, cfg: Dict[str, Any]) -> Tuple[float, bool]:
     """1m 行 → (估算功耗 W, 是否空闲)。夜间报告与区间分析共用这一条判定，
     两处口径必须一模一样，否则同一主机两个数打架。"""
-    cpu_avg = r[1]
     gpu_json = r[7]
     powers: List[float] = []
     if gpu_json:
@@ -64,10 +63,10 @@ def _est_idle(r: Tuple, cfg: Dict[str, Any]) -> Tuple[float, bool]:
         for g in data.values():
             if g.get("power_avg") is not None:
                 powers.append(g["power_avg"])
-    est = estimate_w(cpu_avg, powers, cfg)
-    # 历史空闲口径：cpu ≤ 阈值 且 所有卡 power < 阈值（无 GPU 视为满足）
-    idle = (cpu_avg is not None and cpu_avg <= cfg["cpu_pct"]
-            and all(p < cfg["gpu_power_w"] for p in powers))
+    est = estimate_w(powers, cfg)
+    # 历史空闲口径与实时判定同源：整机估算 < 待机线×余量（待机三值未填齐 = 永不空闲）
+    th = idle_threshold_w(cfg, len(powers))
+    idle = th is not None and est < th
     return est, idle
 
 
@@ -219,10 +218,10 @@ def build_report(history, pstore, hosts: List[Dict[str, Any]],
                        (pol["window_start"], pol["window_end"], pol["idle_minutes"],
                         pol["action"],
                         "（启用）" if pol["enabled"] else "（停用，仅统计不执行）"))
-        d_lines.append("- 在线 %s / 空闲 %s / 繁忙 %s（口径：cpu ≤ %.0f%% 且 GPU < %.0f W；"
+        d_lines.append("- 在线 %s / 空闲 %s / 繁忙 %s（口径：整机估算 < 待机线，"
                        "不含会话条件，见口径说明）" %
                        (_fmt_dur(st["online_sec"]), _fmt_dur(st["idle_sec"]),
-                        _fmt_dur(st["busy_sec"]), cfg["cpu_pct"], cfg["gpu_power_w"]))
+                        _fmt_dur(st["busy_sec"])))
         d_lines.append("- 估算能耗 %.1f Wh（%.2f kWh），平均 %.0f W，峰值 %.0f W" %
                        (st["energy_wh"], st["energy_wh"] / 1000.0, st["w_avg"], st["w_max"]))
         hourly_txt = []
@@ -262,11 +261,11 @@ def build_report(history, pstore, hosts: List[Dict[str, Any]],
     lines.append("")
     content = "\n".join(lines) + "\n".join(sections) + (
         "## 口径说明\n"
-        "- 功耗为估算：base_w + CPU 利用率模型（空闲→满载线性）+ Σ GPU 实测"
-        "（nvidia-smi power.draw 的 1 分钟均值）；\n"
+        "- 功耗为估算：主板空闲 + CPU 空闲×路数 + Σ GPU 实测"
+        "（nvidia-smi power.draw 的 1 分钟均值）；空闲三值为用户填写/探测值；\n"
         "- 数据源为 LLMLens 历史库 1 分钟聚合（ts_host_1m），非 30s 原始采样；\n"
         "- 离线/挂起区间无采样点，不计能耗（挂起实际底耗 10~20W，本报告为下限估计）；\n"
-        "- 报告中「空闲」按 cpu+gpu 功耗回推，不含「活跃会话」条件（历史数据无法回溯会话）。")
+        "- 报告中「空闲」按整机估算 < 待机线回推，不含「活跃会话」条件（历史数据无法回溯会话）。")
     return content, {"date": date_str, "total_wh": round(total_wh, 1),
                      "window": [w0, w1], "hosts": details}
 

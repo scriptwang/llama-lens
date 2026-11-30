@@ -1,36 +1,68 @@
-"""功耗估算与 WOL（idlehub 公式/事故防护移植）。"""
-from backend.power.estimator import DEFAULT_HOST_POWER, estimate_w, normalize_cfg
+"""功耗估算与 WOL（2026-11-30 三值口径：主板 + CPU空闲×路数 + Σ GPU 实测）。"""
+from backend.power.estimator import (DEFAULT_HOST_POWER, cpu_count_of, estimate_w,
+                                     idle_line_w, idle_terms, idle_threshold_w,
+                                     normalize_cfg)
 from backend.power.wol import magic_packet, normalize_mac, send_wol, valid_mac
 
 
-def test_estimate_formula_idle_no_gpu():
+def _cfg3(**kw):
+    base = {"gpu_idle_w": 20, "cpu_idle_w": 50, "mobo_idle_w": 40, "cpu_count": 2}
+    base.update(kw)
+    return normalize_cfg(base)
+
+
+def test_estimate_sum_three_value():
+    cfg = _cfg3()
+    # mobo 40 + cpu 50×2 + Σ gpu (300+310)
+    assert estimate_w([300.0, 310.0], cfg) == 750.0
+    assert estimate_w([], cfg) == 140.0
+    # None GPU 读数按 0 计（不影响常数项）
+    assert estimate_w([None], cfg) == 140.0
+
+
+def test_estimate_missing_terms_count_zero():
+    # 常数项未填按 0：估算只含已知项（缺什么数字就少什么，不掺猜测）
+    cfg = normalize_cfg({"gpu_idle_w": 20})
+    assert estimate_w([10.0], cfg) == 10.0
+
+
+def test_idle_line_requires_all_three():
+    cfg = normalize_cfg({"gpu_idle_w": 20, "cpu_idle_w": 50})
+    assert idle_line_w(cfg, 2) is None
+    assert idle_threshold_w(cfg, 2) is None
+    cfg = _cfg3()
+    # 20×2卡 + 50×2路 + 40 = 180；判定线 ×1.25 = 225
+    assert idle_line_w(cfg, 2) == 180.0
+    assert idle_threshold_w(cfg, 2) == 225.0
+
+
+def test_idle_terms_counts_and_subs():
+    by = {t["key"]: t for t in idle_terms(_cfg3(), 3)}
+    assert by["gpu_idle_w"]["count"] == 3 and by["gpu_idle_w"]["sub"] == 60.0
+    assert by["cpu_idle_w"]["count"] == 2 and by["cpu_idle_w"]["sub"] == 100.0
+    assert by["mobo_idle_w"]["count"] == 1 and by["mobo_idle_w"]["sub"] == 40.0
+    # 未填项：w/sub 均 None（UI 据此给「未填」提示）
+    by = {t["key"]: t for t in idle_terms(normalize_cfg(None), 2)}
+    assert by["gpu_idle_w"]["w"] is None and by["gpu_idle_w"]["sub"] is None
+    assert by["gpu_idle_w"]["count"] == 2
+
+
+def test_normalize_cfg_defaults_and_dirty():
     cfg = normalize_cfg(None)
-    # base + cpu_idle = 40 + 45
-    assert estimate_w(0.0, [], cfg) == 85.0
-    # cpu 缺失按 0 计（与 idlehub 一致）
-    assert estimate_w(None, [], cfg) == 85.0
-
-
-def test_estimate_formula_full_cpu_with_gpus():
-    cfg = normalize_cfg(None)
-    # base + cpu_max + Σ gpu = 40 + 135 + 300 + 310
-    assert estimate_w(100.0, [300.0, 310.0], cfg) == 785.0
-
-
-def test_estimate_formula_linear_cpu():
-    cfg = normalize_cfg(None)
-    # 50% CPU = 45 + 0.5*(135-45) = 90 → 40 + 90
-    assert estimate_w(50.0, [], cfg) == 130.0
-
-
-def test_normalize_cfg_row_and_defaults():
-    cfg = normalize_cfg({"base_w": "42", "mac": "aa:bb:cc:dd:ee:ff", "actions_allowed": 1})
-    assert cfg["base_w"] == 42.0
-    assert cfg["cpu_max_w"] == DEFAULT_HOST_POWER["cpu_max_w"]
+    assert cfg["gpu_idle_w"] is None and cfg["cpu_idle_w"] is None
+    assert cfg["mobo_idle_w"] is None and cfg["cpu_count"] is None
+    assert cpu_count_of(cfg) == 1
+    cfg = normalize_cfg({"gpu_idle_w": "42", "mac": "aa:bb:cc:dd:ee:ff",
+                         "actions_allowed": 1})
+    assert cfg["gpu_idle_w"] == 42.0
     assert cfg["mac"] == "aa:bb:cc:dd:ee:ff"
     assert cfg["actions_allowed"] == 1
-    # 脏值不覆盖默认
-    assert normalize_cfg({"base_w": "bad"})["base_w"] == DEFAULT_HOST_POWER["base_w"]
+    # 脏值/负值 = 未填（不猜测、不兜底默认瓦数）
+    assert normalize_cfg({"gpu_idle_w": "bad"})["gpu_idle_w"] is None
+    assert normalize_cfg({"mobo_idle_w": -5})["mobo_idle_w"] is None
+    # 旧列不再进模型：静默忽略
+    assert "base_w" not in normalize_cfg({"base_w": 40})
+    assert DEFAULT_HOST_POWER["cpu_idle_w"] is None
 
 
 def test_valid_mac():

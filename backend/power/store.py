@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -48,16 +49,18 @@ CREATE TABLE IF NOT EXISTS power_host_config (
   mid TEXT PRIMARY KEY,
   mac TEXT NOT NULL DEFAULT '',
   broadcast TEXT NOT NULL DEFAULT '10.0.0.255',
-  base_w REAL NOT NULL DEFAULT 40.0,
-  cpu_idle_w REAL NOT NULL DEFAULT 45.0,
-  cpu_max_w REAL NOT NULL DEFAULT 135.0,
-  gpu_power_w REAL NOT NULL DEFAULT 25.0,
-  gpu_util_pct REAL NOT NULL DEFAULT 10.0,
-  cpu_pct REAL NOT NULL DEFAULT 5.0,
-  idle_power_w REAL NOT NULL DEFAULT 0,   -- 空闲功率线 W（0=未设，判定按功耗模型等效值兜底）。
-                                          -- 2026-11-29 判定简化：窗口内 + 整机估算功耗 < 此线 = 空闲
+  base_w REAL NOT NULL DEFAULT 40.0,      -- 2026-11-30 退役：不再读写（列保留避免迁移风险）
+  cpu_idle_w REAL,                        -- 单路 CPU 空闲 W（NULL=未填；首次升级把旧默认猜测 45 清掉，见迁移）
+  cpu_max_w REAL NOT NULL DEFAULT 135.0,  -- 2026-11-30 退役
+  gpu_power_w REAL NOT NULL DEFAULT 25.0, -- 2026-11-30 退役
+  gpu_util_pct REAL NOT NULL DEFAULT 10.0,-- 2026-11-30 退役
+  cpu_pct REAL NOT NULL DEFAULT 5.0,      -- 2026-11-30 退役
+  idle_power_w REAL NOT NULL DEFAULT 0,   -- 2026-11-30 退役：判定线由三值推导（见 estimator）
   actions_allowed INTEGER NOT NULL DEFAULT 0,
-  note TEXT NOT NULL DEFAULT ''
+  note TEXT NOT NULL DEFAULT '',
+  gpu_idle_w REAL,                        -- 单卡空闲 W（NULL=未填；nvidia-smi 实测或手填）
+  mobo_idle_w REAL,                       -- 主板空闲 W（NULL=未填；软件不可测，只能手填）
+  cpu_count INTEGER                       -- CPU 路数（探测回填；NULL 按 1）
 );
 CREATE TABLE IF NOT EXISTS power_actions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,10 +108,11 @@ CREATE INDEX IF NOT EXISTS idx_power_flow_mid ON power_flow(mid, id);
 ACTIONS = ("log", "suspend", "poweroff")
 RE_HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
-# power_host_config 允许写入的字段（API 白名单）
-HOST_CFG_FIELDS = ("mac", "broadcast", "base_w", "cpu_idle_w", "cpu_max_w",
-                   "gpu_power_w", "gpu_util_pct", "cpu_pct", "idle_power_w",
-                   "actions_allowed", "note")
+# power_host_config 允许写入的字段（API 白名单）。
+# 2026-11-30 三值定待机：只留 gpu_idle_w/cpu_idle_w/mobo_idle_w + 探测的 cpu_count；
+# base_w/cpu_max_w/gpu_power_w/gpu_util_pct/cpu_pct/idle_power_w 退出白名单（列留在库里历史可读）。
+HOST_CFG_FIELDS = ("mac", "broadcast", "gpu_idle_w", "cpu_idle_w", "mobo_idle_w",
+                   "cpu_count", "actions_allowed", "note")
 
 
 def parse_hhmm(s: str) -> int:
@@ -184,6 +188,72 @@ class PowerStore:
         if "idle_power_w" not in hcols:
             self._conn.execute("ALTER TABLE power_host_config ADD COLUMN idle_power_w REAL NOT NULL DEFAULT 0")
             self._conn.commit()
+        # 2026-11-30 三值定待机：新列（旧库补列；新库 CREATE 已含）
+        for col, decl in (("gpu_idle_w", "REAL"), ("mobo_idle_w", "REAL"),
+                         ("cpu_count", "INTEGER")):
+            if col not in hcols:
+                self._conn.execute(
+                    "ALTER TABLE power_host_config ADD COLUMN %s %s" % (col, decl))
+        # 一次性迁移用标记判定，不按「列缺失」判定：半途升级的库（列已补、45 未清）
+        # 按列缺失判会被漏掉——dev 库实测就是这个状态。
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS power_meta "
+            "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        if self._conn.execute(
+                "SELECT 1 FROM power_meta WHERE key='three_value_v1'").fetchone() is None:
+            # 第一次升级清掉旧列默认 45：那是软件猜的瓦数，不是用户填的，
+            # 猜的数字不配拥有判定线（不填 → 判定线不成立 → 永不判空闲）。
+            hinfo = {r[1]: r for r in self._conn.execute(
+                "PRAGMA table_info(power_host_config)").fetchall()}
+            if "cpu_idle_w" in hinfo:
+                if hinfo["cpu_idle_w"][3]:
+                    # 旧 schema 里 cpu_idle_w 是 NOT NULL DEFAULT 45.0：UPDATE 置 NULL 会撞
+                    # IntegrityError（升级直接崩）。SQLite 不能 ALTER 列定义 → 重建表；
+                    # 重建前 checkpoint 落盘并留一份 .pre3v 备份（同名只建一次）。
+                    self._conn.commit()
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    if not os.path.exists(db_path + ".pre3v"):
+                        shutil.copy2(db_path, db_path + ".pre3v")
+                    log.warning("power_host_config.cpu_idle_w 为 NOT NULL（旧 schema），"
+                                "重建表迁移；备份: %s.pre3v", db_path)
+                    # 列定义与上方 SCHEMA 的 power_host_config 保持一致
+                    self._conn.executescript(
+                        "CREATE TABLE power_host_config_new ("
+                        "  mid TEXT PRIMARY KEY,"
+                        "  mac TEXT NOT NULL DEFAULT '',"
+                        "  broadcast TEXT NOT NULL DEFAULT '10.0.0.255',"
+                        "  base_w REAL NOT NULL DEFAULT 40.0,"
+                        "  cpu_idle_w REAL,"
+                        "  cpu_max_w REAL NOT NULL DEFAULT 135.0,"
+                        "  gpu_power_w REAL NOT NULL DEFAULT 25.0,"
+                        "  gpu_util_pct REAL NOT NULL DEFAULT 10.0,"
+                        "  cpu_pct REAL NOT NULL DEFAULT 5.0,"
+                        "  idle_power_w REAL NOT NULL DEFAULT 0,"
+                        "  actions_allowed INTEGER NOT NULL DEFAULT 0,"
+                        "  note TEXT NOT NULL DEFAULT '',"
+                        "  gpu_idle_w REAL,"
+                        "  mobo_idle_w REAL,"
+                        "  cpu_count INTEGER"
+                        ");"
+                        "INSERT INTO power_host_config_new"
+                        "  (mid, mac, broadcast, base_w, cpu_idle_w, cpu_max_w, gpu_power_w,"
+                        "   gpu_util_pct, cpu_pct, idle_power_w, actions_allowed, note,"
+                        "   gpu_idle_w, mobo_idle_w, cpu_count)"
+                        "  SELECT mid, mac, broadcast, base_w,"
+                        "         CASE WHEN cpu_idle_w=45.0 THEN NULL ELSE cpu_idle_w END,"
+                        "         cpu_max_w, gpu_power_w, gpu_util_pct, cpu_pct,"
+                        "         idle_power_w, actions_allowed, note, gpu_idle_w,"
+                        "         mobo_idle_w, cpu_count"
+                        "  FROM power_host_config;"
+                        "DROP TABLE power_host_config;"
+                        "ALTER TABLE power_host_config_new RENAME TO power_host_config;")
+                else:
+                    self._conn.execute(
+                        "UPDATE power_host_config SET cpu_idle_w=NULL WHERE cpu_idle_w=45.0")
+            # 标记落库：此后即使用户手填 45，重开也不会被误清
+            self._conn.execute(
+                "INSERT INTO power_meta(key, value) VALUES ('three_value_v1', '1')")
+        self._conn.commit()
         if not self._conn.execute("SELECT 1 FROM power_policy WHERE id=1").fetchone():
             self._conn.execute("INSERT INTO power_policy(id) VALUES (1)")
         self._conn.commit()
