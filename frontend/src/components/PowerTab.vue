@@ -1158,11 +1158,11 @@ function refLine(val, text) {
     data: [{ yAxis: val }]
   }
 }
-// 三值一改，红虚线立刻跟：markLine 是随 loadHistory 烘进 series 的，不 watch 就停在旧值
-watch(idleLineW, v => {
+// 判定线（待机×1.25）实时跟图：markLine 是随 loadHistory 烘进 series 的，不 watch 就停在旧值
+watch(idleThW, v => {
   if (!series.value.length) return
   series.value = series.value.map((s, i) => i === 0
-    ? { ...s, markLine: v == null ? undefined : refLine(v, `基础功耗 ${v} W`) } : s)
+    ? { ...s, markLine: v == null ? undefined : refLine(v, `判定线 ${v} W`) } : s)
 })
 
 async function loadHistory() {
@@ -1176,10 +1176,10 @@ async function loadHistory() {
     const r = await api.powerHistory(props.hostId, params)
     tier.value = r.tier || ''
     const s = r.series || {}
-    const lineW = idleLineW.value
+    const lineW = idleThW.value
     series.value = [
       { name: '整机功耗', ts: (s.power_est || {}).ts || [], values: (s.power_est || {}).values || [], color: '#00e5ff', area: true,
-        markLine: lineW ? refLine(lineW, `基础功耗 ${lineW} W`) : undefined }
+        markLine: lineW ? refLine(lineW, `判定线 ${lineW} W`) : undefined }
     ]
   } catch (e) {
     console.error('[power] 历史加载失败', props.hostId, e)
